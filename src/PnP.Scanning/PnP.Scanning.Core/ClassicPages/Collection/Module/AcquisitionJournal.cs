@@ -3,37 +3,42 @@ using PnP.Scanning.Core.Pipeline.Collection.Module;
 #nullable enable
 using System.Security.Cryptography;
 using System.Text;
-using System.Collections.Concurrent;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
 
 namespace PnP.Scanning.Core.ClassicPages.Collection.Module;
 
 /// <summary>
-/// Replays committed acquisition receipts and checkpoints newly completed requests.
+/// Replays committed acquisition receipts and checkpoints newly completed requests using bounded O(threads) memory.
 /// </summary>
 internal sealed class AcquisitionJournal(CollectionContext context)
 {
-    private readonly ConcurrentDictionary<string, CollectedObservation> committed = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> gates = new(StringComparer.Ordinal);
+    private sealed class GateEntry
+    {
+        internal SemaphoreSlim Semaphore { get; } = new(1, 1);
+        internal int RefCount;
+    }
+
+    private readonly object gatesLock = new();
+    private readonly Dictionary<string, GateEntry> gates = new(StringComparer.Ordinal);
 
     internal ICollectionJournal Writer =>
         context.Journal ?? throw new InvalidOperationException("Classic Pages requires a collection journal.");
 
-    internal IReadOnlyCollection<CollectedObservation> Records => committed.Values.ToArray();
+    /// <summary>
+    /// Checks whether a kind and request key already have a durable receipt in the backing SQLite index.
+    /// </summary>
+    internal Task<bool> ContainsAsync(string kind, string key, CancellationToken token) =>
+        Writer.ContainsIdentityAsync(kind + ":" + key, token);
 
     /// <summary>
-    /// Checks whether a kind and request key already have a durable receipt.
+    /// Validates journal readiness without loading every committed observation into memory.
     /// </summary>
-    internal bool Contains(string kind, string key) => committed.ContainsKey(kind + ":" + key);
-
-    /// <summary>
-    /// Loads committed request identities without retaining every saved BLOB.
-    /// </summary>
-    internal async Task InitializeAsync(CancellationToken token)
+    internal Task InitializeAsync(CancellationToken token)
     {
-        foreach (CollectedObservation? record in await Writer.ReadCommittedAsync(token, metadataOnly: true))
-            committed.TryAdd(record.SourceIdentity, record);
+        token.ThrowIfCancellationRequested();
+        _ = Writer;
+        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -47,17 +52,20 @@ internal sealed class AcquisitionJournal(CollectionContext context)
         Func<T, AcquisitionStatus>? status = null,
         Func<T, string?>? error = null)
     {
-        string? identity = kind + ":" + key;
-        SemaphoreSlim? gate = gates.GetOrAdd(identity, _ => new(1, 1));
-        await gate.WaitAsync(token);
+        string identity = kind + ":" + key;
+        GateEntry entry = AcquireGate(identity);
+        bool entered = false;
         try
         {
-            if (committed.TryGetValue(identity, out CollectedObservation? original))
-                return CollectionJson.Read<T>((await Writer.ReadAsync(original.ObservationId, token)).RawBytes);
-            T? value = await acquire();
+            await entry.Semaphore.WaitAsync(token);
+            entered = true;
+            CollectedObservation? existing = await Writer.TryReadByIdentityAsync(identity, token);
+            if (existing != null)
+                return CollectionJson.Read<T>(existing.RawBytes);
+            T value = await acquire();
             token.ThrowIfCancellationRequested();
-            byte[]? bytes = CollectionJson.Bytes(value);
-            CollectedObservation? record = new CollectedObservation(
+            byte[] bytes = CollectionJson.Bytes(value);
+            CollectedObservation record = new(
                 Id(identity),
                 identity,
                 null,
@@ -68,13 +76,44 @@ internal sealed class AcquisitionJournal(CollectionContext context)
             await Writer.CommitAsync(
                 new(record, VersionedJson.From(new { stage = "ClassicPageAcquisition", lastReceipt = identity })),
                 token);
-            committed.TryAdd(identity, record with { RawBytes = null });
             return value;
         }
         finally
         {
-            gate.Release();
+            if (entered) entry.Semaphore.Release();
+            ReleaseGate(identity, entry);
         }
+    }
+
+    private GateEntry AcquireGate(string identity)
+    {
+        lock (gatesLock)
+        {
+            if (!gates.TryGetValue(identity, out GateEntry? entry))
+            {
+                entry = new();
+                gates.Add(identity, entry);
+            }
+
+            entry.RefCount++;
+            return entry;
+        }
+    }
+
+    private void ReleaseGate(string identity, GateEntry entry)
+    {
+        bool dispose = false;
+        lock (gatesLock)
+        {
+            entry.RefCount--;
+            if (entry.RefCount == 0 && gates.TryGetValue(identity, out GateEntry? current) && ReferenceEquals(current, entry))
+            {
+                gates.Remove(identity);
+                dispose = true;
+            }
+        }
+
+        if (dispose) entry.Semaphore.Dispose();
     }
 
     /// <summary>

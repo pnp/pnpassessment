@@ -14,11 +14,40 @@ namespace PnP.Scanning.Core.ClassicPages.Analysis.Page;
 internal static class PageContentProjection
 {
     /// <summary>
+    /// Keeps one Page per native object for a single Web without holding the entire tenant's files or webs in memory.
+    /// </summary>
+    internal static ClassicPageRow[] BuildForWeb(
+        Guid assessmentId,
+        Contracts.Module.ClassicCollectionOptions options,
+        WebFacts web,
+        IReadOnlyDictionary<(Guid Site, Guid File), PhysicalFileFacts> files,
+        IEnumerable<ClassicPageRow> candidates) =>
+        BuildCore(
+            assessmentId,
+            options.HomePageOnly,
+            (_, _) => web,
+            files,
+            candidates);
+
+    /// <summary>
     /// Keeps one Page per native object and retains inventory-only files even when item enrichment or metadata was unavailable.
     /// </summary>
     internal static ClassicPageRow[] Build(
         Guid assessmentId,
         ClassicContentIndex index,
+        IEnumerable<ClassicPageRow> candidates) =>
+        BuildCore(
+            assessmentId,
+            index.Scope.Options.HomePageOnly,
+            (siteUrl, webUrl) => index.Webs[CollectionJson.WebKey(siteUrl, webUrl)],
+            index.Files,
+            candidates);
+
+    private static ClassicPageRow[] BuildCore(
+        Guid assessmentId,
+        bool homePageOnly,
+        Func<string, string, WebFacts> resolveWeb,
+        IReadOnlyDictionary<(Guid Site, Guid File), PhysicalFileFacts> files,
         IEnumerable<ClassicPageRow> candidates)
     {
         Dictionary<PageIdentity, ClassicPageRow> pages = [];
@@ -45,15 +74,15 @@ internal static class PageContentProjection
             pages.Add(identity, candidate);
         }
 
-        foreach (PhysicalFileFacts file in index.Files.Values)
+        foreach (PhysicalFileFacts file in files.Values)
         {
-            WebFacts web = index.Webs[CollectionJson.WebKey(file.SiteUrl!, file.WebUrl!)];
+            WebFacts web = resolveWeb(file.SiteUrl!, file.WebUrl!);
             bool? homePage = SnapshotHomePage.ResolveHomePageState(
                 file.ServerRelativeUrl!,
                 web.WelcomePage,
                 web.WelcomePageState.Succeeded,
                 null);
-            if (index.Scope.Options.HomePageOnly && homePage != true) continue;
+            if (homePageOnly && homePage != true) continue;
             if (!ClassicPageRules.IsAspxFile(file.FileName, file.ServerRelativeUrl)) continue;
             PageIdentity identity = PageIdentity.File(file.SiteCollectionId, file.FileUniqueId);
             if (pages.ContainsKey(identity)) continue;
@@ -92,7 +121,7 @@ internal static class PageContentProjection
         foreach (ClassicPageRow page in pages.Values.Where(page => page.Identity!.ObjectKind == PageObjectKind.File))
         {
             PhysicalFileFacts file =
-                index.Files.GetValueOrDefault((page.Identity!.SiteCollectionId, page.Identity.FileUniqueId!.Value)) ??
+                files.GetValueOrDefault((page.Identity!.SiteCollectionId, page.Identity.FileUniqueId!.Value)) ??
                 throw new SnapshotIntegrityException("A file-backed Page has no acquired physical facts.");
             if (!ClassicPageRules.IsAspxFile(file.FileName, file.ServerRelativeUrl))
                 throw new SnapshotIntegrityException("The v4 Page scope cannot promote a non-ASPX physical file.");

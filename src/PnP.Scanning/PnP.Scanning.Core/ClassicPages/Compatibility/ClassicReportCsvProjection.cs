@@ -36,8 +36,8 @@ internal static class ClassicReportCsvProjection
         CancellationToken token = default)
     {
         await ExportAspxAsync(context, assessmentId, directory, configuration, token);
-        ClassicReportSource? source = await PipelineStore.ReadClassicReportSourceAsync(context, assessmentId, token);
-        if (source == null)
+        ClassicReportStream? stream = await PipelineStore.OpenClassicReportStreamAsync(context, assessmentId, token);
+        if (stream == null)
         {
             long count = 0;
             await using StreamWriter legacyWriter = new(
@@ -83,42 +83,440 @@ internal static class ClassicReportCsvProjection
             return;
         }
 
-        ClassicPageCsvRow[] rows = SelectPages(source, out ClassicPageOmission[] omitted);
-        await using StreamWriter writer = new(Path.Combine(directory, PagesCsv), false, new UTF8Encoding(false));
-        using CsvWriter csv = new(writer, configuration);
-        csv.WriteHeader<ClassicPageCsvRow>();
-        await csv.NextRecordAsync();
-        foreach (ClassicPageCsvRow row in rows)
+        await ExportStreamedAsync(context, stream, directory, configuration, token);
+    }
+
+    /// <summary>
+    /// Streams native report CSVs and rollups one Web at a time so export memory stays O(1 Web) even on huge tenants.
+    /// </summary>
+    private static async Task ExportStreamedAsync(
+        ScanContext context,
+        ClassicReportStream stream,
+        string directory,
+        CsvConfiguration configuration,
+        CancellationToken token)
+    {
+        Guid assessment = stream.AssessmentId;
+        string? usageStatus = stream.Scope.Options.SkipUsageInformation
+            ? null
+            : UsageStatus(stream.Scope.Options.SkipUsageInformation, stream.AuditChunks);
+        string? skipReason = usageStatus == null ? null : UsageSkipReason(stream.AuditChunks, usageStatus);
+        string effectiveUsageStatus = usageStatus ?? "skipped";
+
+        Dictionary<string, bool> mappings = await context.ClassicWebPartUniques.AsNoTracking()
+            .Where(part => part.ScanId == assessment)
+            .ToDictionaryAsync(part => part.WebPartType, part => part.InMappingFile, token);
+        Dictionary<string, int> webPartPageCounts = new(StringComparer.Ordinal);
+
+        await using StreamWriter pagesWriter = new(Path.Combine(directory, PagesCsv), false, new UTF8Encoding(false));
+        using CsvWriter pagesCsv = new(pagesWriter, configuration);
+        pagesCsv.WriteHeader<ClassicPageCsvRow>();
+        await pagesCsv.NextRecordAsync();
+
+        await using StreamWriter omittedWriter = new(Path.Combine(directory, OmittedCsv), false, new UTF8Encoding(false));
+        using CsvWriter omittedCsv = new(omittedWriter, configuration);
+        omittedCsv.WriteHeader<ClassicPageOmission>();
+        await omittedCsv.NextRecordAsync();
+
+        await using StreamWriter partsWriter = new(
+            Path.Combine(directory, "classicpagewebparts.csv"),
+            false,
+            new UTF8Encoding(false));
+        using CsvWriter partsCsv = new(partsWriter, configuration);
+        partsCsv.WriteHeader<ClassicPageWebPart>();
+        await partsCsv.NextRecordAsync();
+
+        await using StreamWriter websWriter = new(
+            Path.Combine(directory, "classicwebsummaries.csv"),
+            false,
+            new UTF8Encoding(false));
+        using CsvWriter websCsv = new(websWriter, configuration);
+        websCsv.WriteHeader<ClassicWebSummary>();
+        await websCsv.NextRecordAsync();
+
+        await using StreamWriter sitesWriter = new(
+            Path.Combine(directory, "classicsitesummaries.csv"),
+            false,
+            new UTF8Encoding(false));
+        using CsvWriter sitesCsv = new(sitesWriter, configuration);
+        sitesCsv.WriteHeader<ClassicSiteSummary>();
+        await sitesCsv.NextRecordAsync();
+
+        await using StreamWriter publishingWriter = new(
+            Path.Combine(directory, "classicpublishingsitesummaries.csv"),
+            false,
+            new UTF8Encoding(false));
+        using CsvWriter publishingCsv = new(publishingWriter, configuration);
+        publishingCsv.WriteHeader<ClassicPublishingSiteSummary>();
+        await publishingCsv.NextRecordAsync();
+
+        StreamWriter? usageWriter = null;
+        CsvWriter? usageCsv = null;
+        if (!stream.Scope.Options.SkipUsageInformation)
         {
-            token.ThrowIfCancellationRequested();
-            csv.WriteRecord(row);
-            await csv.NextRecordAsync();
+            usageWriter = new StreamWriter(Path.Combine(directory, UsageCsv), false, new UTF8Encoding(false));
+            usageCsv = new CsvWriter(usageWriter, configuration);
+            usageCsv.WriteHeader<UsageCsvRow>();
+            await usageCsv.NextRecordAsync();
         }
 
-        string? usageStatus = source.Publication.Scope.Options.SkipUsageInformation ? null : UsageStatus(source);
+        long exportedPageCount = 0;
+        long aspxPageCount = 0;
+        long postsPageCount = 0;
+        long noExecuteTrueCount = 0;
+        long noExecuteFalseCount = 0;
+        long noExecuteUnknownCount = 0;
+        long physicalAspxCount = 0;
+        long omittedPageCount = 0;
+
+        string? currentSiteUrl = null;
+        List<ClassicWebSummary> siteWebs = [];
+        int sitePublishingPages = 0;
+        SortedSet<string> sitePublishingLayouts = new(StringComparer.Ordinal);
+        DateTime? siteLastPublishingUpdate = null;
+        HashSet<string> emittedPublishingSites = new(StringComparer.Ordinal);
+
+        async Task FlushSiteAsync()
+        {
+            if (currentSiteUrl == null) return;
+            if (siteWebs.Count > 0)
+            {
+                sitesCsv.WriteRecord(ClassicCompatibility.BuildSite(assessment, currentSiteUrl, siteWebs));
+                await sitesCsv.NextRecordAsync();
+            }
+
+            ClassicPublishingSiteSummary? existingPub = await context.ClassicPublishingSiteSummaries.AsNoTracking()
+                .SingleOrDefaultAsync(site => site.ScanId == assessment && site.SiteUrl == currentSiteUrl, token);
+            if (existingPub != null || sitePublishingPages > 0)
+            {
+                ClassicPublishingSiteSummary pub = existingPub ?? new ClassicPublishingSiteSummary
+                {
+                    ScanId = assessment,
+                    SiteUrl = currentSiteUrl,
+                };
+                pub.NumberOfPages = sitePublishingPages;
+                pub.NumberOfWebs = siteWebs.Count(web => web.IsClassicPublishingSite || web.ClassicPublishingPages > 0);
+                pub.UsedPageLayouts = string.Join(',', sitePublishingLayouts);
+                pub.LastPageUpdateDate = sitePublishingPages == 0 ? null : siteLastPublishingUpdate;
+                publishingCsv.WriteRecord(pub);
+                await publishingCsv.NextRecordAsync();
+                emittedPublishingSites.Add(currentSiteUrl);
+            }
+
+            siteWebs.Clear();
+            sitePublishingPages = 0;
+            sitePublishingLayouts.Clear();
+            siteLastPublishingUpdate = null;
+        }
+
+        try
+        {
+            await foreach ((string webKey, ClassicCompatibilityWebPayload webPayload) in stream.StreamWebsAsync(token))
+            {
+                token.ThrowIfCancellationRequested();
+                if (currentSiteUrl != null && currentSiteUrl != webPayload.Web.SiteUrl)
+                    await FlushSiteAsync();
+                currentSiteUrl = webPayload.Web.SiteUrl;
+
+                IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements> measurements =
+                    await stream.ReadMeasurementsForWebAsync(webKey, webPayload, token);
+                physicalAspxCount += webPayload.Files.LongCount(IsAspx);
+
+                ClassicPageCsvRow[] kept = SelectWebPages(
+                    assessment,
+                    stream.AnalysisRunId,
+                    stream.SnapshotId,
+                    stream.Scope,
+                    effectiveUsageStatus,
+                    stream.AuditByLocator,
+                    webPayload,
+                    measurements,
+                    out ClassicPageOmission[] omitted);
+
+                HashSet<string> selectedUrls = new(StringComparer.Ordinal);
+                foreach (ClassicPageCsvRow row in kept)
+                {
+                    pagesCsv.WriteRecord(row);
+                    await pagesCsv.NextRecordAsync();
+                    exportedPageCount++;
+                    if (row.ObjectKind == nameof(PageObjectKind.File)) aspxPageCount++;
+                    else if (row.ObjectKind == nameof(PageObjectKind.ListItem)) postsPageCount++;
+                    if (row.NoExecute == true) noExecuteTrueCount++;
+                    else if (row.NoExecute == false) noExecuteFalseCount++;
+                    else if (row.ObjectKind == nameof(PageObjectKind.File)) noExecuteUnknownCount++;
+                    if (row.PageUrl != null) selectedUrls.Add(row.PageUrl);
+
+                    if (row.PageType == "PublishingPage")
+                    {
+                        sitePublishingPages++;
+                        if (!string.IsNullOrEmpty(row.Layout)) sitePublishingLayouts.Add(row.Layout);
+                        if (siteLastPublishingUpdate == null || row.ModifiedAt > siteLastPublishingUpdate)
+                            siteLastPublishingUpdate = row.ModifiedAt;
+                    }
+
+                    if (usageCsv != null)
+                    {
+                        usageCsv.WriteRecord(new UsageCsvRow(
+                            row.ScanId,
+                            row.SiteUrl,
+                            row.PageUrl,
+                            row.AuditViewsCount,
+                            row.AuditCreatesCount,
+                            row.AuditEditsCount,
+                            row.AuditUniqueUsers,
+                            row.AuditWindowStart,
+                            row.AuditWindowEnd,
+                            row.UsageQueryStatus,
+                            row.UsageAttributionState,
+                            row.UsageQueryStatus == "succeeded" ? null : skipReason));
+                        await usageCsv.NextRecordAsync();
+                    }
+                }
+
+                foreach (ClassicPageOmission item in omitted)
+                {
+                    omittedCsv.WriteRecord(item);
+                    await omittedCsv.NextRecordAsync();
+                    omittedPageCount++;
+                }
+
+                Dictionary<string, HashSet<string>> webPartPagesInWeb = new(StringComparer.Ordinal);
+                foreach (ClassicPageWebPart part in webPayload.Parts)
+                {
+                    if (!selectedUrls.Contains(part.PageUrl)) continue;
+                    partsCsv.WriteRecord(part);
+                    await partsCsv.NextRecordAsync();
+                    if (!webPartPagesInWeb.TryGetValue(part.WebPartType, out HashSet<string>? urls))
+                    {
+                        urls = new(StringComparer.Ordinal);
+                        webPartPagesInWeb.Add(part.WebPartType, urls);
+                    }
+
+                    urls.Add(part.PageUrl);
+                }
+
+                foreach (KeyValuePair<string, HashSet<string>> pair in webPartPagesInWeb)
+                    webPartPageCounts[pair.Key] = webPartPageCounts.GetValueOrDefault(pair.Key) + pair.Value.Count;
+
+                ClassicWebSummary? webSummary = await context.ClassicWebSummaries.AsNoTracking()
+                    .SingleOrDefaultAsync(
+                        web => web.ScanId == assessment &&
+                               web.SiteUrl == webPayload.Web.SiteUrl &&
+                               web.WebUrl == webPayload.Web.WebUrl,
+                        token);
+                if (webSummary != null)
+                {
+                    webSummary.ClassicPages = kept.Length;
+                    webSummary.ClassicWikiPages = kept.Count(page => page.PageType == "WikiPage");
+                    webSummary.ClassicASPXPages = kept.Count(page => page.PageType == "ASPXPage");
+                    webSummary.ClassicBlogPages = kept.Count(page => page.PageType == "BlogPage");
+                    webSummary.ClassicWebPartPages = kept.Count(page => page.PageType == "WebPartPage");
+                    webSummary.ClassicPublishingPages = kept.Count(page => page.PageType == "PublishingPage");
+                    ClassicPageCsvRow[] measured = kept
+                        .Where(page => page.WebPartCount > 0 && page.MappingPercentage.HasValue)
+                        .ToArray();
+                    webSummary.PagesWithWebParts = measured.Length;
+                    webSummary.MappableWebPartPages = measured.Count(page => page.MappingPercentage == 100);
+                    webSummary.UnmappedWebPartPages = measured.Length - webSummary.MappableWebPartPages;
+                    webSummary.AvgMappingPercentage = measured.Length == 0
+                        ? 0
+                        : measured.Average(page =>
+                            page.MappingPercentage ??
+                            throw new SnapshotIntegrityException("A measured readiness row has no mapping percentage."));
+                    webSummary.UncustomizedHomePages = kept.Count(page => page.UncustomizedHomePage == true);
+                    webSummary.AggregatedRemediationCodes = string.Join(
+                        ',',
+                        (webSummary.AggregatedRemediationCodes ?? "").Split(',')
+                        .Where(code => !string.IsNullOrEmpty(code) &&
+                                       code is not ("CP1" or "CP2" or "CP3" or "CP4" or "CP5"))
+                        .Concat(kept.Select(page => page.RemediationCode).Where(code => !string.IsNullOrEmpty(code)))
+                        .Distinct(StringComparer.Ordinal)
+                        .OrderBy(code => code, StringComparer.Ordinal));
+                    websCsv.WriteRecord(webSummary);
+                    await websCsv.NextRecordAsync();
+                    siteWebs.Add(webSummary);
+                }
+            }
+
+            await FlushSiteAsync();
+
+            // Retain any ClassicPublishingSiteSummary rows whose site had no webs in the streamed publication.
+            await foreach (ClassicPublishingSiteSummary extraPub in context.ClassicPublishingSiteSummaries.AsNoTracking()
+                               .Where(site => site.ScanId == assessment)
+                               .OrderBy(site => site.SiteUrl)
+                               .AsAsyncEnumerable()
+                               .WithCancellation(token))
+            {
+                if (emittedPublishingSites.Contains(extraPub.SiteUrl)) continue;
+                extraPub.NumberOfPages = 0;
+                extraPub.NumberOfWebs = 0;
+                extraPub.UsedPageLayouts = string.Empty;
+                extraPub.LastPageUpdateDate = null;
+                publishingCsv.WriteRecord(extraPub);
+                await publishingCsv.NextRecordAsync();
+            }
+        }
+        finally
+        {
+            usageCsv?.Dispose();
+            if (usageWriter != null) await usageWriter.DisposeAsync();
+        }
+
+        await WriteRowsAsync(
+            directory,
+            "classicwebpartunique.csv",
+            webPartPageCounts.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => new ClassicWebPartUnique
+                {
+                    ScanId = assessment,
+                    WebPartType = pair.Key,
+                    InMappingFile =
+                        mappings.TryGetValue(pair.Key, out bool mapped)
+                            ? mapped
+                            : throw new SnapshotIntegrityException(
+                                "Selected web-part type has no committed mapping summary."),
+                    PageCount = pair.Value,
+                }),
+            configuration,
+            token);
+
         await WriteSummaryAsync(
             directory,
             new PageExportSummary(
                 "classic-pages-csv/v1",
-                assessmentId,
+                assessment,
                 "NativePublication;NoExecuteIsNotTrueAndExactHandlerAndNotListFamilyUnionPosts301",
-                source.AnalysisRunId,
-                source.SnapshotId,
-                rows.LongLength,
-                rows.LongCount(row => row.ObjectKind == nameof(PageObjectKind.File)),
-                rows.LongCount(row => row.ObjectKind == nameof(PageObjectKind.ListItem)),
-                rows.LongCount(row => row.NoExecute == true),
-                rows.LongCount(row => row.NoExecute == false),
-                rows.LongCount(row => row.ObjectKind == nameof(PageObjectKind.File) && row.NoExecute == null),
+                stream.AnalysisRunId,
+                stream.SnapshotId,
+                exportedPageCount,
+                aspxPageCount,
+                postsPageCount,
+                noExecuteTrueCount,
+                noExecuteFalseCount,
+                noExecuteUnknownCount,
                 0,
-                source.Publication.Files.LongCount(IsAspx),
-                omitted.LongLength,
+                physicalAspxCount,
+                omittedPageCount,
                 usageStatus,
-                usageStatus == null ? null : UsageSkipReason(source, usageStatus)),
+                skipReason),
             token);
-        await WriteRowsAsync(directory, OmittedCsv, omitted, configuration, token);
-        await ExportRelatedAsync(context, source, rows, directory, configuration, token);
     }
+
+    private static ClassicPageCsvRow[] SelectWebPages(
+        Guid assessmentId,
+        Guid analysisRunId,
+        Guid snapshotId,
+        Contracts.Module.ClassicCollectionScope scope,
+        string usageQueryStatus,
+        IReadOnlyDictionary<string, List<ClassicAuditPageStats>>? auditByLocator,
+        ClassicCompatibilityWebPayload webPayload,
+        IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements> measurements,
+        out ClassicPageOmission[] omitted)
+    {
+        Dictionary<PageIdentity, ClassicPageRow> pages = webPayload.Pages.ToDictionary(page =>
+            page.Identity?.Validated() ?? throw new SnapshotIntegrityException("CSV Page has no native identity."));
+        if (webPayload.Files.Any(file => file.ScanId != assessmentId) ||
+            pages.Values.Any(page => page.ScanId != assessmentId))
+            throw new SnapshotIntegrityException("Native report objects belong to a different assessment.");
+
+        List<ClassicPageCsvRow> selected = [];
+        List<ClassicPageOmission> left = [];
+        foreach (SPFile facts in webPayload.Files.Where(IsAspx))
+        {
+            AspxCsvRow file = new(facts);
+            string? type = SelectedPageType(file);
+            if (type == null) continue;
+            PageIdentity identity = PageIdentity.File(facts.SiteCollectionId, facts.FileUniqueId);
+            if (!pages.TryGetValue(identity, out ClassicPageRow? page))
+            {
+                left.Add(ClassicPageOmission.Of(facts, identity, type));
+                continue;
+            }
+
+            selected.Add(
+                new(
+                    page,
+                    file,
+                    type,
+                    analysisRunId,
+                    snapshotId,
+                    measurements.GetValueOrDefault(identity)));
+        }
+
+        foreach (ClassicPageRow page in
+                 pages.Values.Where(page => page.Identity!.ObjectKind == PageObjectKind.ListItem))
+        {
+            if (page.ListTemplate != 301)
+                throw new SnapshotIntegrityException("Independent Page export requires an observed Posts template.");
+            selected.Add(new(page, null, "BlogPage", analysisRunId, snapshotId));
+        }
+
+        Dictionary<(string Site, string Web, string Url), PageIdentity> owners = ClassicCompatibility.AddressOwners(
+            selected.Select(row => (row.Identity, row.SiteUrl, row.WebUrl, row.PageUrl)));
+        List<ClassicPageCsvRow> kept = [];
+        foreach (ClassicPageCsvRow row in selected)
+        {
+            if (string.IsNullOrWhiteSpace(row.PageUrl))
+            {
+                left.Add(ClassicPageOmission.Of(row, ClassicPageOmission.NoAddress));
+                continue;
+            }
+
+            PageIdentity owner = owners[ClassicCompatibility.AddressKey(row.SiteUrl, row.WebUrl, row.PageUrl)];
+            if (owner != row.Identity)
+            {
+                left.Add(ClassicPageOmission.Of(row, ClassicPageOmission.SharedAddress, owner));
+                continue;
+            }
+
+            kept.Add(row);
+        }
+
+        Contracts.Web.WebFacts web = webPayload.Web;
+        foreach (ClassicPageCsvRow row in kept)
+        {
+            ApplyUsage(row, scope, usageQueryStatus, auditByLocator);
+            bool sameWeb = web.SiteCollectionId == row.SiteCollectionId && web.WebId == row.WebId;
+            row.CanModernizeReadState = sameWeb ? web.CanModernizeState.Status : "NotAcquired";
+            row.WebHomeFallbackReadState = sameWeb ? web.HomeFallbackState.Status : "NotAcquired";
+            if (row.HomePage == true && sameWeb && web.CanModernizeState.Succeeded)
+                row.UncustomizedHomePage = web.CanModernizeHomepage;
+            else if (row.HomePage == true && measurements.GetValueOrDefault(row.Identity)?.HomeFallbackKnown == true)
+                row.UncustomizedHomePage = pages[row.Identity].UncustomizedHomePage;
+        }
+
+        omitted = left.OrderBy(row => row.ContentKey, StringComparer.Ordinal).ToArray();
+        return kept.OrderBy(row => row.ContentKey, StringComparer.Ordinal).ToArray();
+    }
+
+    private static void ApplyUsage(
+        ClassicPageCsvRow row,
+        Contracts.Module.ClassicCollectionScope scope,
+        string queryStatus,
+        IReadOnlyDictionary<string, List<ClassicAuditPageStats>>? auditByLocator) =>
+        ApplyUsageCore(
+            row,
+            scope,
+            queryStatus,
+            auditByLocator == null
+                ? null
+                : key => auditByLocator.TryGetValue(key, out List<ClassicAuditPageStats>? list)
+                    ? list
+                    : Enumerable.Empty<ClassicAuditPageStats>());
+
+    private sealed record UsageCsvRow(
+        Guid ScanId,
+        string SiteUrl,
+        string? PageUrl,
+        int? AuditViewsCount,
+        int? AuditCreatesCount,
+        int? AuditEditsCount,
+        int? AuditUniqueUsers,
+        DateTime? AuditWindowStart,
+        DateTime? AuditWindowEnd,
+        string? QueryStatus,
+        string? UsageAttributionState,
+        string? SkipReason);
 
     /// <summary>
     /// Reads how many Pages the export in this folder left out for this assessment. A missing summary, or one written
@@ -198,16 +596,21 @@ internal static class ClassicReportCsvProjection
     /// request or no query could be sent, <c>notcollected</c> without any query, <c>succeeded</c> when every query
     /// succeeded, <c>partial</c> when some did, and <c>failed</c> otherwise.
     /// </summary>
-    internal static string UsageStatus(ClassicReportSource source)
+    internal static string UsageStatus(ClassicReportSource source) =>
+        UsageStatus(source.Publication.Scope.Options.SkipUsageInformation, source.AuditChunks);
+
+    internal static string UsageStatus(
+        bool skipUsageInformation,
+        Contracts.Audit.ClassicPageAuditChunkSource[] auditChunks)
     {
-        if (source.Publication.Scope.Options.SkipUsageInformation) return "skipped";
-        if (source.AuditChunks.Length == 0) return "notcollected";
-        int succeeded = source.AuditChunks.Count(chunk => chunk.Status == "succeeded");
-        return succeeded == source.AuditChunks.Length
+        if (skipUsageInformation) return "skipped";
+        if (auditChunks.Length == 0) return "notcollected";
+        int succeeded = auditChunks.Count(chunk => chunk.Status == "succeeded");
+        return succeeded == auditChunks.Length
             ? "succeeded"
             : succeeded > 0
                 ? "partial"
-                : source.AuditChunks.All(chunk => chunk.Status == "skipped")
+                : auditChunks.All(chunk => chunk.Status == "skipped")
                     ? "skipped"
                     : "failed";
     }
@@ -218,10 +621,15 @@ internal static class ClassicReportCsvProjection
     /// are listed and the remaining ones are counted. Each reason is one line of at most 200 characters. Complete
     /// usage has no reason.
     /// </summary>
-    internal static string? UsageSkipReason(ClassicReportSource source, string status)
+    internal static string? UsageSkipReason(ClassicReportSource source, string status) =>
+        UsageSkipReason(source.AuditChunks, status);
+
+    internal static string? UsageSkipReason(
+        Contracts.Audit.ClassicPageAuditChunkSource[] auditChunks,
+        string status)
     {
         if (status == "succeeded") return null;
-        string[] reasons = source.AuditChunks.Select(chunk => OneLine(chunk.Error))
+        string[] reasons = auditChunks.Select(chunk => OneLine(chunk.Error))
             .Where(reason => reason.Length > 0)
             .GroupBy(reason => reason.Split(':')[0], StringComparer.Ordinal)
             .OrderBy(kind => kind.Key, StringComparer.Ordinal)
@@ -242,140 +650,6 @@ internal static class ClassicReportCsvProjection
                 new[] { '\r', '\n', '\t' },
                 StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         return line.Length <= 200 ? line : line[..200] + "...";
-    }
-
-    /// <summary>
-    /// Rebuilds exported page-dependent rollups and part/usage inventories from the same selected Pages without writing database tables.
-    /// Retained non-page component counts, the stored modern page count and publishing master-page metadata are
-    /// unchanged.
-    /// </summary>
-    private static async Task ExportRelatedAsync(
-        ScanContext context,
-        ClassicReportSource source,
-        ClassicPageCsvRow[] pages,
-        string directory,
-        CsvConfiguration configuration,
-        CancellationToken token)
-    {
-        Guid assessment = source.AssessmentId;
-        HashSet<(string Site, string Web, string Url)> selected = pages
-            .Select(page => (page.SiteUrl, page.WebUrl, page.PageUrl!))
-            .ToHashSet();
-        ClassicPageWebPart[] parts = source.Publication.Parts
-            .Where(part => selected.Contains((part.SiteUrl, part.WebUrl, part.PageUrl)))
-            .ToArray();
-        List<ClassicWebSummary> webs = await context.ClassicWebSummaries.AsNoTracking()
-            .Where(web => web.ScanId == assessment)
-            .ToListAsync(token);
-        foreach (ClassicWebSummary web in webs)
-        {
-            ClassicPageCsvRow[] owned = pages.Where(page => page.SiteUrl == web.SiteUrl && page.WebUrl == web.WebUrl)
-                .ToArray();
-            web.ClassicPages = owned.Length;
-            web.ClassicWikiPages = owned.Count(page => page.PageType == "WikiPage");
-            web.ClassicASPXPages = owned.Count(page => page.PageType == "ASPXPage");
-            web.ClassicBlogPages = owned.Count(page => page.PageType == "BlogPage");
-            web.ClassicWebPartPages = owned.Count(page => page.PageType == "WebPartPage");
-            web.ClassicPublishingPages = owned.Count(page => page.PageType == "PublishingPage");
-            ClassicPageCsvRow[] measured = owned.Where(page => page.WebPartCount > 0 && page.MappingPercentage.HasValue)
-                .ToArray();
-            web.PagesWithWebParts = measured.Length;
-            web.MappableWebPartPages = measured.Count(page => page.MappingPercentage == 100);
-            web.UnmappedWebPartPages = measured.Length - web.MappableWebPartPages;
-            web.AvgMappingPercentage = measured.Length == 0
-                ? 0
-                : measured.Average(page =>
-                    page.MappingPercentage ??
-                    throw new SnapshotIntegrityException("A measured readiness row has no mapping percentage."));
-            web.UncustomizedHomePages = owned.Count(page => page.UncustomizedHomePage == true);
-            web.AggregatedRemediationCodes = string.Join(
-                ',',
-                (web.AggregatedRemediationCodes ?? "").Split(',')
-                .Where(code => !string.IsNullOrEmpty(code) && code is not ("CP1" or "CP2" or "CP3" or "CP4" or "CP5"))
-                .Concat(owned.Select(page => page.RemediationCode).Where(code => !string.IsNullOrEmpty(code)))
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(code => code, StringComparer.Ordinal));
-        }
-
-        await WriteRowsAsync(directory, "classicpagewebparts.csv", parts, configuration, token);
-        Dictionary<string, bool> mappings = await context.ClassicWebPartUniques.AsNoTracking()
-            .Where(part => part.ScanId == assessment)
-            .ToDictionaryAsync(part => part.WebPartType, part => part.InMappingFile, token);
-        await WriteRowsAsync(
-            directory,
-            "classicwebpartunique.csv",
-            parts.GroupBy(part => part.WebPartType)
-                .OrderBy(group => group.Key, StringComparer.Ordinal)
-                .Select(group => new ClassicWebPartUnique
-                {
-                    ScanId = assessment,
-                    WebPartType = group.Key,
-                    InMappingFile =
-                        mappings.TryGetValue(group.Key, out bool mapped)
-                            ? mapped
-                            : throw new SnapshotIntegrityException(
-                                "Selected web-part type has no committed mapping summary."),
-                    PageCount = group.Select(part => (part.SiteUrl, part.WebUrl, part.PageUrl)).Distinct().Count(),
-                }),
-            configuration,
-            token);
-        await WriteRowsAsync(directory, "classicwebsummaries.csv", webs, configuration, token);
-        await WriteRowsAsync(
-            directory,
-            "classicsitesummaries.csv",
-            webs.GroupBy(web => web.SiteUrl).Select(group => ClassicCompatibility.BuildSite(assessment, group)),
-            configuration,
-            token);
-        List<ClassicPublishingSiteSummary> publishing = await context.ClassicPublishingSiteSummaries.AsNoTracking()
-            .Where(site => site.ScanId == assessment)
-            .ToListAsync(token);
-        foreach (string siteUrl in pages.Where(page => page.PageType == "PublishingPage")
-                     .Select(page => page.SiteUrl)
-                     .Distinct(StringComparer.Ordinal))
-            if (publishing.All(site => site.SiteUrl != siteUrl))
-                publishing.Add(new ClassicPublishingSiteSummary { ScanId = assessment, SiteUrl = siteUrl });
-        foreach (ClassicPublishingSiteSummary site in publishing)
-        {
-            ClassicPageCsvRow[] owned = pages
-                .Where(page => page.SiteUrl == site.SiteUrl && page.PageType == "PublishingPage")
-                .ToArray();
-            site.NumberOfPages = owned.Length;
-            site.NumberOfWebs = webs.Count(web =>
-                web.SiteUrl == site.SiteUrl && (web.IsClassicPublishingSite || web.ClassicPublishingPages > 0));
-            site.UsedPageLayouts = string.Join(
-                ',',
-                owned.Select(page => page.Layout)
-                    .Where(layout => !string.IsNullOrEmpty(layout))
-                    .Distinct(StringComparer.Ordinal)
-                    .OrderBy(layout => layout, StringComparer.Ordinal));
-            site.LastPageUpdateDate = owned.Length == 0 ? null : owned.Max(page => page.ModifiedAt);
-        }
-
-        await WriteRowsAsync(directory, "classicpublishingsitesummaries.csv", publishing, configuration, token);
-        if (!source.Publication.Scope.Options.SkipUsageInformation)
-        {
-            string? skipReason = UsageSkipReason(source, UsageStatus(source));
-            await WriteRowsAsync(
-                directory,
-                UsageCsv,
-                pages.Select(page => new
-                {
-                    page.ScanId,
-                    page.SiteUrl,
-                    page.PageUrl,
-                    page.AuditViewsCount,
-                    page.AuditCreatesCount,
-                    page.AuditEditsCount,
-                    page.AuditUniqueUsers,
-                    page.AuditWindowStart,
-                    page.AuditWindowEnd,
-                    QueryStatus = page.UsageQueryStatus,
-                    page.UsageAttributionState,
-                    SkipReason = page.UsageQueryStatus == "succeeded" ? null : skipReason,
-                }),
-                configuration,
-                token);
-        }
     }
 
     /// <summary>Writes a fixed related CSV schema from its selected native projection, including the header for empty results.</summary>
@@ -617,36 +891,43 @@ internal static class ClassicReportCsvProjection
     /// Joins usage to the exact content locator including the Posts item query, never to its shared renderer.
     /// Failed, skipped and uncollected queries retain null counts; partial counts remain explicitly labelled partial.
     /// </summary>
-    private static void ApplyUsage(ClassicPageCsvRow row, ClassicReportSource source, UsageIndex usage)
+    private static void ApplyUsage(ClassicPageCsvRow row, ClassicReportSource source, UsageIndex usage) =>
+        ApplyUsageCore(
+            row,
+            source.Publication.Scope,
+            usage.QueryStatus,
+            usage.Stats == null ? null : key => usage.Stats[key]);
+
+    private static void ApplyUsageCore(
+        ClassicPageCsvRow row,
+        Contracts.Module.ClassicCollectionScope scope,
+        string queryStatus,
+        Func<string, IEnumerable<ClassicAuditPageStats>>? lookupByLocatorKey)
     {
-        row.AuditWindowStart = source.Publication.Scope.AuditWindowStart;
-        row.AuditWindowEnd = source.Publication.Scope.AuditWindowEnd;
-        row.UsageQueryStatus = usage.QueryStatus;
-        if (usage.Stats == null) return;
+        row.AuditWindowStart = scope.AuditWindowStart;
+        row.AuditWindowEnd = scope.AuditWindowEnd;
+        row.UsageQueryStatus = queryStatus;
+        if (lookupByLocatorKey == null) return;
         string? locator = row.PageUrl == null
             ? null
             : new Uri(row.SiteUrl).GetLeftPart(UriPartial.Authority) + row.PageUrl;
         if (row.PageUrl?.StartsWith("https://", StringComparison.OrdinalIgnoreCase) == true) locator = row.PageUrl;
         // The absolute and server-relative locators are tried independently; a statistic is never counted twice.
-        IEnumerable<ClassicAuditPageStats> absolute = locator == null
-            ? Enumerable.Empty<ClassicAuditPageStats>()
-            : usage.Stats[ClassicPageAuditAnalysis.LocatorKey(locator)];
-        IEnumerable<ClassicAuditPageStats> relative =
-            row.PageUrl?.StartsWith('/') == true && !string.Equals(row.PageUrl, locator, StringComparison.Ordinal)
-                ? usage.Stats[ClassicPageAuditAnalysis.LocatorKey(row.PageUrl)]
-                : Enumerable.Empty<ClassicAuditPageStats>();
-        ClassicAuditPageStats[] stats = absolute.Concat(relative).ToArray();
-        if (row.ObjectKind == nameof(PageObjectKind.ListItem) && stats.Length == 0)
+        List<ClassicAuditPageStats> stats = [];
+        if (locator != null) stats.AddRange(lookupByLocatorKey(ClassicPageAuditAnalysis.LocatorKey(locator)));
+        if (row.PageUrl?.StartsWith('/') == true && !string.Equals(row.PageUrl, locator, StringComparison.Ordinal))
+            stats.AddRange(lookupByLocatorKey(ClassicPageAuditAnalysis.LocatorKey(row.PageUrl)));
+        if (row.ObjectKind == nameof(PageObjectKind.ListItem) && stats.Count == 0)
         {
             row.UsageAttributionState = "ItemLocatorNotObserved";
             return;
         }
 
-        row.UsageAttributionState = stats.Length == 0 ? "CoveredFileNoEvents" : "ExactContentLocator";
+        row.UsageAttributionState = stats.Count == 0 ? "CoveredFileNoEvents" : "ExactContentLocator";
         row.AuditViewsCount = stats.Sum(stat => stat.Views);
         row.AuditCreatesCount = stats.Sum(stat => stat.Creates);
         row.AuditEditsCount = stats.Sum(stat => stat.Edits);
-        row.AuditUniqueUsers = stats.Length == 1
+        row.AuditUniqueUsers = stats.Count == 1
             ? stats[0].UserHashes.Distinct(StringComparer.Ordinal).Count()
             : stats.SelectMany(stat => stat.UserHashes).Distinct(StringComparer.Ordinal).Count();
     }

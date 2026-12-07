@@ -1,4 +1,5 @@
 #nullable enable
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using PnP.Scanning.Core.Pipeline.Collection.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
@@ -47,10 +48,8 @@ internal sealed partial class PipelineStore
                 PhaseRunRow? phase = await db.PhaseRuns.SingleAsync(x => x.RunId == runId, token);
                 if (phase.Kind != PhaseKind.Analysis || phase.Status != ScanStatus.Running)
                     throw new InvalidOperationException("Only a running analysis can finish.");
-                PinnedManifest? manifest = await AnalysisManifestAsync(db, runId, token);
-                IReadOnlySet<Guid>? completed = await CompletedResultsAsync(db, runId, token);
-                if (!completed.SetEquals(manifest.Members.Keys))
-                    throw new SnapshotIntegrityException("Analysis has uncommitted source records.");
+                PinnedManifest? manifest = await AnalysisManifestAsync(db, runId, token, collectFingerprints: false);
+                await VerifyAllResultsCommittedAsync(db, runId, manifest, token);
                 phase.Status = ScanStatus.Finished;
                 phase.EndedAtUtc = DateTime.UtcNow;
                 await UpdateParentAsync(db, phase, token);
@@ -129,7 +128,7 @@ internal sealed partial class PipelineStore
                     snapshot.MemberIdsJson != null || root.Status != ScanStatus.Queued || root.ParentRunId != null ||
                     root.CompletedRecords != 0 || collectionChild is { Status: not ScanStatus.Queued })
                     throw new ArgumentException("New collection requires an unsealed input and queued phases.");
-                _ = SnapshotManifest.Build(snapshot, []);
+                SnapshotManifest.ValidateHeader(snapshot);
                 _ = PipelineRunSettings.Read(root);
                 if (adoptLegacy)
                 {
@@ -218,7 +217,7 @@ internal sealed partial class PipelineStore
                 SourceSnapshotRow? snapshot = await db.SourceSnapshots.SingleAsync(
                     x => x.SnapshotId == root.SnapshotId,
                     token);
-                SnapshotManifest? manifest = await ValidateSnapshotAsync(db, snapshot, token);
+                StreamedManifest manifest = await ValidateSnapshotAsync(db, snapshot, token, collectFingerprints: false);
                 PhaseRunRow? savedRoot = await db.PhaseRuns.SingleAsync(x => x.RunId == root.RunId, token);
                 if (savedRoot.CurrentPhase != PhaseKind.Analysis || savedRoot.CheckpointJson == null ||
                     new VersionedJson(savedRoot.CheckpointJson).Value.GetProperty("manifestDigest").GetString() !=
@@ -237,7 +236,7 @@ internal sealed partial class PipelineStore
                     SnapshotId = root.SnapshotId,
                     RuleVersion = root.RuleVersion,
                     ParametersJson = settings.Serialize(),
-                    TotalRecords = manifest.Members.Count,
+                    TotalRecords = manifest.MemberCount,
                     CreatedAtUtc = DateTime.UtcNow,
                 };
                 db.PhaseRuns.Add(child);
@@ -450,6 +449,69 @@ internal sealed partial class PipelineStore
                 .SingleAsync(x => x.SnapshotId == snapshotId && x.ObservationId == observationId, cancellationToken);
             SnapshotManifest.ValidateContent(row);
             return Observation(row);
+        }
+
+        public async Task<bool> ContainsIdentityAsync(string sourceIdentity, CancellationToken cancellationToken)
+        {
+            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
+            return await db.SourceObservations.AsNoTracking()
+                .AnyAsync(x => x.SnapshotId == snapshotId && x.SourceIdentity == sourceIdentity, cancellationToken);
+        }
+
+        public async Task<CollectedObservation?> TryReadByIdentityAsync(
+            string sourceIdentity,
+            CancellationToken cancellationToken)
+        {
+            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
+            SourceObservationRow? row = await db.SourceObservations.AsNoTracking()
+                .SingleOrDefaultAsync(
+                    x => x.SnapshotId == snapshotId && x.SourceIdentity == sourceIdentity,
+                    cancellationToken);
+            if (row == null) return null;
+            SnapshotManifest.ValidateContent(row);
+            return Observation(row);
+        }
+
+        public async IAsyncEnumerable<CollectedObservation> ReadByPrefixAsync(
+            string identityPrefix,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            string upper = NextPrefix(identityPrefix);
+            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
+            await foreach (SourceObservationRow row in db.SourceObservations.AsNoTracking()
+                               .Where(x => x.SnapshotId == snapshotId &&
+                                           string.Compare(x.SourceIdentity, identityPrefix) >= 0 &&
+                                           string.Compare(x.SourceIdentity, upper) < 0)
+                               .OrderBy(x => x.SourceIdentity)
+                               .AsAsyncEnumerable()
+                               .WithCancellation(cancellationToken))
+            {
+                SnapshotManifest.ValidateContent(row);
+                yield return Observation(row);
+            }
+        }
+
+        public async IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
+            await foreach (var row in db.SourceObservations.AsNoTracking()
+                               .Where(x => x.SnapshotId == snapshotId)
+                               .OrderBy(x => x.SourceIdentity)
+                               .Select(x => new
+                               {
+                                   x.ObservationId,
+                                   x.SourceIdentity,
+                                   x.AcquisitionStatus,
+                                   x.MetadataJson,
+                               })
+                               .AsAsyncEnumerable()
+                               .WithCancellation(cancellationToken))
+                yield return new(
+                    row.ObservationId,
+                    row.SourceIdentity,
+                    row.AcquisitionStatus,
+                    CollectionJson.TryKind(row.MetadataJson));
         }
 
         /// <summary>

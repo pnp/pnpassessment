@@ -152,7 +152,7 @@ internal sealed class ClassicPageAuditCollector(
         while (true)
         {
             string? key = chunk + "|" + poll++;
-            if (!journal.Contains("AuditPoll", key)) await Task.Delay(pollInterval ?? TimeSpan.FromSeconds(60), token);
+            if (!await journal.ContainsAsync("AuditPoll", key, token)) await Task.Delay(pollInterval ?? TimeSpan.FromSeconds(60), token);
             ClassicAuditHttpReceipt? receipt = await journal.ReadOrAcquireAsync(
                 "AuditPoll",
                 key,

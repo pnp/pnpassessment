@@ -1,5 +1,6 @@
 #nullable enable
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
@@ -20,6 +21,22 @@ internal sealed partial class PipelineStore
     }
 
     internal string RootDirectory { get; }
+
+    /// <summary>Computes the exclusive ordinal upper bound for an indexed SQLite prefix range scan.</summary>
+    internal static string NextPrefix(string prefix)
+    {
+        if (string.IsNullOrEmpty(prefix))
+            throw new ArgumentException("A nonempty prefix is required.", nameof(prefix));
+        for (int i = prefix.Length - 1; i >= 0; i--)
+        {
+            if (prefix[i] == char.MaxValue) continue;
+            char[] chars = prefix[..(i + 1)].ToCharArray();
+            chars[i] = (char)(chars[i] + 1);
+            return new string(chars);
+        }
+
+        throw new ArgumentException("Prefix cannot compute an exclusive ordinal upper bound.", nameof(prefix));
+    }
 
     internal string DatabasePath(Guid assessmentId)
     {
@@ -131,6 +148,74 @@ internal sealed partial class PipelineStore
             var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
             return await ReadSelectedObservationAsync(db, seal, observationId, pinned!, cancellationToken);
         }
+
+        public async Task<SourceRecord?> TryReadByIdentityAsync(
+            string sourceIdentity,
+            CancellationToken cancellationToken)
+        {
+            if (pinned == null) await OpenAsync(cancellationToken);
+            using var db = store.CreateContext(assessmentId, readOnly: true);
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
+            ValidateSeal(seal, pinned!);
+            SourceObservationRow? observation = await db.SourceObservations.AsNoTracking()
+                .SingleOrDefaultAsync(
+                    x => x.SnapshotId == snapshotId && x.SourceIdentity == sourceIdentity,
+                    cancellationToken);
+            return observation == null ? null : ValidateAndDetachObservation(seal, observation, pinned!);
+        }
+
+        public async IAsyncEnumerable<SourceRecord> ReadByPrefixAsync(
+            string identityPrefix,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            if (pinned == null) await OpenAsync(cancellationToken);
+            string upper = NextPrefix(identityPrefix);
+            using var db = store.CreateContext(assessmentId, readOnly: true);
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
+            ValidateSeal(seal, pinned!);
+            await foreach (SourceObservationRow observation in db.SourceObservations.AsNoTracking()
+                               .Where(x => x.SnapshotId == snapshotId &&
+                                           string.Compare(x.SourceIdentity, identityPrefix) >= 0 &&
+                                           string.Compare(x.SourceIdentity, upper) < 0)
+                               .OrderBy(x => x.SourceIdentity)
+                               .AsAsyncEnumerable()
+                               .WithCancellation(cancellationToken))
+                yield return ValidateAndDetachObservation(seal, observation, pinned!);
+        }
+
+        public async IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            if (pinned == null) await OpenAsync(cancellationToken);
+            using var db = store.CreateContext(assessmentId, readOnly: true);
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
+            ValidateSeal(seal, pinned!);
+            await foreach (var row in db.SourceObservations.AsNoTracking()
+                               .Where(x => x.SnapshotId == snapshotId)
+                               .OrderBy(x => x.SourceIdentity)
+                               .Select(x => new
+                               {
+                                   x.ObservationId,
+                                   x.SourceIdentity,
+                                   x.AcquisitionStatus,
+                                   x.MetadataJson,
+                               })
+                               .AsAsyncEnumerable()
+                               .WithCancellation(cancellationToken))
+            {
+                if (!pinned!.Fingerprints.ContainsKey(row.ObservationId))
+                    throw new SnapshotIntegrityException(
+                        $"Observation {row.ObservationId} is not a member of the sealed snapshot.");
+                yield return new(
+                    row.ObservationId,
+                    row.SourceIdentity,
+                    row.AcquisitionStatus,
+                    PnP.Scanning.Core.Pipeline.Contracts.Shared.CollectionJson.TryKind(row.MetadataJson));
+            }
+        }
     }
 
     private sealed class AnalysisWriteCapability(PipelineStore store, Guid assessmentId, Guid runId)
@@ -167,22 +252,17 @@ internal sealed partial class PipelineStore
 
     private sealed class PinnedManifest
     {
-        internal PinnedManifest(SnapshotManifest manifest, DateTime sealedAtUtc)
+        internal PinnedManifest(StreamedManifest manifest, DateTime sealedAtUtc)
         {
             Manifest = manifest;
             SealedAtUtc = sealedAtUtc;
-            Json = manifest.Serialize();
-            Digest = SnapshotManifest.Digest(Json);
-            MemberIdsJson = manifest.MemberIds();
-            Members = manifest.Members.ToDictionary(x => x.ObservationId);
         }
 
-        internal SnapshotManifest Manifest { get; }
+        internal StreamedManifest Manifest { get; }
         internal DateTime SealedAtUtc { get; }
-        internal string Json { get; }
-        internal string Digest { get; }
-        internal string MemberIdsJson { get; }
-        internal IReadOnlyDictionary<Guid, ManifestMember> Members { get; }
+        internal string Digest => Manifest.ManifestDigest;
+        internal int MemberCount => Manifest.MemberCount;
+        internal IReadOnlyDictionary<Guid, MemberFingerprint> Fingerprints => Manifest.Fingerprints;
     }
 
     /// <summary>

@@ -20,19 +20,7 @@ internal static class AnalysisReportDigest
             bool first = true;
             foreach (AnalysisReportRow row in rows.OrderBy(x => x.Kind, StringComparer.Ordinal)
                          .ThenBy(x => x.Key, StringComparer.Ordinal))
-            {
-                if (!first) output.Write(',');
-                first = false;
-                output.Write("{\"Kind\":");
-                WriteString(output, row.Kind);
-                output.Write(",\"Key\":");
-                WriteString(output, row.Key);
-                output.Write(",\"Ordinal\":");
-                output.Write(row.Ordinal.ToString(CultureInfo.InvariantCulture));
-                output.Write(",\"payload\":");
-                WriteString(output, row.Payload.Json);
-                output.Write('}');
-            }
+                WriteRow(output, row.Kind, row.Key, row.Ordinal, row.Payload.Json, ref first);
 
             output.Write(']');
         }
@@ -41,6 +29,51 @@ internal static class AnalysisReportDigest
         return Convert
             .ToHexString(algorithm.Hash ?? throw new CryptographicException("The report digest did not finalize."))
             .ToLowerInvariant();
+    }
+
+    /// <summary>Streams the same ordered properties, default JSON escaping and BOM-free UTF-8 bytes from already-ordered rows.</summary>
+    internal static async Task<string> ComputeOrderedAsync(
+        IAsyncEnumerable<(string Kind, string Key, int Ordinal, string PayloadJson)> orderedRows,
+        CancellationToken token)
+    {
+        using SHA256 algorithm = SHA256.Create();
+        using CryptoStream crypto = new(Stream.Null, algorithm, CryptoStreamMode.Write);
+        using (StreamWriter output = new(crypto, new UTF8Encoding(false), 8192, leaveOpen: true))
+        {
+            output.Write('[');
+            bool first = true;
+            await foreach ((string kind, string key, int ordinal, string payloadJson) in orderedRows.WithCancellation(
+                               token))
+                WriteRow(output, kind, key, ordinal, payloadJson, ref first);
+
+            output.Write(']');
+        }
+
+        crypto.FlushFinalBlock();
+        return Convert
+            .ToHexString(algorithm.Hash ?? throw new CryptographicException("The report digest did not finalize."))
+            .ToLowerInvariant();
+    }
+
+    private static void WriteRow(
+        TextWriter output,
+        string kind,
+        string key,
+        int ordinal,
+        string payloadJson,
+        ref bool first)
+    {
+        if (!first) output.Write(',');
+        first = false;
+        output.Write("{\"Kind\":");
+        WriteString(output, kind);
+        output.Write(",\"Key\":");
+        WriteString(output, key);
+        output.Write(",\"Ordinal\":");
+        output.Write(ordinal.ToString(CultureInfo.InvariantCulture));
+        output.Write(",\"payload\":");
+        WriteString(output, payloadJson);
+        output.Write('}');
     }
 
     /// <summary>Encodes the remaining complete input through a fixed destination buffer, preserving surrogate pairs and default JSON escaping.</summary>

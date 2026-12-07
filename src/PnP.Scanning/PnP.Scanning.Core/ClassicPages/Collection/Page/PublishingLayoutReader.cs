@@ -9,22 +9,26 @@ using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 namespace PnP.Scanning.Core.ClassicPages.Collection.Page;
 
 /// <summary>
-/// Caches each site's distinct publishing-layout status and retains optional read failures.
+/// Caches each site's distinct publishing-layout status with a bounded entry limit so cross-tenant scans stay O(1) RAM.
 /// </summary>
 internal sealed class PublishingLayoutReader
 {
+    private const int MaxEntries = 4096;
     private readonly ConcurrentDictionary<(Guid Site, string Path), string> observed = new();
 
     private readonly ConcurrentDictionary<(Guid Site, string Path), Lazy<Task<ClassicPublishingLayoutSource>>>
         reads = new();
 
     /// <summary>
-    /// Seeds observed native layout status without replacing prior evidence.
+    /// Seeds observed native layout status for masterpage/layout paths without unbounded cross-tenant growth.
     /// </summary>
     internal void Seed(Guid site, string? path, string? status)
     {
-        if (!string.IsNullOrEmpty(path) && !string.IsNullOrEmpty(status))
-            observed.TryAdd((site, path.ToUpperInvariant()), status);
+        if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(status) ||
+            !path.Contains("/_catalogs/masterpage/", StringComparison.OrdinalIgnoreCase))
+            return;
+        if (observed.Count >= MaxEntries) observed.Clear();
+        observed.TryAdd((site, path.ToUpperInvariant()), status);
     }
 
     /// <summary>
@@ -45,6 +49,7 @@ internal sealed class PublishingLayoutReader
                     null,
                     null,
                     new SourceReadState("Failed", "Publishing layout URL is outside the selected site collection.")));
+        if (reads.Count >= MaxEntries) reads.Clear();
         return reads.GetOrAdd(
                 (site, path.ToUpperInvariant()),
                 key => new Lazy<Task<ClassicPublishingLayoutSource>>(async () =>

@@ -64,6 +64,11 @@ internal interface IAnalysisResultWriter
 internal interface IAnalysisResultReader
 {
     Task<IReadOnlyList<AnalysisResult>> ReadAsync(CancellationToken cancellationToken);
+
+    /// <summary>Streams committed results whose source observation identity starts with the ordinal prefix.</summary>
+    IAsyncEnumerable<AnalysisResult> StreamByIdentityPrefixAsync(
+        string identityPrefix,
+        CancellationToken cancellationToken);
 }
 
 internal sealed record AnalysisReportRow(string Kind, string Key, int Ordinal, VersionedJson Payload);
@@ -71,9 +76,15 @@ internal sealed record AnalysisReportRow(string Kind, string Key, int Ordinal, V
 internal interface IAnalysisReportWriter
 {
     Task PublishAsync(IReadOnlyList<AnalysisReportRow> rows, CancellationToken cancellationToken);
+
+    /// <summary>Streams report rows into the atomic publication transaction without buffering all rows in memory.</summary>
+    Task PublishStreamingAsync(IAsyncEnumerable<AnalysisReportRow> rows, CancellationToken cancellationToken);
 }
 
 internal interface IAnalysisReportReader
 {
     Task<IReadOnlyList<AnalysisReportRow>> ReadAsync(CancellationToken cancellationToken);
+
+    /// <summary>Streams validated report rows of one kind in deterministic ordinal/key order.</summary>
+    IAsyncEnumerable<AnalysisReportRow> StreamByKindAsync(string kind, CancellationToken cancellationToken);
 }

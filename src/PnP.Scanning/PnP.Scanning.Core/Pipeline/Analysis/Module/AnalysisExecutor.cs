@@ -47,9 +47,13 @@ internal sealed class AnalysisExecutor
 
         try
         {
-            foreach (Guid id in snapshot.ObservationIds.Where(id => !completed.Contains(id)))
-                if (!await workers.SendAsync(id, cancellationToken))
+            // Stream in SourceIdentity order so per-Web observations execute contiguously and hit the bounded Web cache.
+            await foreach (ObservationHeader header in reader.StreamHeadersAsync(cancellationToken))
+            {
+                if (completed.Contains(header.ObservationId)) continue;
+                if (!await workers.SendAsync(header.ObservationId, cancellationToken))
                     break;
+            }
         }
         finally
         {

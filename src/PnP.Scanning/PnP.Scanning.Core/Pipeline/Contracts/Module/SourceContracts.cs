@@ -77,6 +77,13 @@ internal sealed class SnapshotInfo
     public IReadOnlyList<Guid> ObservationIds { get; }
 }
 
+/// <summary>Metadata-only observation locator for bounded streaming checks without loading BLOBs.</summary>
+internal sealed record ObservationHeader(
+    Guid ObservationId,
+    string SourceIdentity,
+    AcquisitionStatus AcquisitionStatus,
+    string Kind);
+
 internal interface ISnapshotWriter
 {
     Task CommitAsync(CollectionRecord record, CancellationToken cancellationToken);
@@ -88,6 +95,15 @@ internal interface ISnapshotReader
 {
     Task<SnapshotInfo> OpenAsync(CancellationToken cancellationToken);
     Task<SourceRecord> ReadAsync(Guid observationId, CancellationToken cancellationToken);
+
+    /// <summary>Reads one pinned observation by exact source identity without scanning the snapshot.</summary>
+    Task<SourceRecord?> TryReadByIdentityAsync(string sourceIdentity, CancellationToken cancellationToken);
+
+    /// <summary>Streams pinned observations whose source identity starts with the ordinal prefix.</summary>
+    IAsyncEnumerable<SourceRecord> ReadByPrefixAsync(string identityPrefix, CancellationToken cancellationToken);
+
+    /// <summary>Streams metadata-only headers for every observation in the sealed snapshot without loading BLOBs.</summary>
+    IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(CancellationToken cancellationToken);
 }
 
 internal sealed class SnapshotIntegrityException(string message) : IOException(message);

@@ -65,7 +65,8 @@ public sealed class ClassicMaterializationPerformanceTests
         using (ScanContext db = data.Store.CreateContext(assessment))
         {
             if (mutation == "publication")
-                (await db.AnalysisReportRows.SingleAsync()).PayloadJson = VersionedJson.Empty.Json;
+                (await db.AnalysisReportRows.OrderBy(r => r.Kind).ThenBy(r => r.RowKey).FirstAsync()).PayloadJson =
+                    VersionedJson.Empty.Json;
             else if (mutation == "seal")
                 (await db.SourceSnapshots.SingleAsync()).ManifestDigest = new string('0', 64);
             else

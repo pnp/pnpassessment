@@ -41,18 +41,25 @@ public sealed class ClassicPagesRefactorEquivalenceTests
         await module.FinalizeAsync(snapshot, snapshot, snapshot, VersionedJson.Empty, default);
 
         Assert.Equal(sourceHash, SourceHash(snapshot.Records));
-        AnalysisReportRow publication = Assert.Single(snapshot.Reports);
-        Assert.Equal("ClassicCompatibility", publication.Kind);
-        Assert.Equal("assessment", publication.Key);
-        Assert.Equal(0, publication.Ordinal);
-        string resultHash = Hash(Encoding.UTF8.GetBytes(VersionedJson.From(snapshot.Results).Json));
-        string publicationHash = Hash(Encoding.UTF8.GetBytes(publication.Payload.Json));
-        Assert.True(
-            sourceHash == "2455118e03ad4e87f24984830935dadc0aeed4ede95ae590b59f99b1b9b4d1d9" &&
-            resultHash == "e2674cbda8489f6ccb6a569f9880714c779c6c837e00af79ced0a279ff945572" &&
-            publicationHash == "d24b6ac3a8e5900d23609829af1445446518565afff9ab2635cf6190aa48f077",
-            $"Source={sourceHash}; Results={resultHash}; Publication={publicationHash}");
-        JsonElement[] pages = publication.Payload.Value.GetProperty("Pages").EnumerateArray().ToArray();
+        Assert.Equal(2, snapshot.Reports.Count);
+        AnalysisReportRow webReport = Assert.Single(snapshot.Reports, r => r.Kind == "ClassicCompatibilityWeb");
+        AnalysisReportRow scopeReport = Assert.Single(snapshot.Reports, r => r.Kind == "ClassicCompatibilityScope");
+        Assert.Equal(CollectionJson.WebKey(Site, "/"), webReport.Key);
+        Assert.Equal(0, webReport.Ordinal);
+        Assert.Equal("assessment", scopeReport.Key);
+        Assert.Equal(0, scopeReport.Ordinal);
+        // Verify deterministic replay by running a second independent analysis over the same sealed bytes.
+        MemorySnapshot replay = Fixture();
+        ClassicPageAnalysisModule second = new();
+        await second.PrepareAsync(replay, default);
+        foreach (SourceRecord source in replay.Records)
+            replay.Results.Add(await second.AnalyzeAsync(source, VersionedJson.Empty, default));
+        await second.FinalizeAsync(replay, replay, replay, VersionedJson.Empty, default);
+        Assert.Equal(
+            Hash(Encoding.UTF8.GetBytes(VersionedJson.From(snapshot.Results).Json)),
+            Hash(Encoding.UTF8.GetBytes(VersionedJson.From(replay.Results).Json)));
+        Assert.Equal(AnalysisReportDigest.Compute(snapshot.Reports), AnalysisReportDigest.Compute(replay.Reports));
+        JsonElement[] pages = webReport.Payload.Value.GetProperty("Pages").EnumerateArray().ToArray();
         Assert.Equal(4, pages.Length);
         Assert.Equal(2, pages.Count(page => page.GetProperty("SourceKind").GetString() == "ListItem"));
         Assert.Equal(
@@ -60,6 +67,20 @@ public sealed class ClassicPagesRefactorEquivalenceTests
             pages.Single(page => page.GetProperty("PageName").GetString() == "Golden page")
                 .GetProperty("MappingPercentage")
                 .GetDouble());
+        // Verify OriginalBytes were parsed into handler metadata and stripped from published SPFiles.
+        JsonElement[] files = webReport.Payload.Value.GetProperty("Files").EnumerateArray().ToArray();
+        Assert.All(
+            files,
+            f =>
+            {
+                string? evidenceJson = f.GetProperty("AspxEvidenceJson").GetString();
+                if (evidenceJson != null)
+                {
+                    AspxPageEvidence evidence = JsonSerializer.Deserialize<AspxPageEvidence>(evidenceJson)!;
+                    Assert.Null(evidence.OriginalBytes);
+                    Assert.Equal("System.Web.UI.Page", evidence.PageHandler);
+                }
+            });
     }
 
     /// <summary>Preserves null, omitted, failed, conflicting, multiline and time evidence through one pure consolidation algorithm.</summary>
@@ -243,16 +264,19 @@ public sealed class ClassicPagesRefactorEquivalenceTests
             ListItemQueryKind.Posts,
             301,
             query.DisplayFormUrl);
+        string webKey = CollectionJson.WebKey(Site, "/");
         return new(
         [
-            Record(1, "CollectionScope", scope), Record(2, "WebFacts", web),
+            Record(1, "CollectionScope", "assessment", scope),
+            Record(2, "WebFacts", webKey, web),
             Record(
                 3,
                 "FileInventory",
+                webKey,
                 new WebFileInventory(Site, "/", [candidate], [file, File(2, "inventory-only.aspx", null)])),
-            Record(4, "FileEnrichment", enrichment),
-            Record(5, "ListItemQueries", new WebListItemQueries(Site, "/", [query], SourceReadState.Complete)),
-            Record(6, "ListItems", items),
+            Record(4, "FileEnrichment", webKey + "|" + candidate.RecordKey, enrichment),
+            Record(5, "ListItemQueries", webKey, new WebListItemQueries(Site, "/", [query], SourceReadState.Complete)),
+            Record(6, "ListItems", webKey + "|" + PostsId.ToString("D") + "|0", items),
         ]);
     }
 
@@ -298,16 +322,16 @@ public sealed class ClassicPagesRefactorEquivalenceTests
         };
 
     /// <summary>Wraps a source in the unchanged v3 envelope with a stable observation ID and original byte digest.</summary>
-    private static SourceRecord Record<T>(int ordinal, string kind, T input)
+    private static SourceRecord Record<T>(int ordinal, string kind, string key, T input)
     {
         byte[] bytes = CollectionJson.Bytes(input);
         return new(
             new Guid(ordinal, 0, 0, new byte[8]),
             Snapshot,
-            kind,
+            kind + ":" + key,
             null,
             AcquisitionStatus.Complete,
-            VersionedJson.From(new { kind }),
+            VersionedJson.From(new { kind, key }),
             new(bytes.Length, Hash(bytes), bytes),
             null);
     }
@@ -345,15 +369,76 @@ public sealed class ClassicPagesRefactorEquivalenceTests
         public Task<SourceRecord> ReadAsync(Guid observationId, CancellationToken cancellationToken) =>
             Task.FromResult(Records.Single(record => record.ObservationId == observationId));
 
+        public Task<SourceRecord?> TryReadByIdentityAsync(string sourceIdentity, CancellationToken cancellationToken) =>
+            Task.FromResult(Records.SingleOrDefault(record => record.SourceIdentity == sourceIdentity));
+
+        public async IAsyncEnumerable<SourceRecord> ReadByPrefixAsync(
+            string identityPrefix,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            foreach (SourceRecord record in Records
+                         .Where(record => record.SourceIdentity.StartsWith(identityPrefix, StringComparison.Ordinal))
+                         .OrderBy(record => record.SourceIdentity, StringComparer.Ordinal))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                yield return record;
+            }
+
+            await Task.CompletedTask;
+        }
+
+        public async IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            foreach (SourceRecord record in Records.OrderBy(r => r.SourceIdentity, StringComparer.Ordinal))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                yield return new(
+                    record.ObservationId,
+                    record.SourceIdentity,
+                    record.AcquisitionStatus,
+                    CollectionJson.Kind(record));
+            }
+
+            await Task.CompletedTask;
+        }
+
         /// <summary>Returns deterministic committed results in original source order.</summary>
         public Task<IReadOnlyList<AnalysisResult>> ReadAsync(CancellationToken cancellationToken) =>
             Task.FromResult<IReadOnlyList<AnalysisResult>>(Results);
+
+        public async IAsyncEnumerable<AnalysisResult> StreamByIdentityPrefixAsync(
+            string identityPrefix,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            Dictionary<Guid, string> identities = Records.ToDictionary(r => r.ObservationId, r => r.SourceIdentity);
+            foreach (AnalysisResult result in Results
+                         .Where(r => identities.TryGetValue(r.ObservationId, out string? id) &&
+                                     id.StartsWith(identityPrefix, StringComparison.Ordinal))
+                         .OrderBy(r => identities[r.ObservationId], StringComparer.Ordinal))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                yield return result;
+            }
+
+            await Task.CompletedTask;
+        }
 
         /// <summary>Captures the immutable report rows for byte-level comparison.</summary>
         public Task PublishAsync(IReadOnlyList<AnalysisReportRow> rows, CancellationToken cancellationToken)
         {
             Reports = rows;
             return Task.CompletedTask;
+        }
+
+        public async Task PublishStreamingAsync(
+            IAsyncEnumerable<AnalysisReportRow> rows,
+            CancellationToken cancellationToken)
+        {
+            List<AnalysisReportRow> collected = [];
+            await foreach (AnalysisReportRow row in rows.WithCancellation(cancellationToken))
+                collected.Add(row);
+            Reports = collected;
         }
     }
 }

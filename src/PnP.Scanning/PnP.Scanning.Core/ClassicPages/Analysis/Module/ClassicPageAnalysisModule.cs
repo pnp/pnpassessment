@@ -1,29 +1,152 @@
 using PnP.Scanning.Core.ClassicPages.Contracts.Module;
 #nullable enable
+using System.Runtime.CompilerServices;
+using System.Text.Json;
 using PnP.Scanning.Core.ClassicPages.Analysis.Audit;
-using PnP.Scanning.Core.ClassicPages.Contracts.Audit;
 using PnP.Scanning.Core.ClassicPages.Analysis.Page;
+using PnP.Scanning.Core.ClassicPages.Compatibility;
+using PnP.Scanning.Core.ClassicPages.Contracts.Audit;
 using PnP.Scanning.Core.ClassicPages.Contracts.List;
-using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.ClassicPages.Contracts.Page;
+using PnP.Scanning.Core.ClassicPages.Contracts.Site;
+using PnP.Scanning.Core.ClassicPages.Contracts.Web;
+using PnP.Scanning.Core.Discovery;
+using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
 using PnP.Scanning.Core.Scanners.WebPartMapping;
 
 namespace PnP.Scanning.Core.ClassicPages.Analysis.Module;
 
 /// <summary>
-/// Analyzes detached Classic page evidence and publishes deterministic compatibility results.
+/// Analyzes detached Classic page evidence one Web at a time using a bounded LRU Web cache and publishes
+/// streamed per-Web compatibility report rows in O(threads x 1 Web) memory.
 /// </summary>
 internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnapshotPreparation, IAnalysisFinalizer
 {
-    private ClassicContentIndex index = null!;
+    private const int WebCacheCapacity = 16;
+    private const int AuditChunkRowLimit = 500;
+
+    private ClassicStreamingSummary summary = null!;
+    private ClassicWebStreaming.ObservationSource snapshotSource = null!;
     private Guid assessmentId;
     private readonly WebPartMappingManager mapping = new();
+    private readonly object cacheLock = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)>> webCache =
+        new(StringComparer.Ordinal);
+    private readonly LinkedList<(string Key, Lazy<Task<ClassicWebContext>> Task)> cacheOrder = new();
+
     public string ModuleKey => ClassicContentContract.ModuleKey;
     public string RuleVersion => ClassicContentContract.RuleVersion;
 
     /// <summary>
-    /// Publishes existing-report compatibility results from fixed source and committed analysis output.
+    /// Validates the selected snapshot one Web at a time and retains only compact scope and audit-chunk metadata.
+    /// </summary>
+    public async Task PrepareAsync(ISnapshotReader snapshot, CancellationToken cancellationToken)
+    {
+        SnapshotInfo manifest = await snapshot.OpenAsync(cancellationToken);
+        if (manifest.ModuleKey != ModuleKey || manifest.InputVersion != ClassicContentContract.InputVersion)
+            throw new NotSupportedException(
+                $"Rule '{RuleVersion}' requires '{ClassicContentContract.InputVersion}'; snapshot '{manifest.InputVersion}' is not reinterpreted as the new object contract.");
+        assessmentId = manifest.AssessmentId;
+        snapshotSource = ClassicWebStreaming.ObservationSource.FromSnapshot(snapshot);
+        summary = await ClassicWebStreaming.ValidateAsync(snapshotSource, assessmentId, cancellationToken);
+    }
+
+    /// <summary>
+    /// Dispatches one saved source kind using the bounded per-Web cache and returns its deterministic result.
+    /// </summary>
+    public async Task<AnalysisResult> AnalyzeAsync(
+        SourceRecord source,
+        VersionedJson parameters,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string kind = CollectionJson.Kind(source);
+        if (kind == "FileEnrichment")
+        {
+            FilePageEvidence input = CollectionJson.Read<FilePageEvidence>(source.Artifact.GetBytes());
+            string key = CollectionJson.WebKey(input.SiteUrl, input.WebUrl);
+            ClassicWebContext webCtx = await GetWebAsync(key, cancellationToken);
+            FilePageAnalysis output = FilePageProjection.Analyze(
+                assessmentId,
+                webCtx.Web,
+                webCtx.FileCandidates[key + "|" + input.DiscoveryKey],
+                input,
+                summary.Scope.Options,
+                mapping);
+            AnalysisOutcome outcome = FileOutcome(output);
+            return new AnalysisResult(
+                source.ObservationId,
+                outcome,
+                output.Error ?? output.Discovery?.AssessmentStatus ?? "Analyzed",
+                VersionedJson.From(new { kind, output }));
+        }
+
+        if (kind == "ListItems")
+        {
+            ListItemBatch input = CollectionJson.Read<ListItemBatch>(source.Artifact.GetBytes());
+            string key = CollectionJson.WebKey(input.SiteUrl, input.WebUrl);
+            ClassicWebContext webCtx = await GetWebAsync(key, cancellationToken);
+            ClassicPageRow?[] pages = input.Items.Select(item =>
+                    ListItemPageProjection.Analyze(assessmentId, input, item, webCtx.Web, summary.Scope.Options))
+                .ToArray();
+            return new AnalysisResult(
+                source.ObservationId,
+                input.State.Succeeded ? AnalysisOutcome.Analyzed : AnalysisOutcome.Unknown,
+                input.State.Error ?? input.State.Status,
+                VersionedJson.From(new { kind, pages }));
+        }
+
+        if (kind == "FileInventory")
+        {
+            WebFileInventory input = CollectionJson.Read<WebFileInventory>(source.Artifact.GetBytes());
+            string key = CollectionJson.WebKey(input.SiteUrl, input.WebUrl);
+            ClassicWebContext webCtx = await GetWebAsync(key, cancellationToken);
+            PhysicalFileAnalysis[] files = (input.Files ?? []).Select(file => PhysicalFileAnalysisRules.Analyze(
+                    webCtx.Files[(file.SiteCollectionId, file.FileUniqueId)]))
+                .ToArray();
+            DiscoveryEvidence[] coverage = input.Evidence
+                .Where(row => row.RowType is DiscoveryRowType.Scope or DiscoveryRowType.Gap)
+                .ToArray();
+            bool incomplete =
+                coverage.Any(row => row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded"));
+            return new AnalysisResult(
+                source.ObservationId,
+                incomplete || files.Any(file => file.Classification?.Experience == "Unknown")
+                    ? AnalysisOutcome.Unknown
+                    : AnalysisOutcome.Analyzed,
+                incomplete
+                    ? "Discovery coverage includes incomplete acquisition evidence."
+                    : "Physical file facts classified independently of page admission.",
+                VersionedJson.From(new { kind, files, coverage }));
+        }
+
+        if (kind == "AuditPage")
+        {
+            ClassicPageAuditPageSource input =
+                CollectionJson.Read<ClassicPageAuditPageSource>(source.Artifact.GetBytes());
+            bool complete = summary.AuditChunks[input.Chunk].Status == "succeeded";
+            ClassicAuditPageStats[] output = complete ? ClassicPageAuditAnalysis.Parse(input.Body) : [];
+            return new AnalysisResult(
+                source.ObservationId,
+                complete ? AnalysisOutcome.Analyzed : AnalysisOutcome.Unknown,
+                complete
+                    ? "Audit events reduced using pinned chunk coverage."
+                    : "Audit chunk acquisition is incomplete.",
+                VersionedJson.From(new { kind, input.Chunk, output }));
+        }
+
+        bool success = source.AcquisitionStatus == AcquisitionStatus.Complete;
+        return new AnalysisResult(
+            source.ObservationId,
+            success ? AnalysisOutcome.NotApplicable : AnalysisOutcome.Unknown,
+            source.AcquisitionError ?? (success ? "Source evidence retained" : source.AcquisitionStatus.ToString()),
+            VersionedJson.From(new { kind }));
+    }
+
+    /// <summary>
+    /// Streams per-Web compatibility rows, chunked audit rows, and scope/coverage metadata into the atomic
+    /// publication transaction without ever materializing a tenant-wide payload in memory.
     /// </summary>
     public async Task FinalizeAsync(
         ISnapshotReader snapshot,
@@ -32,120 +155,310 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         VersionedJson parameters,
         CancellationToken token)
     {
-        ClassicPagePublication output = await ClassicPagePublication.BuildAsync(assessmentId, index, results, token);
-        await ClassicPages.Compatibility.ClassicCompatibility.PublishAsync(output, reports, token);
+        ClearCache();
+        ClassicWebStreaming.ObservationSource source = ClassicWebStreaming.ObservationSource.FromSnapshot(snapshot);
+        await reports.PublishStreamingAsync(StreamReportRowsAsync(source, results, token), token);
     }
 
-    /// <summary>
-    /// Validates the selected snapshot and builds shared detached source indexes.
-    /// </summary>
-    public async Task PrepareAsync(ISnapshotReader snapshot, CancellationToken cancellationToken)
+    private async IAsyncEnumerable<AnalysisReportRow> StreamReportRowsAsync(
+        ClassicWebStreaming.ObservationSource source,
+        IAnalysisResultReader results,
+        [EnumeratorCancellation] CancellationToken token)
     {
-        SnapshotInfo? manifest = await snapshot.OpenAsync(cancellationToken);
-        if (manifest.ModuleKey != ModuleKey || manifest.InputVersion != ClassicContentContract.InputVersion)
-            throw new NotSupportedException(
-                $"Rule '{RuleVersion}' requires '{ClassicContentContract.InputVersion}'; snapshot '{manifest.InputVersion}' is not reinterpreted as the new object contract.");
-        assessmentId = manifest.AssessmentId;
+        ClassicCollectionScope scope = summary.Scope;
+        DiscoveryEvidenceRules.CoverageAccumulator coverage = new();
 
-        async IAsyncEnumerable<SourceRecord> Records()
+        // Build scope-level discovery rows (site selection, site enumeration, site evidence).
+        Dictionary<(string, string, string RecordKey), DiscoveryEvidence> scopeDiscoveries = [];
+        foreach (DiscoveryEvidence row in scope.Evidence)
+            scopeDiscoveries[(row.SiteUrl ?? "", row.WebUrl ?? "", row.RecordKey)] = row;
+        foreach (SiteCollectionScope site in scope.SiteCollections)
         {
-            foreach (Guid id in manifest.ObservationIds) yield return await snapshot.ReadAsync(id, cancellationToken);
+            foreach (DiscoveryEvidence row in site.Evidence ?? [])
+                scopeDiscoveries[(row.SiteUrl ?? "", row.WebUrl ?? "", row.RecordKey)] = row;
+            DiscoveryEvidence siteRow = new()
+            {
+                ScanId = assessmentId,
+                SiteUrl = site.SiteUrl,
+                WebUrl = "",
+                RecordKey = "assessment:webs:" + DiscoveryHash.Of(site.SiteUrl),
+                RowType = DiscoveryRowType.Scope,
+                ScopeType = "SiteCollection",
+                Url = site.SiteUrl,
+                ObservationMethod = "EnumerateWebs",
+                DiscoveryStatus = site.State.Status,
+                ErrorDetail = site.State.Error,
+                ExpectedChildCount = site.State.Succeeded ? site.Webs.Length : null,
+                ObservedChildCount = site.State.Succeeded ? site.Webs.Length : null,
+                ObservedAtUtc = scope.AuditWindowEnd,
+            };
+            scopeDiscoveries[(siteRow.SiteUrl, siteRow.WebUrl, siteRow.RecordKey)] = siteRow;
         }
 
-        index = await ClassicContentIndex.CreateAsync(Records(), cancellationToken, manifest.AssessmentId);
-    }
+        foreach (DiscoveryEvidence row in scopeDiscoveries.Values) coverage.Add(row);
 
-    /// <summary>
-    /// Dispatches one saved source kind and returns its deterministic result with an explicit outcome.
-    /// </summary>
-    public Task<AnalysisResult> AnalyzeAsync(
-        SourceRecord source,
-        VersionedJson parameters,
-        CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        string? kind = CollectionJson.Kind(source);
-        if (kind == "FileEnrichment")
+        // Stream Webs in deterministic SiteUrl -> WebUrl order.
+        string[] orderedWebKeys = scope.SiteCollections
+            .SelectMany(site => site.Webs)
+            .Select(web => (Site: web.SiteCollectionUrl, Web: web.WebUrl,
+                Key: CollectionJson.WebKey(web.SiteCollectionUrl, web.WebUrl)))
+            .OrderBy(item => item.Site, StringComparer.Ordinal)
+            .ThenBy(item => item.Web, StringComparer.Ordinal)
+            .Select(item => item.Key)
+            .ToArray();
+
+        int webOrdinal = 0;
+        foreach (string webKey in orderedWebKeys)
         {
-            FilePageEvidence? input = CollectionJson.Read<FilePageEvidence>(source.Artifact.GetBytes());
-            string? key = CollectionJson.WebKey(input.SiteUrl, input.WebUrl);
-            FilePageAnalysis? output = FilePageProjection.Analyze(
+            ClassicWebContext webCtx = await ClassicWebStreaming.LoadWebContextAsync(
+                source,
+                webKey,
                 assessmentId,
-                index.Webs[key],
-                index.FileCandidates[key + "|" + input.DiscoveryKey],
-                input,
-                index.Scope.Options,
-                mapping);
-            AnalysisOutcome outcome = FileOutcome(output);
-            return Task.FromResult(
-                new AnalysisResult(
-                    source.ObservationId,
-                    outcome,
-                    output.Error ?? output.Discovery?.AssessmentStatus ?? "Analyzed",
-                    VersionedJson.From(new { kind, output })));
+                resolveAspxSources: true,
+                token);
+            yield return await BuildWebReportRowAsync(webCtx, webOrdinal++, scope, results, coverage, token);
         }
 
-        if (kind == "ListItems")
+        // Stream AuditPage results in bounded chunks so audit data never builds one giant JSON string.
+        List<ClassicAuditPageStats> auditBuffer = new(AuditChunkRowLimit);
+        int auditOrdinal = 0;
+        await foreach (AnalysisResult result in results.StreamByIdentityPrefixAsync("AuditPage:", token))
         {
-            ListItemBatch? input = CollectionJson.Read<ListItemBatch>(source.Artifact.GetBytes());
-            Contracts.Web.WebFacts? web = index.Webs[CollectionJson.WebKey(input.SiteUrl, input.WebUrl)];
-            ClassicPageRow?[] pages = input.Items.Select(item =>
-                    ListItemPageProjection.Analyze(assessmentId, input, item, web, index.Scope.Options))
-                .ToArray();
-            return Task.FromResult(
-                new AnalysisResult(
-                    source.ObservationId,
-                    input.State.Succeeded ? AnalysisOutcome.Analyzed : AnalysisOutcome.Unknown,
-                    input.State.Error ?? input.State.Status,
-                    VersionedJson.From(new { kind, pages })));
+            using JsonDocument doc = JsonDocument.Parse(result.Payload.Json);
+            JsonElement value = doc.RootElement.GetProperty("value");
+            if (value.GetProperty("kind").GetString() != "AuditPage") continue;
+            ClassicAuditPageStats[]? stats = value.GetProperty("output").Deserialize<ClassicAuditPageStats[]>();
+            if (stats == null || stats.Length == 0) continue;
+            foreach (ClassicAuditPageStats stat in stats)
+            {
+                auditBuffer.Add(stat);
+                if (auditBuffer.Count >= AuditChunkRowLimit)
+                {
+                    yield return ClassicCompatibility.CreateAuditReportRow(auditOrdinal++, auditBuffer.ToArray());
+                    auditBuffer.Clear();
+                }
+            }
         }
 
-        if (kind == "FileInventory")
+        if (auditBuffer.Count > 0)
         {
-            WebFileInventory? input = CollectionJson.Read<WebFileInventory>(source.Artifact.GetBytes());
-            PhysicalFileAnalysis[]? files = (input.Files ?? []).Select(file => PhysicalFileAnalysisRules.Analyze(
-                    index.Files[(file.SiteCollectionId, file.FileUniqueId)]))
-                .ToArray();
-            DiscoveryEvidence[]? coverage = input.Evidence
-                .Where(row => row.RowType is DiscoveryRowType.Scope or DiscoveryRowType.Gap)
-                .ToArray();
-            bool incomplete =
-                coverage.Any(row => row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded"));
-            return Task.FromResult(
-                new AnalysisResult(
-                    source.ObservationId,
-                    incomplete || files.Any(file => file.Classification?.Experience == "Unknown")
-                        ? AnalysisOutcome.Unknown
-                        : AnalysisOutcome.Analyzed,
-                    incomplete
-                        ? "Discovery coverage includes incomplete acquisition evidence."
-                        : "Physical file facts classified independently of page admission.",
-                    VersionedJson.From(new { kind, files, coverage })));
+            yield return ClassicCompatibility.CreateAuditReportRow(auditOrdinal++, auditBuffer.ToArray());
+            auditBuffer.Clear();
         }
 
-        if (kind == "AuditPage")
+        // Emit finalized scope & coverage row once all Webs have contributed to CoverageAccumulator.
+        DiscoveryEvidence summaryRow = coverage.Build(assessmentId, scope.AuditWindowEnd);
+        scopeDiscoveries[("", "", summaryRow.RecordKey)] = summaryRow;
+        DiscoveryEvidence[] orderedScopeDiscovery = scopeDiscoveries.Values
+            .OrderBy(x => x.SiteUrl, StringComparer.Ordinal)
+            .ThenBy(x => x.WebUrl, StringComparer.Ordinal)
+            .ThenBy(x => x.RecordKey, StringComparer.Ordinal)
+            .ToArray();
+        yield return ClassicCompatibility.CreateScopeReportRow(scope, orderedScopeDiscovery);
+    }
+
+    private async Task<AnalysisReportRow> BuildWebReportRowAsync(
+        ClassicWebContext webCtx,
+        int ordinal,
+        ClassicCollectionScope scope,
+        IAnalysisResultReader results,
+        DiscoveryEvidenceRules.CoverageAccumulator coverage,
+        CancellationToken token)
+    {
+        List<ClassicPageRow> pageCandidates = [];
+        List<ClassicPageWebPartRow> parts = [];
+        Dictionary<(string, string, string RecordKey), DiscoveryEvidence> discoveries = webCtx.Evidence
+            .ToDictionary(row => (row.SiteUrl ?? "", row.WebUrl ?? "", row.RecordKey));
+
+        await foreach (AnalysisResult result in results.StreamByIdentityPrefixAsync(
+                           "FileEnrichment:" + webCtx.WebKey + "|",
+                           token))
         {
-            ClassicPageAuditPageSource? input =
-                CollectionJson.Read<ClassicPageAuditPageSource>(source.Artifact.GetBytes());
-            bool complete = index.AuditChunks[input.Chunk].Status == "succeeded";
-            ClassicAuditPageStats[]? output = complete ? ClassicPageAuditAnalysis.Parse(input.Body) : [];
-            return Task.FromResult(
-                new AnalysisResult(
-                    source.ObservationId,
-                    complete ? AnalysisOutcome.Analyzed : AnalysisOutcome.Unknown,
-                    complete
-                        ? "Audit events reduced using pinned chunk coverage."
-                        : "Audit chunk acquisition is incomplete.",
-                    VersionedJson.From(new { kind, input.Chunk, output })));
+            using JsonDocument doc = JsonDocument.Parse(result.Payload.Json);
+            JsonElement value = doc.RootElement.GetProperty("value");
+            if (value.GetProperty("kind").GetString() != "FileEnrichment") continue;
+            FilePageAnalysis output = value.GetProperty("output").Deserialize<FilePageAnalysis>()!;
+            if (output.Page != null) pageCandidates.Add(output.Page);
+            parts.AddRange(output.Parts);
+            if (output.Discovery != null)
+            {
+                DiscoveryEvidence row = output.Discovery;
+                discoveries[(row.SiteUrl, row.WebUrl, row.RecordKey)] = row;
+            }
         }
 
-        bool success = source.AcquisitionStatus == AcquisitionStatus.Complete;
-        return Task.FromResult(
-            new AnalysisResult(
-                source.ObservationId,
-                success ? AnalysisOutcome.NotApplicable : AnalysisOutcome.Unknown,
-                source.AcquisitionError ?? (success ? "Source evidence retained" : source.AcquisitionStatus.ToString()),
-                VersionedJson.From(new { kind })));
+        await foreach (AnalysisResult result in results.StreamByIdentityPrefixAsync(
+                           "ListItems:" + webCtx.WebKey + "|",
+                           token))
+        {
+            using JsonDocument doc = JsonDocument.Parse(result.Payload.Json);
+            JsonElement value = doc.RootElement.GetProperty("value");
+            if (value.GetProperty("kind").GetString() != "ListItems") continue;
+            foreach (JsonElement page in value.GetProperty("pages").EnumerateArray())
+            {
+                if (page.ValueKind == JsonValueKind.Null) continue;
+                pageCandidates.Add(page.Deserialize<ClassicPageRow>()!);
+            }
+        }
+
+        if (!webCtx.Web.State.Succeeded)
+        {
+            DiscoveryEvidence failedWeb = new()
+            {
+                ScanId = assessmentId,
+                SiteUrl = webCtx.Web.SiteUrl,
+                WebUrl = webCtx.Web.WebUrl,
+                RecordKey = "assessment:web:" + DiscoveryHash.Of(webCtx.Web.SiteUrl, webCtx.Web.WebUrl),
+                RowType = DiscoveryRowType.Scope,
+                ScopeType = "Web",
+                Url = webCtx.Web.SiteUrl.TrimEnd('/') + webCtx.Web.WebUrl,
+                DiscoveryStatus = webCtx.Web.State.Status,
+                ErrorDetail = webCtx.Web.State.Error,
+                ObservationMethod = "WebMetadata",
+                ObservedAtUtc = scope.AuditWindowEnd,
+            };
+            discoveries[(failedWeb.SiteUrl, failedWeb.WebUrl, failedWeb.RecordKey)] = failedWeb;
+        }
+
+        AddWebItemAcquisitionEvidence(webCtx, scope, discoveries);
+        foreach (DiscoveryEvidence row in discoveries.Values) coverage.Add(row);
+
+        ClassicPageRow[] pages = PageContentProjection.BuildForWeb(
+            assessmentId,
+            scope.Options,
+            webCtx.Web,
+            webCtx.Files,
+            pageCandidates);
+        ClassicPageWebPartRow[] orderedParts = parts
+            .OrderBy(x => x.SiteUrl, StringComparer.Ordinal)
+            .ThenBy(x => x.WebUrl, StringComparer.Ordinal)
+            .ThenBy(x => x.PageUrl, StringComparer.Ordinal)
+            .ThenBy(x => x.WebPartIndex)
+            .ToArray();
+        DiscoveryEvidence[] orderedDiscovery = discoveries.Values
+            .OrderBy(x => x.SiteUrl, StringComparer.Ordinal)
+            .ThenBy(x => x.WebUrl, StringComparer.Ordinal)
+            .ThenBy(x => x.RecordKey, StringComparer.Ordinal)
+            .ToArray();
+        PhysicalFileFacts[] orderedFiles = webCtx.Files.Values
+            .OrderBy(x => x.SiteCollectionId)
+            .ThenBy(x => x.FileUniqueId)
+            .ToArray();
+
+        return ClassicCompatibility.CreateWebReportRow(
+            webCtx.WebKey,
+            ordinal,
+            webCtx.Web,
+            pages,
+            orderedParts,
+            orderedDiscovery,
+            orderedFiles,
+            webCtx.Components);
+    }
+
+    private void AddWebItemAcquisitionEvidence(
+        ClassicWebContext webCtx,
+        ClassicCollectionScope scope,
+        Dictionary<(string Site, string Web, string RecordKey), DiscoveryEvidence> evidence)
+    {
+        void Add(string recordKey, Guid? listId, Contracts.Shared.SourceReadState state, string stage)
+        {
+            DiscoveryEvidence row = new()
+            {
+                ScanId = assessmentId,
+                SiteUrl = webCtx.Web.SiteUrl,
+                WebUrl = webCtx.Web.WebUrl,
+                RecordKey = recordKey,
+                SiteCollectionId = webCtx.Web.SiteCollectionId == Guid.Empty ? null : webCtx.Web.SiteCollectionId,
+                WebId = webCtx.Web.WebId == Guid.Empty ? null : webCtx.Web.WebId,
+                ListId = listId,
+                ListItemId = null,
+                RowType = DiscoveryRowType.Gap,
+                ScopeType = "List",
+                DiscoveryStatus =
+                    state.Status is "Denied" or "Failed" or "Partial" or "Cancelled" ? state.Status : "Unknown",
+                AssessmentStatus = "Unknown",
+                ErrorStage = stage,
+                ErrorCodes = "content_acquisition_incomplete",
+                ErrorDetail = state.Error ?? state.Status,
+                ObservationMethod = stage,
+                ObservedAtUtc = scope.AuditWindowEnd,
+            };
+            evidence[(webCtx.Web.SiteUrl, webCtx.Web.WebUrl, recordKey)] = row;
+        }
+
+        if (!webCtx.ItemQueries.State.Succeeded && !scope.Options.HomePageOnly)
+            Add("content:query-scope", null, webCtx.ItemQueries.State, "ListItemQueries");
+        foreach (ListItemBatch batch in webCtx.ItemBatches)
+            if (!batch.State.Succeeded)
+                Add($"content:{batch.ListId:D}:{batch.PageOrdinal}", batch.ListId, batch.State, "ListItemAcquisition");
+    }
+
+    private async Task<ClassicWebContext> GetWebAsync(string webKey, CancellationToken token)
+    {
+        Lazy<Task<ClassicWebContext>> loader;
+        lock (cacheLock)
+        {
+            if (webCache.TryGetValue(webKey, out LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)>? node))
+            {
+                cacheOrder.Remove(node);
+                cacheOrder.AddFirst(node);
+                loader = node.Value.Task;
+            }
+            else
+            {
+                loader = new Lazy<Task<ClassicWebContext>>(() =>
+                    ClassicWebStreaming.LoadWebContextAsync(
+                        snapshotSource,
+                        webKey,
+                        assessmentId,
+                        resolveAspxSources: true,
+                        CancellationToken.None));
+                LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)> created = new((webKey, loader));
+                cacheOrder.AddFirst(created);
+                webCache.Add(webKey, created);
+                while (webCache.Count > WebCacheCapacity)
+                {
+                    LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)> oldest = cacheOrder.Last!;
+                    cacheOrder.RemoveLast();
+                    webCache.Remove(oldest.Value.Key);
+                }
+            }
+        }
+
+        Task<ClassicWebContext> loadTask = loader.Value;
+        try
+        {
+            return await loadTask.WaitAsync(token);
+        }
+        catch
+        {
+            if (loadTask.IsFaulted || loadTask.IsCanceled)
+                EvictIfSame(webKey, loader);
+            throw;
+        }
+    }
+
+    private void EvictIfSame(string webKey, Lazy<Task<ClassicWebContext>> loader)
+    {
+        lock (cacheLock)
+        {
+            if (webCache.TryGetValue(webKey, out LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)>? node) &&
+                ReferenceEquals(node.Value.Task, loader))
+            {
+                cacheOrder.Remove(node);
+                webCache.Remove(webKey);
+            }
+        }
+    }
+
+    private void ClearCache()
+    {
+        lock (cacheLock)
+        {
+            webCache.Clear();
+            cacheOrder.Clear();
+        }
     }
 
     /// <summary>Distinguishes inapplicable modern content, failed enrichment and partially assessed Pages without masking errors.</summary>

@@ -125,7 +125,8 @@ internal sealed class FileInventoryReader(
             if (!ClassicPageModule.Options(context.Options).HomePageOnly) await enricher.LoadRolesAsync(token);
             foreach (PhysicalFileFacts? file in
                      files.Values.Where(f => SharePointAspxUrlPolicy.IsAspxPath(f.ServerRelativeUrl)))
-                file.AspxEvidenceJson = await journal.ReadOrAcquireAsync(
+            {
+                string fullEvidenceJson = await journal.ReadOrAcquireAsync(
                     "AspxSource",
                     file.SiteCollectionId.ToString("D") + "|" + file.FileUniqueId.ToString("D"),
                     () => enricher.ReadAsync(file, token),
@@ -134,6 +135,10 @@ internal sealed class FileInventoryReader(
                         System.Text.Json.JsonSerializer.Deserialize<AspxPageEvidence>(json)!.SourceReadState)
                         ? AcquisitionStatus.Complete
                         : AcquisitionStatus.Partial);
+                // Keep raw OriginalBytes only once in the dedicated AspxSource observation; FileInventory carries
+                // compact role/read-state metadata so large Webs never embed multi-MB base64 payloads.
+                file.AspxEvidenceJson = StripOriginalBytes(fullEvidenceJson);
+            }
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
@@ -162,5 +167,14 @@ internal sealed class FileInventoryReader(
             web.WebUrl,
             rows.Values.OrderBy(x => x.RecordKey, StringComparer.Ordinal).ToArray(),
             files.Values.OrderBy(x => x.SiteCollectionId).ThenBy(x => x.FileUniqueId).ToArray());
+    }
+
+    /// <summary>Strips OriginalBytes from AspxEvidenceJson so WebFileInventory never embeds raw ASPX payloads.</summary>
+    internal static string StripOriginalBytes(string evidenceJson)
+    {
+        AspxPageEvidence? evidence = System.Text.Json.JsonSerializer.Deserialize<AspxPageEvidence>(evidenceJson);
+        return evidence?.OriginalBytes == null
+            ? evidenceJson
+            : System.Text.Json.JsonSerializer.Serialize(evidence with { OriginalBytes = null });
     }
 }

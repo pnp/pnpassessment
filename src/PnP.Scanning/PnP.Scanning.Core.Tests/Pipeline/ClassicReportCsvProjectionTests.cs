@@ -609,7 +609,11 @@ public sealed class ClassicReportCsvProjectionTests
         int canonicalPages = await context.ClassicPages.CountAsync();
         int capturedParts = await context.ClassicPageWebParts.CountAsync();
         int capturedFiles = await context.SPFiles.CountAsync();
-        string immutableReport = (await context.AnalysisReportRows.SingleAsync()).PayloadJson;
+        string[] immutableReport = await context.AnalysisReportRows
+            .OrderBy(row => row.Kind)
+            .ThenBy(row => row.RowKey)
+            .Select(row => row.PayloadJson)
+            .ToArrayAsync();
         string snapshotDigest = (await context.SourceSnapshots.SingleAsync()).ManifestDigest!;
         Assert.True(capturedParts > 0);
         // The export keeps the modern page count the analysis stored for the web.
@@ -638,7 +642,13 @@ public sealed class ClassicReportCsvProjectionTests
         Assert.Equal(canonicalPages, await context.ClassicPages.CountAsync());
         Assert.Equal(capturedParts, await context.ClassicPageWebParts.CountAsync());
         Assert.Equal(capturedFiles, await context.SPFiles.CountAsync());
-        Assert.Equal(immutableReport, (await context.AnalysisReportRows.SingleAsync()).PayloadJson);
+        Assert.Equal(
+            immutableReport,
+            await context.AnalysisReportRows
+                .OrderBy(row => row.Kind)
+                .ThenBy(row => row.RowKey)
+                .Select(row => row.PayloadJson)
+                .ToArrayAsync());
         Assert.Equal(snapshotDigest, (await context.SourceSnapshots.SingleAsync()).ManifestDigest);
         using (StreamReader listText = new(Path.Combine(directory, "classiclists.csv")))
         using (CsvReader lists = new(listText, CultureInfo.InvariantCulture))
@@ -684,7 +694,10 @@ public sealed class ClassicReportCsvProjectionTests
         using (CsvReader sites = new(siteText, CultureInfo.InvariantCulture))
             Assert.Equal(7, Assert.Single(sites.GetRecords<ClassicSiteSummary>()).ModernPages);
 
-        AnalysisReportRowEntry report = await context.AnalysisReportRows.SingleAsync();
+        AnalysisReportRowEntry report = await context.AnalysisReportRows
+            .OrderBy(r => r.Kind)
+            .ThenBy(r => r.RowKey)
+            .FirstAsync();
         report.PayloadJson = VersionedJson.From(new { corrupted = true }).Json;
         await context.SaveChangesAsync();
         await Assert.ThrowsAsync<SnapshotIntegrityException>(() =>
