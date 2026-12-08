@@ -1,6 +1,7 @@
 #nullable enable
 using System.IO.Compression;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
 
 namespace PnP.Scanning.Core.Pipeline.Contracts.Shared;
@@ -27,7 +28,8 @@ internal static class CollectionJson
     }
 
     /// <summary>
-    /// Deserializes a required versioned source artifact (gzip-compressed or plain UTF-8 JSON) and rejects absent content.
+    /// Deserializes a required versioned source artifact (gzip-compressed or plain UTF-8 JSON) using System.Text.Json's
+    /// resumable stream reader so large payloads never buffer a whole-document <see cref="JsonDocument"/> DOM in memory.
     /// </summary>
     internal static T Read<T>(byte[]? bytes)
     {
@@ -35,48 +37,84 @@ internal static class CollectionJson
             throw new SnapshotIntegrityException("A required Classic Page source artifact was not acquired.");
         if (bytes.Length == 0)
             throw new SnapshotIntegrityException("Classic Page source artifact is empty.");
-        using JsonDocument document = ParseDocument(bytes);
-        JsonElement root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Object ||
-            !root.TryGetProperty("schemaVersion", out JsonElement version) ||
-            version.ValueKind != JsonValueKind.Number ||
-            !version.TryGetInt32(out int number) || number < 1 ||
-            !root.TryGetProperty("value", out JsonElement value))
-            throw new ArgumentException("Module JSON requires a positive schemaVersion and a value.", nameof(bytes));
-        return value.Deserialize<T>() ??
-               throw new SnapshotIntegrityException("Classic Page source artifact is empty.");
-    }
 
-    private static JsonDocument ParseDocument(byte[] bytes)
-    {
         using MemoryStream input = new(bytes, writable: false);
+        CollectionEnvelope<T>? envelope;
         if (!IsGzip(bytes))
         {
+            envelope = DeserializeStream<T>(input);
+        }
+        else
+        {
+            if (bytes.Length < 18)
+                throw new SnapshotIntegrityException("Classic Page source artifact has a truncated gzip frame.");
             try
             {
-                return JsonDocument.Parse(input);
+                using GZipStream gzip = new(input, CompressionMode.Decompress, leaveOpen: true);
+                envelope = DeserializeStream<T>(gzip);
             }
-            catch (JsonException ex)
+            catch (InvalidDataException ex)
             {
-                throw new SnapshotIntegrityException($"Classic Page source artifact has invalid JSON: {ex.Message}", ex);
+                throw new SnapshotIntegrityException($"Classic Page source artifact has invalid gzip data: {ex.Message}", ex);
             }
         }
 
-        if (bytes.Length < 18)
-            throw new SnapshotIntegrityException("Classic Page source artifact has a truncated gzip frame.");
+        if (envelope == null ||
+            !envelope.HasValue ||
+            envelope.SchemaVersion is not { ValueKind: JsonValueKind.Number } version ||
+            !version.TryGetInt32(out int number) ||
+            number < 1)
+            throw new ArgumentException("Module JSON requires a positive schemaVersion and a value.", nameof(bytes));
+        if (envelope.Value == null)
+            throw new SnapshotIntegrityException("Classic Page source artifact is empty.");
+        return envelope.Value;
+    }
+
+    private static CollectionEnvelope<T>? DeserializeStream<T>(Stream stream)
+    {
         try
         {
-            using GZipStream gzip = new(input, CompressionMode.Decompress, leaveOpen: true);
-            return JsonDocument.Parse(gzip);
+            return JsonSerializer.Deserialize<CollectionEnvelope<T>>(stream);
         }
         catch (InvalidDataException ex)
         {
             throw new SnapshotIntegrityException($"Classic Page source artifact has invalid gzip data: {ex.Message}", ex);
         }
-        catch (JsonException ex)
+        catch (JsonException ex) when (ex.GetType() != typeof(JsonException) ||
+                                       (ex.InnerException is JsonException inner && inner.GetType() != typeof(JsonException)))
         {
+            // JsonReaderException (either directly or wrapped by ThrowHelper.ReThrowWithPath) indicates
+            // malformed/truncated JSON syntax, whereas exact JsonException from converters (e.g.
+            // DiscoveryRowTypeJsonConverter) has no JsonReaderException inner and must propagate.
             throw new SnapshotIntegrityException($"Classic Page source artifact has invalid JSON: {ex.Message}", ex);
         }
+        catch (JsonException ex) when (ex.Path == "$")
+        {
+            // Non-object JSON root (e.g. array or primitive) violates the versioned envelope contract.
+            throw new ArgumentException("Module JSON requires a positive schemaVersion and a value.", "bytes", ex);
+        }
+    }
+
+    private sealed class CollectionEnvelope<T>
+    {
+        private T? value;
+
+        [JsonPropertyName("schemaVersion")]
+        public JsonElement? SchemaVersion { get; set; }
+
+        [JsonPropertyName("value")]
+        public T? Value
+        {
+            get => value;
+            set
+            {
+                this.value = value;
+                HasValue = true;
+            }
+        }
+
+        [JsonIgnore]
+        public bool HasValue { get; private set; }
     }
 
     /// <summary>Recognizes RFC 1952 gzip header bytes, distinct from UTF-8 JSON objects starting with '{'.</summary>

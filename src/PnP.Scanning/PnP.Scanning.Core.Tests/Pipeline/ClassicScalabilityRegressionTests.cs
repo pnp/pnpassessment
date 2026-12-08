@@ -912,6 +912,268 @@ public sealed class ClassicScalabilityRegressionTests
         Assert.Equal(scopeRowCount, await check.ClassicPageDiscoveries.CountAsync(d => d.ScopeType == "Folder"));
     }
 
+    [Fact]
+    public async Task Mixed_discovery_types_across_multiple_webs_preserve_exact_parity_and_determinism()
+    {
+        using StoreCase data = new("classic-discovery-mixed-parity");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        (string SiteUrl, string WebUrl, string Slug, int ExtraScopeCount)[] webs =
+        [
+            ("https://contoso.sharepoint.com/sites/alpha", "/", "alpha-root", 1050), // crosses 1000-row chunk boundary
+            ("https://contoso.sharepoint.com/sites/alpha", "/sub", "alpha-sub", 15),
+            ("https://contoso.sharepoint.com/sites/alpha-2", "/", "alpha2-root", 10), // prefix-adjacent site URL
+        ];
+
+        SiteCollectionScope[] siteScopes = webs
+            .GroupBy(w => w.SiteUrl, StringComparer.Ordinal)
+            .Select(g => new SiteCollectionScope(
+                g.Key,
+                g.Select(w => new WebScope(w.SiteUrl, w.WebUrl, "STS#0")).ToArray(),
+                SourceReadState.Complete))
+            .ToArray();
+
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment",
+            new ClassicCollectionScope(
+                siteScopes.Select(s => s.SiteUrl).ToArray(),
+                siteScopes,
+                true,
+                new ClassicCollectionOptions(false, true, true, false, 14, ""),
+                DateTime.UnixEpoch,
+                DateTime.UnixEpoch,
+                []));
+
+        List<DiscoveryEvidence> expectedAll = [];
+        Dictionary<string, HashSet<string>> expectedPageKeysByWeb = new(StringComparer.Ordinal);
+
+        foreach ((string siteUrl, string webUrl, string slug, int extraScopes) in webs)
+        {
+            Guid siteId = Guid.NewGuid();
+            Guid webId = Guid.NewGuid();
+            string webKey = CollectionJson.WebKey(siteUrl, webUrl);
+            await CommitAsync(writer, assessmentId, "WebFacts", webKey,
+                new WebFacts(siteUrl, webUrl, "STS#0", siteId, webId, DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+                    SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                    SourceReadState.Complete));
+
+            List<DiscoveryEvidence> webEvidence = [];
+            HashSet<string> pageKeys = new(StringComparer.Ordinal);
+            expectedPageKeysByWeb[webKey] = pageKeys;
+
+            // Mix all five discovery row types with distinct properties, statuses, and payloads.
+            Guid libraryId = Guid.NewGuid();
+            List<PhysicalFileFacts> pageFiles = [];
+            List<(string RecordKey, FilePageEvidence Evidence)> pageEnrichments = [];
+            for (int p = 0; p < 3; p++)
+            {
+                Guid fileId = Guid.NewGuid();
+                string key = $"page:{slug}:{p:D2}";
+                string serverRelativeUrl = $"/sites/{(slug.StartsWith("alpha2") ? "alpha-2" : "alpha")}{(webUrl == "/" ? "" : webUrl)}/SitePages/Modern_{p}.aspx";
+                pageKeys.Add(key);
+                pageFiles.Add(new PhysicalFileFacts
+                {
+                    ScanId = assessmentId,
+                    SiteCollectionId = siteId,
+                    WebId = webId,
+                    FileUniqueId = fileId,
+                    ListId = libraryId,
+                    ListItemId = p + 1,
+                    SiteUrl = siteUrl,
+                    WebUrl = webUrl,
+                    FileName = $"Modern_{p}.aspx",
+                    ServerRelativeUrl = serverRelativeUrl,
+                    FileReadState = "Complete",
+                    ItemMetadataReadState = "NotRequested",
+                    NoExecuteReadState = "NotRequested",
+                    CoverageState = "Observed",
+                    FirstObservedAtUtc = DateTime.UnixEpoch,
+                    ObservedAtUtc = DateTime.UnixEpoch,
+                });
+                webEvidence.Add(new DiscoveryEvidence
+                {
+                    ScanId = assessmentId,
+                    SiteUrl = siteUrl,
+                    WebUrl = webUrl,
+                    RecordKey = key,
+                    RowType = DiscoveryRowType.Page,
+                    ScopeType = "File",
+                    ParentScopeKey = $"scope:{slug}:00000",
+                    Url = serverRelativeUrl,
+                    SiteCollectionId = siteId,
+                    WebId = webId,
+                    ListId = libraryId,
+                    FileUniqueId = fileId,
+                    FileName = $"Modern_{p}.aspx",
+                    PageType = ClassicPageRules.ModernPage,
+                    ObservationMethod = "FolderFiles",
+                    DiscoveryStatus = "Discovered",
+                    AssessmentStatus = "NotApplicable",
+                    EvidenceJson = $"{{\"web\":\"{slug}\",\"page\":{p}}}",
+                    ObservedAtUtc = DateTime.UnixEpoch.AddMinutes(p),
+                });
+                pageEnrichments.Add((key, new FilePageEvidence(
+                    siteUrl,
+                    webUrl,
+                    key,
+                    libraryId,
+                    "SitePages",
+                    $"/sites/{(slug.StartsWith("alpha2") ? "alpha-2" : "alpha")}{(webUrl == "/" ? "" : webUrl)}/SitePages",
+                    new()
+                    {
+                        ["ID"] = SourceField.Of("Int32", p + 1),
+                        ["FileRef"] = SourceField.Of("String", serverRelativeUrl),
+                        ["Title"] = SourceField.Of("String", $"Modern {p}"),
+                        ["ClientSideApplicationId"] = SourceField.Of("String", "b6917cb1-93a0-4b97-a84d-7cf49975d4ec"),
+                    },
+                    [],
+                    [],
+                    SourceReadState.Complete,
+                    SourceReadState.Complete,
+                    null,
+                    SourceReadState.NotAttempted)));
+            }
+
+            for (int i = 0; i < extraScopes; i++)
+            {
+                DiscoveryRowType kind = (i % 4) switch
+                {
+                    0 => DiscoveryRowType.Scope,
+                    1 => DiscoveryRowType.Pagination,
+                    2 => DiscoveryRowType.Reference,
+                    _ => DiscoveryRowType.Gap,
+                };
+                string status = kind == DiscoveryRowType.Gap ? "Incomplete" : "Complete";
+                webEvidence.Add(new DiscoveryEvidence
+                {
+                    ScanId = assessmentId,
+                    SiteUrl = siteUrl,
+                    WebUrl = webUrl,
+                    RecordKey = $"{kind.ToString().ToLowerInvariant()}:{slug}:{i:D5}",
+                    RowType = kind,
+                    ScopeType = kind == DiscoveryRowType.Scope ? "Folder" : kind.ToString(),
+                    ParentScopeKey = $"root:{slug}",
+                    Url = $"{(webUrl == "/" ? "" : webUrl)}/Shared Documents/{kind}_{i:D5}",
+                    SiteCollectionId = siteId,
+                    WebId = webId,
+                    ObservationMethod = kind == DiscoveryRowType.Pagination ? "RestNextLink" : "FolderWalk",
+                    DiscoveryStatus = status,
+                    ExpectedChildCount = kind == DiscoveryRowType.Scope ? i + 1 : null,
+                    ObservedChildCount = kind == DiscoveryRowType.Scope ? i + 1 : null,
+                    ErrorStage = kind == DiscoveryRowType.Gap ? "Discovery" : null,
+                    ErrorCodes = kind == DiscoveryRowType.Gap ? "AccessDenied" : null,
+                    ErrorDetail = kind == DiscoveryRowType.Gap ? $"Denied on {slug} #{i}" : null,
+                    EvidenceJson = $"{{\"web\":\"{slug}\",\"kind\":\"{kind}\",\"index\":{i}}}",
+                    ObservedAtUtc = DateTime.UnixEpoch.AddSeconds(i),
+                });
+            }
+
+            expectedAll.AddRange(webEvidence);
+            await CommitAsync(writer, assessmentId, "FileInventory", webKey,
+                new WebFileInventory(siteUrl, webUrl, webEvidence.ToArray(), pageFiles.ToArray()));
+            foreach ((string key, FilePageEvidence enrichment) in pageEnrichments)
+                await CommitAsync(writer, assessmentId, "FileEnrichment", webKey + "|" + key, enrichment);
+            await CommitAsync(writer, assessmentId, "ListItemQueries", webKey,
+                new WebListItemQueries(siteUrl, webUrl, [], SourceReadState.Complete));
+        }
+
+        await writer.SealAsync(default);
+
+        async Task<(Guid RunId, string Digest)> RunAnalysisAsync()
+        {
+            Guid runId = await StartClassicAnalysisAsync(data.Store, assessmentId, snapshotId);
+            ClassicPageAnalysisModule module = new();
+            await new AnalysisExecutor().ExecuteAsync(
+                module,
+                data.Store.SnapshotReader(assessmentId, snapshotId),
+                data.Store.ResultWriter(assessmentId, runId),
+                VersionedJson.Empty,
+                threads: 2,
+                default);
+            await module.FinalizeAsync(
+                data.Store.SnapshotReader(assessmentId, snapshotId),
+                data.Store.ResultReader(assessmentId, runId),
+                data.Store.ReportWriter(assessmentId, runId),
+                VersionedJson.Empty,
+                default);
+            await data.Store.FinishAnalysisAsync(assessmentId, runId);
+            using ScanContext digestDb = data.Store.CreateContext(assessmentId, readOnly: true);
+            string digest = (await digestDb.AnalysisRuns.AsNoTracking().SingleAsync(r => r.AnalysisRunId == runId)).ReportDigest!;
+            return (runId, digest);
+        }
+
+        (Guid firstRunId, string firstDigest) = await RunAnalysisAsync();
+        (Guid secondRunId, string secondDigest) = await RunAnalysisAsync();
+        Assert.Equal(firstDigest, secondDigest);
+
+        await data.Store.MaterializeClassicAsync(assessmentId, secondRunId, default);
+
+        using ScanContext check = data.Store.CreateContext(assessmentId, readOnly: true);
+
+        // 1. Every ClassicCompatibilityWeb contains only its own Page discovery rows (zero non-Page rows).
+        AnalysisReportRowEntry[] webEntries = await check.AnalysisReportRows.AsNoTracking()
+            .Where(r => r.AnalysisRunId == secondRunId && r.Kind == ClassicCompatibility.WebKind)
+            .ToArrayAsync();
+        Assert.Equal(webs.Length, webEntries.Length);
+        foreach (AnalysisReportRowEntry webEntry in webEntries)
+        {
+            ClassicCompatibilityWebPayload payload =
+                new VersionedJson(webEntry.PayloadJson).DeserializeValue<ClassicCompatibilityWebPayload>()!;
+            Assert.All(payload.Discovery, d => Assert.Equal("Page", d.RowType));
+            Assert.Equal(
+                expectedPageKeysByWeb[webEntry.RowKey].OrderBy(k => k, StringComparer.Ordinal),
+                payload.Discovery.Select(d => d.RecordKey).OrderBy(k => k, StringComparer.Ordinal));
+        }
+
+        // 2. ClassicCompatibilityDiscovery chunks: 2 for alpha-root (1000 + 50), 1 for alpha-sub (15), 1 for alpha2-root (10) = 4 total.
+        AnalysisReportRowEntry[] discoveryChunks = await check.AnalysisReportRows.AsNoTracking()
+            .Where(r => r.AnalysisRunId == secondRunId && r.Kind == ClassicCompatibility.DiscoveryKind)
+            .OrderBy(r => r.Ordinal)
+            .ToArrayAsync();
+        Assert.Equal(4, discoveryChunks.Length);
+        Assert.Equal(discoveryChunks.Length, discoveryChunks.Select(c => c.RowKey).Distinct(StringComparer.Ordinal).Count());
+
+        // 3. Exact field-for-field parity in materialized ClassicPageDiscoveries (no drops, no duplicates).
+        ClassicPageDiscovery[] materialized = await check.ClassicPageDiscoveries.AsNoTracking().ToArrayAsync();
+        Dictionary<string, ClassicPageDiscovery> byKey = materialized.ToDictionary(d => d.RecordKey, StringComparer.Ordinal);
+        Assert.Equal(materialized.Length, byKey.Count);
+
+        foreach (DiscoveryEvidence expected in expectedAll)
+        {
+            ClassicPageDiscovery actual = Assert.Contains(expected.RecordKey, byKey);
+            Assert.Equal(expected.SiteUrl, actual.SiteUrl);
+            Assert.Equal(expected.WebUrl, actual.WebUrl);
+            Assert.Equal(expected.RowType.ToString(), actual.RowType);
+            Assert.Equal(expected.ScopeType, actual.ScopeType);
+            Assert.Equal(expected.ParentScopeKey, actual.ParentScopeKey);
+            Assert.Equal(expected.Url, actual.Url);
+            Assert.Equal(expected.SiteCollectionId, actual.SiteCollectionId);
+            Assert.Equal(expected.WebId, actual.WebId);
+            Assert.Equal(expected.FileUniqueId, actual.FileUniqueId);
+            Assert.Equal(expected.FileName, actual.FileName);
+            Assert.Equal(expected.PageType, actual.PageType);
+            Assert.Equal(expected.ObservationMethod, actual.ObservationMethod);
+            Assert.Equal(expected.DiscoveryStatus, actual.DiscoveryStatus);
+            Assert.Equal(expected.AssessmentStatus, actual.AssessmentStatus);
+            Assert.Equal(expected.ExpectedChildCount, actual.ExpectedChildCount);
+            Assert.Equal(expected.ObservedChildCount, actual.ObservedChildCount);
+            Assert.Equal(expected.ErrorStage, actual.ErrorStage);
+            Assert.Equal(expected.ErrorCodes, actual.ErrorCodes);
+            Assert.Equal(expected.ErrorDetail, actual.ErrorDetail);
+            Assert.Equal(expected.EvidenceJson, actual.EvidenceJson);
+            Assert.Equal(expected.ObservedAtUtc, actual.ObservedAtUtc);
+        }
+
+        // 4. ReadClassicReportSourceAsync (test helper) also retains every seeded discovery record.
+        ClassicReportSource? reportSource = await PipelineStore.ReadClassicReportSourceAsync(check, assessmentId, default);
+        Assert.NotNull(reportSource);
+        HashSet<string> sourceKeys = reportSource!.Publication.Discovery
+            .Select(d => d.RecordKey)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (DiscoveryEvidence expected in expectedAll)
+            Assert.Contains(expected.RecordKey, sourceKeys);
+    }
+
     private static async Task<(Guid AssessmentId, Guid SnapshotId, Guid CollectionId)> CreateClassicSnapshotAsync(
         PipelineStore store)
     {
