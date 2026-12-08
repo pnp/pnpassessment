@@ -84,7 +84,4 @@ internal interface IAnalysisReportWriter
 internal interface IAnalysisReportReader
 {
     Task<IReadOnlyList<AnalysisReportRow>> ReadAsync(CancellationToken cancellationToken);
-
-    /// <summary>Streams validated report rows of one kind in deterministic ordinal/key order.</summary>
-    IAsyncEnumerable<AnalysisReportRow> StreamByKindAsync(string kind, CancellationToken cancellationToken);
 }

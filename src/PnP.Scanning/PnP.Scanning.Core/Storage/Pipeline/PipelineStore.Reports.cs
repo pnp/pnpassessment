@@ -64,34 +64,17 @@ internal sealed partial class PipelineStore
             _ = await AnalysisManifestAsync(db, runId, cancellationToken, collectFingerprints: false);
             return await ReadReportsAsync(db, runId, cancellationToken);
         }
-
-        public async IAsyncEnumerable<AnalysisReportRow> StreamByKindAsync(
-            string kind,
-            [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            using var db = store.CreateContext(assessmentId, readOnly: true);
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            _ = await AnalysisManifestAsync(db, runId, cancellationToken, collectFingerprints: false);
-            await VerifyReportsDigestAsync(db, runId, cancellationToken);
-            await foreach (AnalysisReportRowEntry row in db.AnalysisReportRows.AsNoTracking()
-                               .Where(x => x.AnalysisRunId == runId && x.Kind == kind)
-                               .OrderBy(x => x.Ordinal)
-                               .ThenBy(x => x.RowKey)
-                               .AsAsyncEnumerable()
-                               .WithCancellation(cancellationToken))
-                yield return new(row.Kind, row.RowKey, row.Ordinal, new VersionedJson(row.PayloadJson));
-        }
     }
 
-    /// <summary>Computes the canonical SHA-256 digest of stored report rows in O(1) memory.</summary>
+    /// <summary>Computes the canonical SHA-256 digest of stored report rows using explicit BINARY (ordinal) ordering in O(1) memory.</summary>
     private static Task<string> ComputeStoredReportsDigestAsync(ScanContext db, Guid runId, CancellationToken token)
     {
         async IAsyncEnumerable<(string Kind, string Key, int Ordinal, string PayloadJson)> OrderedRows()
         {
             await foreach (AnalysisReportRowEntry row in db.AnalysisReportRows.AsNoTracking()
                                .Where(x => x.AnalysisRunId == runId)
-                               .OrderBy(x => x.Kind)
-                               .ThenBy(x => x.RowKey)
+                               .OrderBy(x => EF.Functions.Collate(x.Kind, "BINARY"))
+                               .ThenBy(x => EF.Functions.Collate(x.RowKey, "BINARY"))
                                .AsAsyncEnumerable()
                                .WithCancellation(token))
                 yield return (row.Kind, row.RowKey, row.Ordinal, row.PayloadJson);

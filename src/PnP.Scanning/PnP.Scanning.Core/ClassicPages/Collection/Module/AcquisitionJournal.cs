@@ -21,6 +21,7 @@ internal sealed class AcquisitionJournal(CollectionContext context)
 
     private readonly object gatesLock = new();
     private readonly Dictionary<string, GateEntry> gates = new(StringComparer.Ordinal);
+    private bool hasPriorObservations = true;
 
     internal ICollectionJournal Writer =>
         context.Journal ?? throw new InvalidOperationException("Classic Pages requires a collection journal.");
@@ -29,16 +30,17 @@ internal sealed class AcquisitionJournal(CollectionContext context)
     /// Checks whether a kind and request key already have a durable receipt in the backing SQLite index.
     /// </summary>
     internal Task<bool> ContainsAsync(string kind, string key, CancellationToken token) =>
-        Writer.ContainsIdentityAsync(kind + ":" + key, token);
+        !hasPriorObservations && IsSingleShotPerRunKind(kind)
+            ? Task.FromResult(false)
+            : Writer.ContainsIdentityAsync(kind + ":" + key, token);
 
     /// <summary>
-    /// Validates journal readiness without loading every committed observation into memory.
+    /// Probes once whether this snapshot has prior committed receipts so fresh runs skip redundant miss lookups.
     /// </summary>
-    internal Task InitializeAsync(CancellationToken token)
+    internal async Task InitializeAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        _ = Writer;
-        return Task.CompletedTask;
+        hasPriorObservations = await Writer.HasCommittedObservationsAsync(token);
     }
 
     /// <summary>
@@ -59,9 +61,13 @@ internal sealed class AcquisitionJournal(CollectionContext context)
         {
             await entry.Semaphore.WaitAsync(token);
             entered = true;
-            CollectedObservation? existing = await Writer.TryReadByIdentityAsync(identity, token);
-            if (existing != null)
-                return CollectionJson.Read<T>(existing.RawBytes);
+            if (hasPriorObservations || !IsSingleShotPerRunKind(kind))
+            {
+                CollectedObservation? existing = await Writer.TryReadByIdentityAsync(identity, token);
+                if (existing != null)
+                    return CollectionJson.Read<T>(existing.RawBytes);
+            }
+
             T value = await acquire();
             token.ThrowIfCancellationRequested();
             byte[] bytes = CollectionJson.Bytes(value);
@@ -84,6 +90,11 @@ internal sealed class AcquisitionJournal(CollectionContext context)
             ReleaseGate(identity, entry);
         }
     }
+
+    /// <summary>Identities requested at most once per fresh collection run; resumed runs always check SQLite.</summary>
+    private static bool IsSingleShotPerRunKind(string kind) =>
+        kind is "CollectionPlan" or "SiteCollectionScope" or "CollectionScope" or "WebIdentity" or "WebFacts"
+            or "FileInventory" or "FileEnrichment" or "ListItemQueries" or "ListItems" or "ClassicComponents";
 
     private GateEntry AcquireGate(string identity)
     {

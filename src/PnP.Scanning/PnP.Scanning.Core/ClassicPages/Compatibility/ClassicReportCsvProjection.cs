@@ -36,7 +36,7 @@ internal static class ClassicReportCsvProjection
         CancellationToken token = default)
     {
         await ExportAspxAsync(context, assessmentId, directory, configuration, token);
-        ClassicReportStream? stream = await PipelineStore.OpenClassicReportStreamAsync(context, assessmentId, token);
+        await using ClassicReportStream? stream = await PipelineStore.OpenClassicReportStreamAsync(context, assessmentId, token);
         if (stream == null)
         {
             long count = 0;
@@ -228,7 +228,7 @@ internal static class ClassicReportCsvProjection
                     stream.SnapshotId,
                     stream.Scope,
                     effectiveUsageStatus,
-                    stream.AuditByLocator,
+                    stream.AuditLookup,
                     webPayload,
                     measurements,
                     out ClassicPageOmission[] omitted);
@@ -408,7 +408,7 @@ internal static class ClassicReportCsvProjection
         Guid snapshotId,
         Contracts.Module.ClassicCollectionScope scope,
         string usageQueryStatus,
-        IReadOnlyDictionary<string, List<ClassicAuditPageStats>>? auditByLocator,
+        Func<string, IEnumerable<ClassicAuditPageStats>>? auditLookup,
         ClassicCompatibilityWebPayload webPayload,
         IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements> measurements,
         out ClassicPageOmission[] omitted)
@@ -475,7 +475,7 @@ internal static class ClassicReportCsvProjection
         Contracts.Web.WebFacts web = webPayload.Web;
         foreach (ClassicPageCsvRow row in kept)
         {
-            ApplyUsage(row, scope, usageQueryStatus, auditByLocator);
+            ApplyUsageCore(row, scope, usageQueryStatus, auditLookup);
             bool sameWeb = web.SiteCollectionId == row.SiteCollectionId && web.WebId == row.WebId;
             row.CanModernizeReadState = sameWeb ? web.CanModernizeState.Status : "NotAcquired";
             row.WebHomeFallbackReadState = sameWeb ? web.HomeFallbackState.Status : "NotAcquired";
@@ -488,21 +488,6 @@ internal static class ClassicReportCsvProjection
         omitted = left.OrderBy(row => row.ContentKey, StringComparer.Ordinal).ToArray();
         return kept.OrderBy(row => row.ContentKey, StringComparer.Ordinal).ToArray();
     }
-
-    private static void ApplyUsage(
-        ClassicPageCsvRow row,
-        Contracts.Module.ClassicCollectionScope scope,
-        string queryStatus,
-        IReadOnlyDictionary<string, List<ClassicAuditPageStats>>? auditByLocator) =>
-        ApplyUsageCore(
-            row,
-            scope,
-            queryStatus,
-            auditByLocator == null
-                ? null
-                : key => auditByLocator.TryGetValue(key, out List<ClassicAuditPageStats>? list)
-                    ? list
-                    : Enumerable.Empty<ClassicAuditPageStats>());
 
     private sealed record UsageCsvRow(
         Guid ScanId,

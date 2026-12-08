@@ -1,8 +1,10 @@
 using PnP.Scanning.Core.ClassicPages.Compatibility;
 using PnP.Scanning.Core.ClassicPages.Contracts.Module;
 #nullable enable
+using System.Data.Common;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using PnP.Scanning.Core.ClassicPages.Analysis.Audit;
 using PnP.Scanning.Core.ClassicPages.Contracts.Audit;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
@@ -160,7 +162,7 @@ internal sealed partial class PipelineStore
                 {
                     List<ClassicPageAuditChunkSource> chunks = [];
                     SnapshotSeal seal = await ReadSealAsync(db, phase.SnapshotId, token);
-                    foreach (Guid auditChunkId in manifest.Manifest.AuditChunkObservationIds)
+                    foreach (Guid auditChunkId in scopePayload.AuditChunkObservationIds ?? [])
                     {
                         SourceRecord source = await ReadSelectedObservationAsync(
                             db,
@@ -182,106 +184,14 @@ internal sealed partial class PipelineStore
                                 : "failed";
                     string skipReason = string.Join("; ", chunks.Where(x => x.Error != null).Select(x => x.Error));
 
-                    Dictionary<string, AuditUsageTotals> byLocator = new(ClassicPageAuditAnalysis.LocatorComparer);
-                    await foreach (AnalysisReportRowEntry auditEntry in db.AnalysisReportRows.AsNoTracking()
-                                       .Where(x => x.AnalysisRunId == runId && x.Kind == ClassicCompatibility.AuditKind)
-                                       .OrderBy(x => x.Ordinal)
-                                       .ThenBy(x => x.RowKey)
-                                       .AsAsyncEnumerable()
-                                       .WithCancellation(token))
-                    {
-                        ClassicAuditPageStats[] chunkStats =
-                            new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
-                        foreach (ClassicAuditPageStats stat in chunkStats)
-                        {
-                            string locator = AuditCompatibilityLocator(stat.PageUrl, scopePayload.Scope.SiteCollectionUrls);
-                            if (!byLocator.TryGetValue(locator, out AuditUsageTotals? totals))
-                            {
-                                totals = new();
-                                byLocator.Add(locator, totals);
-                            }
-
-                            totals.Views += stat.Views;
-                            totals.Creates += stat.Creates;
-                            totals.Edits += stat.Edits;
-                            foreach (string user in stat.UserHashes)
-                                if (totals.Users.Count < 10000)
-                                    totals.Users.Add(user);
-                        }
-                    }
-
-                    string[] orderedSites = scopePayload.Scope.SiteCollectionUrls
-                        .OrderByDescending(x => x.Length)
-                        .ToArray();
-                    Dictionary<string, List<(string Locator, AuditUsageTotals Totals)>> bySite =
-                        new(StringComparer.OrdinalIgnoreCase);
-                    foreach (KeyValuePair<string, AuditUsageTotals> pair in byLocator)
-                    {
-                        string? ownerSite = orderedSites.FirstOrDefault(candidate =>
-                            pair.Key.StartsWith(candidate.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase));
-                        if (ownerSite == null) continue;
-                        if (!bySite.TryGetValue(ownerSite, out List<(string, AuditUsageTotals)>? list))
-                        {
-                            list = [];
-                            bySite.Add(ownerSite, list);
-                        }
-
-                        list.Add((pair.Key, pair.Value));
-                    }
-
-                    int bufferedAudit = 0;
-                    foreach (string site in scopePayload.Scope.SiteCollectionUrls)
-                    {
-                        ClassicPageAuditUsage Row(string url) =>
-                            new()
-                            {
-                                ScanId = assessment,
-                                SiteUrl = site,
-                                WebUrl = "/",
-                                PageUrl = AuditServerRelativeLocator(url),
-                                AuditWindowStart = scopePayload.Scope.AuditWindowStart,
-                                AuditWindowEnd = scopePayload.Scope.AuditWindowEnd,
-                                QueryStatus = status,
-                                SkipReason = skipReason,
-                            };
-
-                        List<(string Locator, AuditUsageTotals Totals)>? stats = bySite.GetValueOrDefault(site);
-                        if (stats != null)
-                        {
-                            foreach ((string locator, AuditUsageTotals totals) in stats)
-                            {
-                                ClassicPageAuditUsage row = Row(locator);
-                                row.AuditViewsCount = totals.Views;
-                                row.AuditCreatesCount = totals.Creates;
-                                row.AuditEditsCount = totals.Edits;
-                                row.AuditUniqueUsers = totals.Users.Count;
-                                db.ClassicPageAuditUsages.Add(row);
-                                if (++bufferedAudit >= 500)
-                                {
-                                    await db.SaveChangesAsync(token);
-                                    db.ChangeTracker.Clear();
-                                    bufferedAudit = 0;
-                                }
-                            }
-                        }
-
-                        if (stats == null || stats.Count == 0 || status == "partial")
-                        {
-                            db.ClassicPageAuditUsages.Add(Row(site));
-                            if (++bufferedAudit >= 500)
-                            {
-                                await db.SaveChangesAsync(token);
-                                db.ChangeTracker.Clear();
-                                bufferedAudit = 0;
-                            }
-                        }
-                    }
-
-                    if (bufferedAudit > 0)
-                    {
-                        await db.SaveChangesAsync(token);
-                        db.ChangeTracker.Clear();
-                    }
+                    await MaterializeAuditUsageInSqliteAsync(
+                        db,
+                        assessment,
+                        runId,
+                        scopePayload.Scope,
+                        status,
+                        skipReason,
+                        token);
                 }
 
                 await StorageManager.ComputeAndStoreWebPageRollupsAsync(db, assessment);
@@ -339,6 +249,252 @@ internal sealed partial class PipelineStore
             },
             token);
 
+    /// <summary>
+    /// Aggregates ClassicCompatibilityAudit chunks using SQLite TEMP tables and O(path-depth) site prefix lookup
+    /// so audit materialization uses bounded O(1) memory even with hundreds of thousands of locators.
+    /// </summary>
+    private static async Task MaterializeAuditUsageInSqliteAsync(
+        ScanContext db,
+        Guid assessment,
+        Guid runId,
+        ClassicCollectionScope scope,
+        string status,
+        string skipReason,
+        CancellationToken token)
+    {
+        Dictionary<string, string> siteLookup = BuildSitePrefixLookup(scope.SiteCollectionUrls);
+        DbConnection connection = db.Database.GetDbConnection();
+        DbTransaction? tx = db.Database.CurrentTransaction?.GetDbTransaction();
+
+        static async Task ExecAsync(DbConnection conn, DbTransaction? txn, string sql, CancellationToken ct)
+        {
+            using DbCommand cmd = conn.CreateCommand();
+            cmd.Transaction = txn;
+            cmd.CommandText = sql;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        await ExecAsync(connection, tx, "PRAGMA temp_store = FILE;", token);
+        await ExecAsync(connection, tx, "DROP TABLE IF EXISTS temp._audit_agg; DROP TABLE IF EXISTS temp._audit_users;", token);
+        await ExecAsync(
+            connection,
+            tx,
+            """
+            CREATE TEMP TABLE _audit_agg (
+                LocatorKey TEXT PRIMARY KEY,
+                OwnerSite TEXT NOT NULL,
+                DisplayLocator TEXT NOT NULL,
+                Views INTEGER NOT NULL,
+                Creates INTEGER NOT NULL,
+                Edits INTEGER NOT NULL
+            );
+            CREATE TEMP TABLE _audit_users (
+                LocatorKey TEXT NOT NULL,
+                UserHash TEXT NOT NULL,
+                PRIMARY KEY (LocatorKey, UserHash)
+            );
+            CREATE INDEX temp.idx_audit_agg_site ON _audit_agg (OwnerSite);
+            """,
+            token);
+
+        try
+        {
+            using DbCommand upsertAgg = connection.CreateCommand();
+            upsertAgg.Transaction = tx;
+            upsertAgg.CommandText =
+                """
+                INSERT INTO temp._audit_agg (LocatorKey, OwnerSite, DisplayLocator, Views, Creates, Edits)
+                VALUES ($k, $s, $d, $v, $c, $e)
+                ON CONFLICT(LocatorKey) DO UPDATE SET
+                    Views = Views + excluded.Views,
+                    Creates = Creates + excluded.Creates,
+                    Edits = Edits + excluded.Edits;
+                """;
+            DbParameter pKey = AddParam(upsertAgg, "$k");
+            DbParameter pSite = AddParam(upsertAgg, "$s");
+            DbParameter pDisp = AddParam(upsertAgg, "$d");
+            DbParameter pViews = AddParam(upsertAgg, "$v");
+            DbParameter pCreates = AddParam(upsertAgg, "$c");
+            DbParameter pEdits = AddParam(upsertAgg, "$e");
+
+            using DbCommand insertUser = connection.CreateCommand();
+            insertUser.Transaction = tx;
+            insertUser.CommandText =
+                "INSERT OR IGNORE INTO temp._audit_users (LocatorKey, UserHash) VALUES ($k, $u);";
+            DbParameter pUserKey = AddParam(insertUser, "$k");
+            DbParameter pUserHash = AddParam(insertUser, "$u");
+
+            await foreach (AnalysisReportRowEntry auditEntry in db.AnalysisReportRows.AsNoTracking()
+                               .Where(x => x.AnalysisRunId == runId && x.Kind == ClassicCompatibility.AuditKind)
+                               .OrderBy(x => x.Ordinal)
+                               .ThenBy(x => x.RowKey)
+                               .AsAsyncEnumerable()
+                               .WithCancellation(token))
+            {
+                ClassicAuditPageStats[] chunkStats =
+                    new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
+                foreach (ClassicAuditPageStats stat in chunkStats)
+                {
+                    string locator = AuditCompatibilityLocator(stat.PageUrl, scope.SiteCollectionUrls);
+                    string? ownerSite = ResolveOwnerSite(locator, siteLookup);
+                    if (ownerSite == null) continue;
+                    string locatorKey = ClassicPageAuditAnalysis.LocatorKey(locator);
+
+                    pKey.Value = locatorKey;
+                    pSite.Value = ownerSite;
+                    pDisp.Value = locator;
+                    pViews.Value = stat.Views;
+                    pCreates.Value = stat.Creates;
+                    pEdits.Value = stat.Edits;
+                    await upsertAgg.ExecuteNonQueryAsync(token);
+
+                    foreach (string user in stat.UserHashes)
+                    {
+                        pUserKey.Value = locatorKey;
+                        pUserHash.Value = user;
+                        await insertUser.ExecuteNonQueryAsync(token);
+                    }
+                }
+            }
+
+            // Keyset-paginate temp._audit_agg in 500-row batches, closing each reader before SaveChangesAsync + Clear.
+            HashSet<string> sitesWithStats = new(StringComparer.OrdinalIgnoreCase);
+            string? afterKey = null;
+            while (true)
+            {
+                List<ClassicPageAuditUsage> batch = new(500);
+                string? lastKey = null;
+                using (DbCommand readAgg = connection.CreateCommand())
+                {
+                    readAgg.Transaction = tx;
+                    readAgg.CommandText = afterKey == null
+                        ? """
+                          SELECT a.LocatorKey, a.OwnerSite, a.DisplayLocator, a.Views, a.Creates, a.Edits,
+                                 MIN((SELECT COUNT(*) FROM temp._audit_users u WHERE u.LocatorKey = a.LocatorKey), 10000)
+                          FROM temp._audit_agg a
+                          ORDER BY a.LocatorKey
+                          LIMIT 500;
+                          """
+                        : """
+                          SELECT a.LocatorKey, a.OwnerSite, a.DisplayLocator, a.Views, a.Creates, a.Edits,
+                                 MIN((SELECT COUNT(*) FROM temp._audit_users u WHERE u.LocatorKey = a.LocatorKey), 10000)
+                          FROM temp._audit_agg a
+                          WHERE a.LocatorKey > $afterKey
+                          ORDER BY a.LocatorKey
+                          LIMIT 500;
+                          """;
+                    if (afterKey != null)
+                        AddParam(readAgg, "$afterKey").Value = afterKey;
+                    using DbDataReader reader = await readAgg.ExecuteReaderAsync(token);
+                    while (await reader.ReadAsync(token))
+                    {
+                        lastKey = reader.GetString(0);
+                        string ownerSite = reader.GetString(1);
+                        string displayLocator = reader.GetString(2);
+                        sitesWithStats.Add(ownerSite);
+                        batch.Add(new ClassicPageAuditUsage
+                        {
+                            ScanId = assessment,
+                            SiteUrl = ownerSite,
+                            WebUrl = "/",
+                            PageUrl = AuditServerRelativeLocator(displayLocator),
+                            AuditWindowStart = scope.AuditWindowStart,
+                            AuditWindowEnd = scope.AuditWindowEnd,
+                            QueryStatus = status,
+                            SkipReason = skipReason,
+                            AuditViewsCount = reader.GetInt32(3),
+                            AuditCreatesCount = reader.GetInt32(4),
+                            AuditEditsCount = reader.GetInt32(5),
+                            AuditUniqueUsers = reader.GetInt32(6),
+                        });
+                    }
+                }
+
+                if (batch.Count == 0) break;
+                db.ClassicPageAuditUsages.AddRange(batch);
+                await db.SaveChangesAsync(token);
+                db.ChangeTracker.Clear();
+                if (batch.Count < 500) break;
+                afterKey = lastKey;
+            }
+
+            int buffered = 0;
+            foreach (string site in scope.SiteCollectionUrls)
+            {
+                if (!sitesWithStats.Contains(site) || status == "partial")
+                {
+                    db.ClassicPageAuditUsages.Add(new ClassicPageAuditUsage
+                    {
+                        ScanId = assessment,
+                        SiteUrl = site,
+                        WebUrl = "/",
+                        PageUrl = AuditServerRelativeLocator(site),
+                        AuditWindowStart = scope.AuditWindowStart,
+                        AuditWindowEnd = scope.AuditWindowEnd,
+                        QueryStatus = status,
+                        SkipReason = skipReason,
+                    });
+                    if (++buffered >= 500)
+                    {
+                        await db.SaveChangesAsync(token);
+                        db.ChangeTracker.Clear();
+                        buffered = 0;
+                    }
+                }
+            }
+
+            if (buffered > 0)
+            {
+                await db.SaveChangesAsync(token);
+                db.ChangeTracker.Clear();
+            }
+        }
+        finally
+        {
+            await ExecAsync(
+                connection,
+                tx,
+                "DROP TABLE IF EXISTS temp._audit_agg; DROP TABLE IF EXISTS temp._audit_users;",
+                CancellationToken.None);
+        }
+    }
+
+    private static DbParameter AddParam(DbCommand cmd, string name)
+    {
+        DbParameter parameter = cmd.CreateParameter();
+        parameter.ParameterName = name;
+        cmd.Parameters.Add(parameter);
+        return parameter;
+    }
+
+    /// <summary>Builds a case-insensitive site-prefix lookup table for O(path-depth) owner-site resolution.</summary>
+    internal static Dictionary<string, string> BuildSitePrefixLookup(IEnumerable<string> siteCollectionUrls)
+    {
+        Dictionary<string, string> lookup = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string site in siteCollectionUrls)
+            lookup[site.TrimEnd('/')] = site;
+        return lookup;
+    }
+
+    /// <summary>Resolves the longest matching site-collection prefix in O(path-depth) instead of scanning all sites.</summary>
+    internal static string? ResolveOwnerSite(string locator, Dictionary<string, string> siteLookup)
+    {
+        int end = locator.IndexOfAny(['?', '#']);
+        ReadOnlySpan<char> path = end < 0 ? locator.AsSpan() : locator.AsSpan(0, end);
+        int authorityEnd = path.IndexOf("://", StringComparison.Ordinal);
+        int minSlash = authorityEnd < 0 ? 0 : authorityEnd + 3;
+        int pos = path.LastIndexOf('/');
+        while (pos >= minSlash)
+        {
+            string candidate = path[..pos].ToString();
+            if (siteLookup.TryGetValue(candidate, out string? owner))
+                return owner;
+            pos = path[..pos].LastIndexOf('/');
+        }
+
+        return null;
+    }
+
     private static async Task AddBatchedAsync<T>(
         ScanContext db,
         DbSet<T> set,
@@ -363,14 +519,6 @@ internal sealed partial class PipelineStore
             await db.SaveChangesAsync(token);
             db.ChangeTracker.Clear();
         }
-    }
-
-    private sealed class AuditUsageTotals
-    {
-        internal int Views;
-        internal int Creates;
-        internal int Edits;
-        internal HashSet<string> Users { get; } = new(StringComparer.Ordinal);
     }
 
     /// <summary>

@@ -29,20 +29,6 @@ internal static class PageContentProjection
             files,
             candidates);
 
-    /// <summary>
-    /// Keeps one Page per native object and retains inventory-only files even when item enrichment or metadata was unavailable.
-    /// </summary>
-    internal static ClassicPageRow[] Build(
-        Guid assessmentId,
-        ClassicContentIndex index,
-        IEnumerable<ClassicPageRow> candidates) =>
-        BuildCore(
-            assessmentId,
-            index.Scope.Options.HomePageOnly,
-            (siteUrl, webUrl) => index.Webs[CollectionJson.WebKey(siteUrl, webUrl)],
-            index.Files,
-            candidates);
-
     private static ClassicPageRow[] BuildCore(
         Guid assessmentId,
         bool homePageOnly,

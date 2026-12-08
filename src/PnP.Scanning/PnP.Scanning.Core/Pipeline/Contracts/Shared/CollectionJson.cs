@@ -51,7 +51,17 @@ internal static class CollectionJson
     {
         using MemoryStream input = new(bytes, writable: false);
         if (!IsGzip(bytes))
-            return JsonDocument.Parse(input);
+        {
+            try
+            {
+                return JsonDocument.Parse(input);
+            }
+            catch (JsonException ex)
+            {
+                throw new SnapshotIntegrityException($"Classic Page source artifact has invalid JSON: {ex.Message}", ex);
+            }
+        }
+
         if (bytes.Length < 18)
             throw new SnapshotIntegrityException("Classic Page source artifact has a truncated gzip frame.");
         try
@@ -61,7 +71,11 @@ internal static class CollectionJson
         }
         catch (InvalidDataException ex)
         {
-            throw new SnapshotIntegrityException($"Classic Page source artifact has invalid gzip data: {ex.Message}");
+            throw new SnapshotIntegrityException($"Classic Page source artifact has invalid gzip data: {ex.Message}", ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new SnapshotIntegrityException($"Classic Page source artifact has invalid JSON: {ex.Message}", ex);
         }
     }
 

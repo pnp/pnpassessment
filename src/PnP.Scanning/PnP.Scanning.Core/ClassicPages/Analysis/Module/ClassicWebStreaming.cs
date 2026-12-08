@@ -25,10 +25,17 @@ internal sealed record ClassicWebContext(
     List<ListItemBatch> ItemBatches,
     ClassicComponentSource? Components);
 
+/// <summary>Lightweight single-Web metadata for FileEnrichment and ListItems analysis without touching AspxSource or Components.</summary>
+internal sealed record ClassicWebLite(
+    string WebKey,
+    WebFacts Web,
+    Dictionary<string, DiscoveryEvidence> FileCandidates);
+
 /// <summary>Compact assessment-level metadata retained across per-Web streaming passes.</summary>
 internal sealed record ClassicStreamingSummary(
     ClassicCollectionScope Scope,
-    Dictionary<int, ClassicPageAuditChunkSource> AuditChunks);
+    Dictionary<int, ClassicPageAuditChunkSource> AuditChunks,
+    IReadOnlyList<Guid> AuditChunkObservationIds);
 
 /// <summary>
 /// Validates and loads Classic Pages snapshots one Web at a time using indexed SQLite identity/prefix lookups.
@@ -133,6 +140,7 @@ internal static class ClassicWebStreaming
         int webFactsCount = 0;
         int itemQueriesCount = 0;
         int componentsCount = 0;
+        List<Guid> auditChunkObservationIds = [];
         await foreach (ObservationHeader header in source.StreamHeadersAsync(token))
         {
             switch (header.Kind)
@@ -140,6 +148,9 @@ internal static class ClassicWebStreaming
                 case "CollectionScope":
                     if (++scopeCount > 1)
                         throw new SnapshotIntegrityException("Collection requires one fixed scope.");
+                    break;
+                case "AuditChunk":
+                    auditChunkObservationIds.Add(header.ObservationId);
                     break;
                 case "WebFacts":
                 {
@@ -237,20 +248,90 @@ internal static class ClassicWebStreaming
                 scope,
                 assessmentId,
                 resolveAspxSources: false,
+                preResolvedAspxEvidence: null,
                 token);
         }
 
-        return new(scope, auditChunks);
+        return new(scope, auditChunks, auditChunkObservationIds);
     }
 
-    /// <summary>Loads one Web's detached context on demand, optionally resolving AspxSource bytes into compact handler metadata.</summary>
+    /// <summary>Loads only WebFacts and FileCandidates for one Web without reading AspxSource, ListItems, or Components.</summary>
+    internal static async Task<ClassicWebLite> LoadWebLiteAsync(
+        ObservationSource source,
+        string webKey,
+        CancellationToken token)
+    {
+        byte[] webBytes = await source.TryReadIdentityAsync("WebFacts:" + webKey, token)
+            ?? throw new SnapshotIntegrityException("Web facts differ from their fixed scope.");
+        WebFacts web = CollectionJson.Read<WebFacts>(webBytes);
+        Dictionary<string, DiscoveryEvidence> candidates = new(StringComparer.Ordinal);
+        byte[]? inventoryBytes = await source.TryReadIdentityAsync("FileInventory:" + webKey, token);
+        if (inventoryBytes != null)
+        {
+            WebFileInventory inventory = CollectionJson.Read<WebFileInventory>(inventoryBytes);
+            foreach (DiscoveryEvidence evidence in inventory.Evidence)
+                if (evidence.RowType == DiscoveryRowType.Page)
+                    candidates[webKey + "|" + evidence.RecordKey] = evidence;
+        }
+
+        return new(webKey, web, candidates);
+    }
+
+    /// <summary>
+    /// Loads and consolidates one Web's physical files and resolves AspxSource bytes ONCE during FileInventory analysis.
+    /// </summary>
+    internal static async Task<Dictionary<(Guid Site, Guid File), PhysicalFileFacts>> LoadWebFilesWithAspxAsync(
+        ObservationSource source,
+        string webKey,
+        WebFileInventory inventory,
+        Guid? assessmentId,
+        CancellationToken token)
+    {
+        Dictionary<(Guid Site, Guid File), PhysicalFileFacts> files = [];
+        Dictionary<(Guid Site, Guid File), (Guid List, int Item)> nativeLinks = [];
+        foreach (PhysicalFileFacts file in inventory.Files ?? [])
+            RegisterFile(files, nativeLinks, file, webKey, assessmentId);
+        await foreach (byte[]? feBytes in source.ReadPrefixAsync("FileEnrichment:" + webKey + "|", token))
+        {
+            FilePageEvidence fileEvidence = CollectionJson.Read<FilePageEvidence>(feBytes);
+            if (fileEvidence.FileFacts != null)
+                RegisterFile(files, nativeLinks, fileEvidence.FileFacts, webKey, assessmentId);
+        }
+
+        foreach (PhysicalFileFacts file in files.Values)
+        {
+            if (file.AspxEvidenceJson == null) continue;
+            string? aspxSourceJson = null;
+            byte[]? aspxBytes = await source.TryReadIdentityAsync(
+                "AspxSource:" + file.SiteCollectionId.ToString("D") + "|" + file.FileUniqueId.ToString("D"),
+                token);
+            if (aspxBytes != null)
+                aspxSourceJson = CollectionJson.Read<string>(aspxBytes);
+            file.AspxEvidenceJson = PhysicalFileAnalysisRules.ParseAndStripOriginalBytes(
+                file.AspxEvidenceJson,
+                aspxSourceJson);
+        }
+
+        return files;
+    }
+
+    /// <summary>Loads one Web's detached context on demand, optionally applying pre-resolved ASPX evidence to avoid reparsing.</summary>
     internal static async Task<ClassicWebContext> LoadWebContextAsync(
         ObservationSource source,
         string webKey,
         Guid? assessmentId,
         bool resolveAspxSources,
-        CancellationToken token) =>
-        await LoadAndValidateWebAsync(source, webKey, expectedScope: null, scope: null, assessmentId, resolveAspxSources, token);
+        CancellationToken token,
+        IReadOnlyDictionary<(Guid Site, Guid File), string>? preResolvedAspxEvidence = null) =>
+        await LoadAndValidateWebAsync(
+            source,
+            webKey,
+            expectedScope: null,
+            scope: null,
+            assessmentId,
+            resolveAspxSources,
+            preResolvedAspxEvidence,
+            token);
 
     private static async Task<ClassicWebContext> LoadAndValidateWebAsync(
         ObservationSource source,
@@ -259,6 +340,7 @@ internal static class ClassicWebStreaming
         ClassicCollectionScope? scope,
         Guid? assessmentId,
         bool resolveAspxSources,
+        IReadOnlyDictionary<(Guid Site, Guid File), string>? preResolvedAspxEvidence,
         CancellationToken token)
     {
         byte[]? webBytes = await source.TryReadIdentityAsync("WebFacts:" + webKey, token)
@@ -341,7 +423,18 @@ internal static class ClassicWebStreaming
                 throw new SnapshotIntegrityException("Physical file identity differs from its owning Web.");
         }
 
-        if (resolveAspxSources)
+        if (preResolvedAspxEvidence != null)
+        {
+            foreach (PhysicalFileFacts file in files.Values)
+            {
+                if (file.AspxEvidenceJson == null) continue;
+                if (preResolvedAspxEvidence.TryGetValue((file.SiteCollectionId, file.FileUniqueId), out string? compact))
+                    file.AspxEvidenceJson = compact;
+                else
+                    file.AspxEvidenceJson = PhysicalFileAnalysisRules.ParseAndStripOriginalBytes(file.AspxEvidenceJson);
+            }
+        }
+        else if (resolveAspxSources)
         {
             foreach (PhysicalFileFacts file in files.Values)
             {

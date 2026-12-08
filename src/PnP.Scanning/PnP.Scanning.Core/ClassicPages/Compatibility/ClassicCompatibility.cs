@@ -28,10 +28,11 @@ internal sealed record ClassicCompatibilityPayload(
     ClassicComponentSource[] Components,
     ClassicAuditPageStats[] Audit);
 
-/// <summary>Scope-level compatibility publication row holding collection scope, site-level discovery, and overall coverage.</summary>
+/// <summary>Scope-level compatibility publication row holding collection scope, site-level discovery, coverage, and audit chunk IDs.</summary>
 internal sealed record ClassicCompatibilityScopePayload(
     ClassicCollectionScope Scope,
-    ClassicPageDiscovery[] ScopeDiscovery);
+    ClassicPageDiscovery[] ScopeDiscovery,
+    Guid[]? AuditChunkObservationIds = null);
 
 /// <summary>Single-Web compatibility publication row so analysis finalization, materialization, and export stay O(1 Web) in RAM.</summary>
 internal sealed record ClassicCompatibilityWebPayload(
@@ -138,37 +139,19 @@ internal static class ClassicCompatibility
     /// <summary>Creates the scope-and-coverage report row without exposing Storage types to analysis modules.</summary>
     internal static AnalysisReportRow CreateScopeReportRow(
         ClassicCollectionScope scope,
-        DiscoveryEvidence[] scopeDiscovery)
+        DiscoveryEvidence[] scopeDiscovery,
+        IReadOnlyList<Guid>? auditChunkObservationIds = null)
     {
         ClassicCompatibilityScopePayload payload = new(
             scope,
-            scopeDiscovery.Select(DiscoveryEvidenceMapper.ToLegacy).ToArray());
+            scopeDiscovery.Select(DiscoveryEvidenceMapper.ToLegacy).ToArray(),
+            auditChunkObservationIds?.ToArray());
         return new(ScopeKind, "assessment", 0, VersionedJson.From(payload));
     }
 
     /// <summary>Creates one chunked audit-stats report row.</summary>
     internal static AnalysisReportRow CreateAuditReportRow(int ordinal, ClassicAuditPageStats[] stats) =>
         new(AuditKind, $"audit:{ordinal:D8}", ordinal, VersionedJson.From(stats));
-
-    /// <summary>
-    /// Adapts finalized native results to the unchanged immutable legacy report payload.
-    /// </summary>
-    internal static Task PublishAsync(
-        ClassicPagePublication output,
-        IAnalysisReportWriter writer,
-        CancellationToken token)
-    {
-        ClassicCompatibilityPayload payload = new(
-            output.Pages,
-            output.Parts.Select(ToLegacyWebPart).ToArray(),
-            output.Discovery.Select(DiscoveryEvidenceMapper.ToLegacy).ToArray(),
-            output.Files.Select(ToSPFile).ToArray(),
-            output.Webs,
-            output.Scope,
-            output.Components,
-            output.Audit);
-        return writer.PublishAsync([new("ClassicCompatibility", "assessment", 0, VersionedJson.From(payload))], token);
-    }
 
     /// <summary>
     /// Adapts optional backing-list metadata to the historical storage shape only; the required legacy sentinel never becomes native Page identity.

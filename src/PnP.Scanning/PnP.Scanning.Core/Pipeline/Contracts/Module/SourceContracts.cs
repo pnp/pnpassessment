@@ -106,4 +106,8 @@ internal interface ISnapshotReader
     IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(CancellationToken cancellationToken);
 }
 
-internal sealed class SnapshotIntegrityException(string message) : IOException(message);
+internal sealed class SnapshotIntegrityException : IOException
+{
+    public SnapshotIntegrityException(string message) : base(message) { }
+    public SnapshotIntegrityException(string message, Exception innerException) : base(message, innerException) { }
+}

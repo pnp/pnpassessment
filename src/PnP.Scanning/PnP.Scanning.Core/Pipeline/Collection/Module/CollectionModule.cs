@@ -57,6 +57,11 @@ internal interface ICollectionJournal
     Task<CollectedObservation> ReadAsync(Guid observationId, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Checks whether the bound snapshot already contains any committed receipts (used to skip miss lookups on fresh runs).
+    /// </summary>
+    Task<bool> HasCommittedObservationsAsync(CancellationToken cancellationToken);
+
+    /// <summary>
     /// Checks whether a source identity already has a committed receipt using the snapshot identity index.
     /// </summary>
     Task<bool> ContainsIdentityAsync(string sourceIdentity, CancellationToken cancellationToken);

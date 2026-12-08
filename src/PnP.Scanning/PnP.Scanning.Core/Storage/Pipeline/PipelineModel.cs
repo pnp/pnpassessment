@@ -10,7 +10,7 @@ internal sealed class SourceSnapshotRow
     public Guid AssessmentId { get; set; }
     public string ModuleKey { get; set; } = null!;
     public string InputVersion { get; set; } = null!;
-    public int FormatVersion { get; set; } = 1;
+    public int FormatVersion { get; set; } = SnapshotManifest.CurrentFormatVersion;
     public string ScopeJson { get; set; } = null!;
     public DateTime CreatedAtUtc { get; set; }
     public bool IsSealed { get; set; }

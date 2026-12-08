@@ -55,10 +55,15 @@ public sealed class ClassicPagesRefactorEquivalenceTests
         foreach (SourceRecord source in replay.Records)
             replay.Results.Add(await second.AnalyzeAsync(source, VersionedJson.Empty, default));
         await second.FinalizeAsync(replay, replay, replay, VersionedJson.Empty, default);
-        Assert.Equal(
-            Hash(Encoding.UTF8.GetBytes(VersionedJson.From(snapshot.Results).Json)),
-            Hash(Encoding.UTF8.GetBytes(VersionedJson.From(replay.Results).Json)));
-        Assert.Equal(AnalysisReportDigest.Compute(snapshot.Reports), AnalysisReportDigest.Compute(replay.Reports));
+        string resultHash = Hash(Encoding.UTF8.GetBytes(VersionedJson.From(snapshot.Results).Json));
+        string publicationDigest = AnalysisReportDigest.Compute(snapshot.Reports);
+        Assert.Equal(resultHash, Hash(Encoding.UTF8.GetBytes(VersionedJson.From(replay.Results).Json)));
+        Assert.Equal(publicationDigest, AnalysisReportDigest.Compute(replay.Reports));
+        // Golden hashes for v2 streaming format (per-Web ClassicCompatibilityWeb + ClassicCompatibilityScope with parsed AspxEvidenceJson).
+        Assert.True(
+            resultHash == "391150ab95a6215cb9bf9ad64dab42ee3bd0860053dcdb958fa9745c52383fb2" &&
+            publicationDigest == "18b2ad07a2a69a272d555857a95e8ed34320c9d4258aa8efdef9b538e7a66c41",
+            $"Results={resultHash}; Publication={publicationDigest}");
         JsonElement[] pages = webReport.Payload.Value.GetProperty("Pages").EnumerateArray().ToArray();
         Assert.Equal(4, pages.Length);
         Assert.Equal(2, pages.Count(page => page.GetProperty("SourceKind").GetString() == "ListItem"));

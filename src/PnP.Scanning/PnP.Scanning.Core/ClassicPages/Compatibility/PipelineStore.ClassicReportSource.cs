@@ -1,6 +1,8 @@
 #nullable enable
+using System.Data.Common;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using PnP.Scanning.Core.ClassicPages.Analysis.Audit;
 using PnP.Scanning.Core.ClassicPages.Compatibility;
@@ -28,12 +30,171 @@ internal sealed record ClassicReportSource(
 }
 
 /// <summary>
+/// File-backed ephemeral SQLite index for audit statistics during streaming CSV export so memory stays O(1)
+/// regardless of how many audit locators exist in the tenant.
+/// </summary>
+internal sealed class EphemeralAuditIndex : IAsyncDisposable
+{
+    private readonly string path;
+    private readonly SqliteConnection connection;
+    private readonly SqliteCommand lookupAgg;
+    private readonly SqliteCommand lookupUsers;
+
+    private EphemeralAuditIndex(string path, SqliteConnection connection)
+    {
+        this.path = path;
+        this.connection = connection;
+
+        lookupAgg = connection.CreateCommand();
+        lookupAgg.CommandText = "SELECT Views, Creates, Edits FROM AuditAgg WHERE LocatorKey = $k;";
+        lookupAgg.Parameters.Add("$k", SqliteType.Text);
+
+        lookupUsers = connection.CreateCommand();
+        lookupUsers.CommandText = "SELECT UserHash FROM AuditUsers WHERE LocatorKey = $k;";
+        lookupUsers.Parameters.Add("$k", SqliteType.Text);
+    }
+
+    internal static async Task<EphemeralAuditIndex> BuildAsync(
+        ScanContext context,
+        Guid analysisRunId,
+        CancellationToken token)
+    {
+        string tempPath = Path.Combine(Path.GetTempPath(), $"pnp-audit-export-{Guid.NewGuid():N}.db");
+        SqliteConnection conn = new(new SqliteConnectionStringBuilder { DataSource = tempPath, Pooling = false }.ToString());
+        await conn.OpenAsync(token);
+        try
+        {
+            using (SqliteCommand setup = conn.CreateCommand())
+            {
+                setup.CommandText =
+                    """
+                    PRAGMA journal_mode = OFF;
+                    PRAGMA synchronous = OFF;
+                    CREATE TABLE AuditAgg (
+                        LocatorKey TEXT PRIMARY KEY,
+                        Views INTEGER NOT NULL,
+                        Creates INTEGER NOT NULL,
+                        Edits INTEGER NOT NULL
+                    );
+                    CREATE TABLE AuditUsers (
+                        LocatorKey TEXT NOT NULL,
+                        UserHash TEXT NOT NULL,
+                        PRIMARY KEY (LocatorKey, UserHash)
+                    );
+                    """;
+                await setup.ExecuteNonQueryAsync(token);
+            }
+
+            using SqliteTransaction tx = conn.BeginTransaction();
+            using SqliteCommand upsertAgg = conn.CreateCommand();
+            upsertAgg.Transaction = tx;
+            upsertAgg.CommandText =
+                """
+                INSERT INTO AuditAgg (LocatorKey, Views, Creates, Edits)
+                VALUES ($k, $v, $c, $e)
+                ON CONFLICT(LocatorKey) DO UPDATE SET
+                    Views = Views + excluded.Views,
+                    Creates = Creates + excluded.Creates,
+                    Edits = Edits + excluded.Edits;
+                """;
+            SqliteParameter pKey = upsertAgg.Parameters.Add("$k", SqliteType.Text);
+            SqliteParameter pViews = upsertAgg.Parameters.Add("$v", SqliteType.Integer);
+            SqliteParameter pCreates = upsertAgg.Parameters.Add("$c", SqliteType.Integer);
+            SqliteParameter pEdits = upsertAgg.Parameters.Add("$e", SqliteType.Integer);
+
+            using SqliteCommand insertUser = conn.CreateCommand();
+            insertUser.Transaction = tx;
+            insertUser.CommandText = "INSERT OR IGNORE INTO AuditUsers (LocatorKey, UserHash) VALUES ($k, $u);";
+            SqliteParameter pUserKey = insertUser.Parameters.Add("$k", SqliteType.Text);
+            SqliteParameter pUserHash = insertUser.Parameters.Add("$u", SqliteType.Text);
+
+            await foreach (AnalysisReportRowEntry auditEntry in context.AnalysisReportRows.AsNoTracking()
+                               .Where(row => row.AnalysisRunId == analysisRunId &&
+                                             row.Kind == ClassicCompatibility.AuditKind)
+                               .OrderBy(row => row.Ordinal)
+                               .ThenBy(row => row.RowKey)
+                               .AsAsyncEnumerable()
+                               .WithCancellation(token))
+            {
+                ClassicAuditPageStats[] stats =
+                    new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
+                foreach (ClassicAuditPageStats stat in stats)
+                {
+                    if (stat.PageUrl == null) continue;
+                    string key = ClassicPageAuditAnalysis.LocatorKey(stat.PageUrl);
+                    pKey.Value = key;
+                    pViews.Value = stat.Views;
+                    pCreates.Value = stat.Creates;
+                    pEdits.Value = stat.Edits;
+                    await upsertAgg.ExecuteNonQueryAsync(token);
+
+                    foreach (string user in stat.UserHashes)
+                    {
+                        pUserKey.Value = key;
+                        pUserHash.Value = user;
+                        await insertUser.ExecuteNonQueryAsync(token);
+                    }
+                }
+            }
+
+            tx.Commit();
+            return new EphemeralAuditIndex(tempPath, conn);
+        }
+        catch
+        {
+            await conn.DisposeAsync();
+            TryDelete(tempPath);
+            throw;
+        }
+    }
+
+    internal IEnumerable<ClassicAuditPageStats> Lookup(string locatorKey)
+    {
+        lookupAgg.Parameters["$k"].Value = locatorKey;
+        using SqliteDataReader reader = lookupAgg.ExecuteReader();
+        if (!reader.Read()) return [];
+        int views = reader.GetInt32(0);
+        int creates = reader.GetInt32(1);
+        int edits = reader.GetInt32(2);
+        reader.Close();
+
+        List<string> users = [];
+        lookupUsers.Parameters["$k"].Value = locatorKey;
+        using SqliteDataReader userReader = lookupUsers.ExecuteReader();
+        while (userReader.Read()) users.Add(userReader.GetString(0));
+
+        return [new ClassicAuditPageStats(locatorKey, views, creates, edits, users.ToArray())];
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        lookupAgg.Dispose();
+        lookupUsers.Dispose();
+        await connection.DisposeAsync();
+        TryDelete(path);
+    }
+
+    private static void TryDelete(string file)
+    {
+        try
+        {
+            if (File.Exists(file)) File.Delete(file);
+        }
+        catch
+        {
+            // Best-effort cleanup of temp scratch file.
+        }
+    }
+}
+
+/// <summary>
 /// Streaming handle over a verified Classic native analysis publication so CSV export processes one Web at a time
 /// in O(1 Web) memory instead of materializing the whole tenant.
 /// </summary>
-internal sealed class ClassicReportStream
+internal sealed class ClassicReportStream : IAsyncDisposable
 {
     private readonly ScanContext context;
+    private readonly EphemeralAuditIndex? auditIndex;
     private readonly Func<string, ClassicCompatibilityWebPayload, CancellationToken,
         Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>>> readWebMeasurements;
 
@@ -44,7 +205,7 @@ internal sealed class ClassicReportStream
         Guid snapshotId,
         ClassicCollectionScope scope,
         ClassicPageAuditChunkSource[] auditChunks,
-        IReadOnlyDictionary<string, List<ClassicAuditPageStats>>? auditByLocator,
+        EphemeralAuditIndex? auditIndex,
         Func<string, ClassicCompatibilityWebPayload, CancellationToken,
             Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>>> readWebMeasurements)
     {
@@ -54,7 +215,7 @@ internal sealed class ClassicReportStream
         SnapshotId = snapshotId;
         Scope = scope;
         AuditChunks = auditChunks;
-        AuditByLocator = auditByLocator;
+        this.auditIndex = auditIndex;
         this.readWebMeasurements = readWebMeasurements;
     }
 
@@ -63,7 +224,8 @@ internal sealed class ClassicReportStream
     internal Guid SnapshotId { get; }
     internal ClassicCollectionScope Scope { get; }
     internal ClassicPageAuditChunkSource[] AuditChunks { get; }
-    internal IReadOnlyDictionary<string, List<ClassicAuditPageStats>>? AuditByLocator { get; }
+    internal Func<string, IEnumerable<ClassicAuditPageStats>>? AuditLookup =>
+        auditIndex == null ? null : auditIndex.Lookup;
 
     /// <summary>Streams verified per-Web publications ordered by SiteUrl and WebUrl.</summary>
     internal async IAsyncEnumerable<(string WebKey, ClassicCompatibilityWebPayload Payload)> StreamWebsAsync(
@@ -89,6 +251,8 @@ internal sealed class ClassicReportStream
         string webKey,
         ClassicCompatibilityWebPayload webPayload,
         CancellationToken token) => readWebMeasurements(webKey, webPayload, token);
+
+    public ValueTask DisposeAsync() => auditIndex?.DisposeAsync() ?? ValueTask.CompletedTask;
 }
 
 /// <summary>
@@ -121,41 +285,17 @@ internal sealed partial class PipelineStore
 
         SnapshotSeal seal = await ReadSealAsync(context, phase.SnapshotId, token);
         List<ClassicPageAuditChunkSource> chunks = [];
-        foreach (Guid auditChunkId in manifest.Manifest.AuditChunkObservationIds)
+        foreach (Guid auditChunkId in scopePayload.AuditChunkObservationIds ?? [])
         {
             SourceRecord record = await ReadSelectedObservationAsync(context, seal, auditChunkId, manifest, token);
             if (CollectionJson.Kind(record) == "AuditChunk")
                 chunks.Add(CollectionJson.Read<ClassicPageAuditChunkSource>(record.Artifact.GetBytes()));
         }
 
-        Dictionary<string, List<ClassicAuditPageStats>>? auditByLocator = null;
-        if (!scopePayload.Scope.Options.SkipUsageInformation && chunks.Any(c => c.Status == "succeeded"))
-        {
-            auditByLocator = new(StringComparer.Ordinal);
-            await foreach (AnalysisReportRowEntry auditEntry in context.AnalysisReportRows.AsNoTracking()
-                               .Where(row => row.AnalysisRunId == phase.RunId &&
-                                             row.Kind == ClassicCompatibility.AuditKind)
-                               .OrderBy(row => row.Ordinal)
-                               .ThenBy(row => row.RowKey)
-                               .AsAsyncEnumerable()
-                               .WithCancellation(token))
-            {
-                ClassicAuditPageStats[] stats =
-                    new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
-                foreach (ClassicAuditPageStats stat in stats)
-                {
-                    if (stat.PageUrl == null) continue;
-                    string key = ClassicPageAuditAnalysis.LocatorKey(stat.PageUrl);
-                    if (!auditByLocator.TryGetValue(key, out List<ClassicAuditPageStats>? list))
-                    {
-                        list = [];
-                        auditByLocator.Add(key, list);
-                    }
-
-                    list.Add(stat);
-                }
-            }
-        }
+        EphemeralAuditIndex? auditIndex =
+            !scopePayload.Scope.Options.SkipUsageInformation && chunks.Any(c => c.Status == "succeeded")
+                ? await EphemeralAuditIndex.BuildAsync(context, phase.RunId, token)
+                : null;
 
         Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>> ReadMeasurementsForWebAsync(
             string webKey,
@@ -170,7 +310,7 @@ internal sealed partial class PipelineStore
             phase.SnapshotId,
             scopePayload.Scope,
             chunks.ToArray(),
-            auditByLocator,
+            auditIndex,
             ReadMeasurementsForWebAsync);
     }
 
@@ -231,7 +371,7 @@ internal sealed partial class PipelineStore
         Guid assessmentId,
         CancellationToken token)
     {
-        ClassicReportStream? stream = await OpenClassicReportStreamAsync(context, assessmentId, token);
+        await using ClassicReportStream? stream = await OpenClassicReportStreamAsync(context, assessmentId, token);
         if (stream == null) return null;
 
         AnalysisReportRowEntry scopeEntry = await context.AnalysisReportRows.AsNoTracking()

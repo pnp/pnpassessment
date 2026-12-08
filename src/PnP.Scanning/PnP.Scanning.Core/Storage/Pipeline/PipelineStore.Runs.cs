@@ -120,15 +120,31 @@ internal sealed partial class PipelineStore
             },
             token);
 
-    /// <summary>Verifies every sealed snapshot observation has a committed result without loading all IDs into RAM.</summary>
+    /// <summary>Verifies exact set equality between sealed snapshot observations and committed results via SQLite anti-joins in O(1) RAM.</summary>
     private static async Task VerifyAllResultsCommittedAsync(
         ScanContext db,
         Guid runId,
         PinnedManifest pinned,
         CancellationToken token)
     {
+        Guid snapshotId = pinned.Manifest.SnapshotId;
+        bool missing = await db.SourceObservations.AsNoTracking()
+            .Where(o => o.SnapshotId == snapshotId)
+            .AnyAsync(
+                o => !db.AnalysisResults.Any(r => r.AnalysisRunId == runId && r.ObservationId == o.ObservationId),
+                token);
+        if (missing)
+            throw new SnapshotIntegrityException("Analysis has uncommitted source records.");
+        bool foreign = await db.AnalysisResults.AsNoTracking()
+            .Where(r => r.AnalysisRunId == runId)
+            .AnyAsync(
+                r => r.SnapshotId != snapshotId ||
+                     !db.SourceObservations.Any(o => o.SnapshotId == snapshotId && o.ObservationId == r.ObservationId),
+                token);
+        if (foreign)
+            throw new SnapshotIntegrityException("Committed results reference a record outside the selected snapshot.");
         int committed = await db.AnalysisResults.AsNoTracking()
-            .Where(x => x.AnalysisRunId == runId && x.SnapshotId == pinned.Manifest.SnapshotId)
+            .Where(x => x.AnalysisRunId == runId && x.SnapshotId == snapshotId)
             .CountAsync(token);
         PhaseRunRow phase = await db.PhaseRuns.AsNoTracking().SingleAsync(x => x.RunId == runId, token);
         if (phase.CompletedRecords != committed)

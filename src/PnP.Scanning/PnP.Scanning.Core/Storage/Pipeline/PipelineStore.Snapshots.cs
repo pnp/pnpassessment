@@ -26,6 +26,7 @@ internal sealed partial class PipelineStore
                 SourceSnapshotRow? snapshot = await db.SourceSnapshots.SingleAsync(
                     x => x.SnapshotId == snapshotId,
                     token);
+                SnapshotManifest.ValidateHeader(snapshot);
                 PhaseRunRow? run = await db.PhaseRuns.SingleAsync(x => x.RunId == runId, token);
                 if (snapshot.IsSealed || run.SnapshotId != snapshotId || run.Kind != PhaseKind.Collection ||
                     run.Status != ScanStatus.Running)
@@ -202,6 +203,9 @@ internal sealed partial class PipelineStore
         CancellationToken token,
         bool collectFingerprints = true)
     {
+        if (snapshot.FormatVersion == SnapshotManifest.LegacyFormatVersion)
+            throw new NotSupportedException(
+                "Snapshot format version 1 is from an earlier tool version and is incompatible with streaming format version 2; re-collect the assessment to create a format v2 snapshot.");
         if (!snapshot.IsSealed || snapshot.SealedAtUtc == null || snapshot.ManifestJson == null ||
             snapshot.MemberIdsJson == null || snapshot.ManifestDigest == null)
             throw new SnapshotIntegrityException("Analysis requires an explicitly selected, sealed snapshot.");

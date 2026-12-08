@@ -267,6 +267,9 @@ internal sealed partial class PipelineStore
                 PhaseRunRow? root = await db.PhaseRuns.SingleAsync(x => x.RunId == rootId, token);
                 if (root.ParentRunId != null || root.Status is not (ScanStatus.Paused or ScanStatus.Terminated))
                     throw new InvalidOperationException("Only a paused or terminated root can resume.");
+                SourceSnapshotRow snapshot = await db.SourceSnapshots.AsNoTracking()
+                    .SingleAsync(x => x.SnapshotId == root.SnapshotId, token);
+                SnapshotManifest.ValidateHeader(snapshot);
                 List<PhaseRunRow>? runs = await db.PhaseRuns.Where(x => x.RunId == rootId || x.ParentRunId == rootId)
                     .ToListAsync(token);
                 foreach (PhaseRunRow? run in runs.Where(x => x.Status != ScanStatus.Finished))
@@ -451,6 +454,13 @@ internal sealed partial class PipelineStore
             return Observation(row);
         }
 
+        public async Task<bool> HasCommittedObservationsAsync(CancellationToken cancellationToken)
+        {
+            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
+            return await db.SourceObservations.AsNoTracking()
+                .AnyAsync(x => x.SnapshotId == snapshotId, cancellationToken);
+        }
+
         public async Task<bool> ContainsIdentityAsync(string sourceIdentity, CancellationToken cancellationToken)
         {
             using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
@@ -494,24 +504,44 @@ internal sealed partial class PipelineStore
         public async IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
-            await foreach (var row in db.SourceObservations.AsNoTracking()
-                               .Where(x => x.SnapshotId == snapshotId)
-                               .OrderBy(x => x.SourceIdentity)
-                               .Select(x => new
-                               {
-                                   x.ObservationId,
-                                   x.SourceIdentity,
-                                   x.AcquisitionStatus,
-                                   x.MetadataJson,
-                               })
-                               .AsAsyncEnumerable()
-                               .WithCancellation(cancellationToken))
-                yield return new(
-                    row.ObservationId,
-                    row.SourceIdentity,
-                    row.AcquisitionStatus,
-                    CollectionJson.TryKind(row.MetadataJson));
+            const int batchSize = 512;
+            string? afterIdentity = null;
+            while (true)
+            {
+                ObservationHeader[] batch;
+                using (ScanContext db = store.CreateContext(assessmentId, readOnly: true))
+                {
+                    IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
+                        .Where(x => x.SnapshotId == snapshotId);
+                    if (afterIdentity != null)
+                        query = query.Where(x => string.Compare(x.SourceIdentity, afterIdentity) > 0);
+                    var rows = await query
+                        .OrderBy(x => x.SourceIdentity)
+                        .Take(batchSize)
+                        .Select(x => new
+                        {
+                            x.ObservationId,
+                            x.SourceIdentity,
+                            x.AcquisitionStatus,
+                            x.MetadataJson,
+                        })
+                        .ToListAsync(cancellationToken);
+                    batch = new ObservationHeader[rows.Count];
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        var row = rows[i];
+                        batch[i] = new(
+                            row.ObservationId,
+                            row.SourceIdentity,
+                            row.AcquisitionStatus,
+                            CollectionJson.TryKind(row.MetadataJson));
+                    }
+                }
+
+                foreach (ObservationHeader header in batch) yield return header;
+                if (batch.Length < batchSize) break;
+                afterIdentity = batch[^1].SourceIdentity;
+            }
         }
 
         /// <summary>

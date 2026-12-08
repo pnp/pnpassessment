@@ -189,31 +189,49 @@ internal sealed partial class PipelineStore
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             if (pinned == null) await OpenAsync(cancellationToken);
-            using var db = store.CreateContext(assessmentId, readOnly: true);
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
-            ValidateSeal(seal, pinned!);
-            await foreach (var row in db.SourceObservations.AsNoTracking()
-                               .Where(x => x.SnapshotId == snapshotId)
-                               .OrderBy(x => x.SourceIdentity)
-                               .Select(x => new
-                               {
-                                   x.ObservationId,
-                                   x.SourceIdentity,
-                                   x.AcquisitionStatus,
-                                   x.MetadataJson,
-                               })
-                               .AsAsyncEnumerable()
-                               .WithCancellation(cancellationToken))
+            const int batchSize = 512;
+            string? afterIdentity = null;
+            while (true)
             {
-                if (!pinned!.Fingerprints.ContainsKey(row.ObservationId))
-                    throw new SnapshotIntegrityException(
-                        $"Observation {row.ObservationId} is not a member of the sealed snapshot.");
-                yield return new(
-                    row.ObservationId,
-                    row.SourceIdentity,
-                    row.AcquisitionStatus,
-                    PnP.Scanning.Core.Pipeline.Contracts.Shared.CollectionJson.TryKind(row.MetadataJson));
+                ObservationHeader[] batch;
+                using (var db = store.CreateContext(assessmentId, readOnly: true))
+                await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
+                {
+                    var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
+                    ValidateSeal(seal, pinned!);
+                    IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
+                        .Where(x => x.SnapshotId == snapshotId);
+                    if (afterIdentity != null)
+                        query = query.Where(x => string.Compare(x.SourceIdentity, afterIdentity) > 0);
+                    var rows = await query
+                        .OrderBy(x => x.SourceIdentity)
+                        .Take(batchSize)
+                        .Select(x => new
+                        {
+                            x.ObservationId,
+                            x.SourceIdentity,
+                            x.AcquisitionStatus,
+                            x.MetadataJson,
+                        })
+                        .ToListAsync(cancellationToken);
+                    batch = new ObservationHeader[rows.Count];
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        var row = rows[i];
+                        if (!pinned!.Fingerprints.ContainsKey(row.ObservationId))
+                            throw new SnapshotIntegrityException(
+                                $"Observation {row.ObservationId} is not a member of the sealed snapshot.");
+                        batch[i] = new(
+                            row.ObservationId,
+                            row.SourceIdentity,
+                            row.AcquisitionStatus,
+                            PnP.Scanning.Core.Pipeline.Contracts.Shared.CollectionJson.TryKind(row.MetadataJson));
+                    }
+                }
+
+                foreach (ObservationHeader header in batch) yield return header;
+                if (batch.Length < batchSize) break;
+                afterIdentity = batch[^1].SourceIdentity;
             }
         }
     }

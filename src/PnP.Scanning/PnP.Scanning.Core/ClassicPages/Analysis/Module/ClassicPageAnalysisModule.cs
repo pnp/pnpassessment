@@ -31,9 +31,9 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
     private Guid assessmentId;
     private readonly WebPartMappingManager mapping = new();
     private readonly object cacheLock = new();
-    private readonly Dictionary<string, LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)>> webCache =
+    private readonly Dictionary<string, LinkedListNode<(string Key, Lazy<Task<ClassicWebLite>> Task)>> webCache =
         new(StringComparer.Ordinal);
-    private readonly LinkedList<(string Key, Lazy<Task<ClassicWebContext>> Task)> cacheOrder = new();
+    private readonly LinkedList<(string Key, Lazy<Task<ClassicWebLite>> Task)> cacheOrder = new();
 
     public string ModuleKey => ClassicContentContract.ModuleKey;
     public string RuleVersion => ClassicContentContract.RuleVersion;
@@ -53,7 +53,7 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
     }
 
     /// <summary>
-    /// Dispatches one saved source kind using the bounded per-Web cache and returns its deterministic result.
+    /// Dispatches one saved source kind using lightweight per-Web caching and parses each AspxSource exactly once.
     /// </summary>
     public async Task<AnalysisResult> AnalyzeAsync(
         SourceRecord source,
@@ -66,11 +66,11 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         {
             FilePageEvidence input = CollectionJson.Read<FilePageEvidence>(source.Artifact.GetBytes());
             string key = CollectionJson.WebKey(input.SiteUrl, input.WebUrl);
-            ClassicWebContext webCtx = await GetWebAsync(key, cancellationToken);
+            ClassicWebLite webLite = await GetWebLiteAsync(key, cancellationToken);
             FilePageAnalysis output = FilePageProjection.Analyze(
                 assessmentId,
-                webCtx.Web,
-                webCtx.FileCandidates[key + "|" + input.DiscoveryKey],
+                webLite.Web,
+                webLite.FileCandidates[key + "|" + input.DiscoveryKey],
                 input,
                 summary.Scope.Options,
                 mapping);
@@ -86,9 +86,9 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         {
             ListItemBatch input = CollectionJson.Read<ListItemBatch>(source.Artifact.GetBytes());
             string key = CollectionJson.WebKey(input.SiteUrl, input.WebUrl);
-            ClassicWebContext webCtx = await GetWebAsync(key, cancellationToken);
+            ClassicWebLite webLite = await GetWebLiteAsync(key, cancellationToken);
             ClassicPageRow?[] pages = input.Items.Select(item =>
-                    ListItemPageProjection.Analyze(assessmentId, input, item, webCtx.Web, summary.Scope.Options))
+                    ListItemPageProjection.Analyze(assessmentId, input, item, webLite.Web, summary.Scope.Options))
                 .ToArray();
             return new AnalysisResult(
                 source.ObservationId,
@@ -101,9 +101,20 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         {
             WebFileInventory input = CollectionJson.Read<WebFileInventory>(source.Artifact.GetBytes());
             string key = CollectionJson.WebKey(input.SiteUrl, input.WebUrl);
-            ClassicWebContext webCtx = await GetWebAsync(key, cancellationToken);
+            Dictionary<(Guid Site, Guid File), PhysicalFileFacts> webFiles =
+                await ClassicWebStreaming.LoadWebFilesWithAspxAsync(
+                    snapshotSource,
+                    key,
+                    input,
+                    assessmentId,
+                    cancellationToken);
+            Dictionary<string, string> parsedAspx = new(StringComparer.Ordinal);
+            foreach (PhysicalFileFacts file in webFiles.Values)
+                if (file.AspxEvidenceJson != null)
+                    parsedAspx[file.SiteCollectionId.ToString("D") + "|" + file.FileUniqueId.ToString("D")] =
+                        file.AspxEvidenceJson;
             PhysicalFileAnalysis[] files = (input.Files ?? []).Select(file => PhysicalFileAnalysisRules.Analyze(
-                    webCtx.Files[(file.SiteCollectionId, file.FileUniqueId)]))
+                    webFiles[(file.SiteCollectionId, file.FileUniqueId)]))
                 .ToArray();
             DiscoveryEvidence[] coverage = input.Evidence
                 .Where(row => row.RowType is DiscoveryRowType.Scope or DiscoveryRowType.Gap)
@@ -118,7 +129,7 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                 incomplete
                     ? "Discovery coverage includes incomplete acquisition evidence."
                     : "Physical file facts classified independently of page admission.",
-                VersionedJson.From(new { kind, files, coverage }));
+                VersionedJson.From(new { kind, files, coverage, parsedAspx }));
         }
 
         if (kind == "AuditPage")
@@ -210,12 +221,15 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         int webOrdinal = 0;
         foreach (string webKey in orderedWebKeys)
         {
+            Dictionary<(Guid Site, Guid File), string>? preResolvedAspx =
+                await ReadPreResolvedAspxAsync(results, webKey, token);
             ClassicWebContext webCtx = await ClassicWebStreaming.LoadWebContextAsync(
                 source,
                 webKey,
                 assessmentId,
-                resolveAspxSources: true,
-                token);
+                resolveAspxSources: preResolvedAspx == null,
+                token,
+                preResolvedAspx);
             yield return await BuildWebReportRowAsync(webCtx, webOrdinal++, scope, results, coverage, token);
         }
 
@@ -254,7 +268,41 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             .ThenBy(x => x.WebUrl, StringComparer.Ordinal)
             .ThenBy(x => x.RecordKey, StringComparer.Ordinal)
             .ToArray();
-        yield return ClassicCompatibility.CreateScopeReportRow(scope, orderedScopeDiscovery);
+        yield return ClassicCompatibility.CreateScopeReportRow(
+            scope,
+            orderedScopeDiscovery,
+            summary.AuditChunkObservationIds);
+    }
+
+    /// <summary>Reads compact already-parsed ASPX evidence from the Web's FileInventory AnalysisResult so AspxSource is never reparsed.</summary>
+    private static async Task<Dictionary<(Guid Site, Guid File), string>?> ReadPreResolvedAspxAsync(
+        IAnalysisResultReader results,
+        string webKey,
+        CancellationToken token)
+    {
+        await foreach (AnalysisResult result in results.StreamByIdentityPrefixAsync("FileInventory:" + webKey, token))
+        {
+            using JsonDocument doc = JsonDocument.Parse(result.Payload.Json);
+            JsonElement value = doc.RootElement.GetProperty("value");
+            if (value.GetProperty("kind").GetString() != "FileInventory" ||
+                !value.TryGetProperty("parsedAspx", out JsonElement parsed) ||
+                parsed.ValueKind != JsonValueKind.Object)
+                continue;
+            Dictionary<(Guid Site, Guid File), string> map = [];
+            foreach (JsonProperty prop in parsed.EnumerateObject())
+            {
+                int sep = prop.Name.IndexOf('|');
+                if (sep > 0 &&
+                    Guid.TryParse(prop.Name.AsSpan(0, sep), out Guid siteId) &&
+                    Guid.TryParse(prop.Name.AsSpan(sep + 1), out Guid fileId) &&
+                    prop.Value.GetString() is string json)
+                    map[(siteId, fileId)] = json;
+            }
+
+            return map;
+        }
+
+        return null;
     }
 
     private async Task<AnalysisReportRow> BuildWebReportRowAsync(
@@ -394,12 +442,12 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                 Add($"content:{batch.ListId:D}:{batch.PageOrdinal}", batch.ListId, batch.State, "ListItemAcquisition");
     }
 
-    private async Task<ClassicWebContext> GetWebAsync(string webKey, CancellationToken token)
+    private async Task<ClassicWebLite> GetWebLiteAsync(string webKey, CancellationToken token)
     {
-        Lazy<Task<ClassicWebContext>> loader;
+        Lazy<Task<ClassicWebLite>> loader;
         lock (cacheLock)
         {
-            if (webCache.TryGetValue(webKey, out LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)>? node))
+            if (webCache.TryGetValue(webKey, out LinkedListNode<(string Key, Lazy<Task<ClassicWebLite>> Task)>? node))
             {
                 cacheOrder.Remove(node);
                 cacheOrder.AddFirst(node);
@@ -407,26 +455,24 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             }
             else
             {
-                loader = new Lazy<Task<ClassicWebContext>>(() =>
-                    ClassicWebStreaming.LoadWebContextAsync(
+                loader = new Lazy<Task<ClassicWebLite>>(() =>
+                    ClassicWebStreaming.LoadWebLiteAsync(
                         snapshotSource,
                         webKey,
-                        assessmentId,
-                        resolveAspxSources: true,
                         CancellationToken.None));
-                LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)> created = new((webKey, loader));
+                LinkedListNode<(string Key, Lazy<Task<ClassicWebLite>> Task)> created = new((webKey, loader));
                 cacheOrder.AddFirst(created);
                 webCache.Add(webKey, created);
                 while (webCache.Count > WebCacheCapacity)
                 {
-                    LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)> oldest = cacheOrder.Last!;
+                    LinkedListNode<(string Key, Lazy<Task<ClassicWebLite>> Task)> oldest = cacheOrder.Last!;
                     cacheOrder.RemoveLast();
                     webCache.Remove(oldest.Value.Key);
                 }
             }
         }
 
-        Task<ClassicWebContext> loadTask = loader.Value;
+        Task<ClassicWebLite> loadTask = loader.Value;
         try
         {
             return await loadTask.WaitAsync(token);
@@ -439,11 +485,11 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         }
     }
 
-    private void EvictIfSame(string webKey, Lazy<Task<ClassicWebContext>> loader)
+    private void EvictIfSame(string webKey, Lazy<Task<ClassicWebLite>> loader)
     {
         lock (cacheLock)
         {
-            if (webCache.TryGetValue(webKey, out LinkedListNode<(string Key, Lazy<Task<ClassicWebContext>> Task)>? node) &&
+            if (webCache.TryGetValue(webKey, out LinkedListNode<(string Key, Lazy<Task<ClassicWebLite>> Task)>? node) &&
                 ReferenceEquals(node.Value.Task, loader))
             {
                 cacheOrder.Remove(node);

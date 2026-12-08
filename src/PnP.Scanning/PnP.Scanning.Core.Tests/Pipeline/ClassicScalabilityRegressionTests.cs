@@ -37,10 +37,23 @@ namespace PnP.Scanning.Core.Tests.Pipeline;
 public sealed class ClassicScalabilityRegressionTests
 {
     [Fact]
-    public void CollectionJson_compresses_payloads_and_reads_both_gzip_and_uncompressed_json()
+    public void CollectionJson_compresses_realistic_aspx_and_handles_small_incompressible_and_corrupt_json()
     {
-        string body = "<%@ Page Language=\"C#\" Inherits=\"Microsoft.SharePoint.WebPartPages.WikiEditPage\" %>\n" +
-                      new string('A', 256 * 1024);
+        // Realistic SharePoint WebPartPage markup with unique GUIDs, zones, web part XML, and varied properties.
+        StringBuilder realistic = new();
+        realistic.AppendLine("<%@ Page Language=\"C#\" Inherits=\"Microsoft.SharePoint.WebPartPages.WebPartPage, Microsoft.SharePoint\" %>");
+        realistic.AppendLine("<%@ Register TagPrefix=\"WebPartPages\" Namespace=\"Microsoft.SharePoint.WebPartPages\" %>");
+        realistic.AppendLine("<asp:Content ContentPlaceHolderId=\"PlaceHolderMain\" runat=\"server\">");
+        for (int i = 0; i < 60; i++)
+        {
+            realistic.AppendLine(
+                $"<WebPartPages:XsltListViewWebPart runat=\"server\" ID=\"g_{Guid.NewGuid():N}\" Title=\"Sales Report {i}\" " +
+                $"ListName=\"{{{Guid.NewGuid():D}}}\" ViewGuid=\"{{{Guid.NewGuid():D}}}\" FrameType=\"Default\" ChromeType=\"TitleOnly\">" +
+                $"<ParameterBindings><ParameterBinding Name=\"Item{i}\" Location=\"QueryString(id{i})\" DefaultValue=\"{i * 37}\" /></ParameterBindings>" +
+                $"</WebPartPages:XsltListViewWebPart>");
+        }
+        realistic.AppendLine("</asp:Content>");
+
         AspxPageEvidence evidence = new(
             "Available",
             null,
@@ -54,18 +67,31 @@ public sealed class ClassicScalabilityRegressionTests
             false,
             "Complete",
             DateTime.UnixEpoch,
-            Encoding.UTF8.GetBytes(body));
+            Encoding.UTF8.GetBytes(realistic.ToString()));
 
         byte[] compressed = CollectionJson.Bytes(evidence);
         byte[] plain = Encoding.UTF8.GetBytes(VersionedJson.From(evidence).Json);
 
         Assert.True(CollectionJson.IsGzip(compressed));
-        Assert.True(compressed.Length < plain.Length / 10, $"Expected >10x compression, got {compressed.Length} vs {plain.Length}");
+        Assert.True(compressed.Length < plain.Length / 2, $"Expected >2x compression on realistic ASPX, got {compressed.Length} vs {plain.Length}");
 
         AspxPageEvidence fromGzip = CollectionJson.Read<AspxPageEvidence>(compressed);
         AspxPageEvidence fromPlain = CollectionJson.Read<AspxPageEvidence>(plain);
         Assert.Equal(evidence.OriginalBytes, fromGzip.OriginalBytes);
         Assert.Equal(evidence.OriginalBytes, fromPlain.OriginalBytes);
+
+        // Small payload & incompressible random bytes round-trip cleanly without error.
+        byte[] small = CollectionJson.Bytes(new { ok = true });
+        Assert.True(CollectionJson.Read<JsonElement>(small).GetProperty("ok").GetBoolean());
+        byte[] randomBytes = new byte[4096];
+        new Random(42).NextBytes(randomBytes);
+        byte[] randomCompressed = CollectionJson.Bytes(randomBytes);
+        Assert.Equal(randomBytes, CollectionJson.Read<byte[]>(randomCompressed));
+
+        // Malformed plain JSON normalizes to SnapshotIntegrityException preserving JsonException as inner.
+        SnapshotIntegrityException jsonErr = Assert.Throws<SnapshotIntegrityException>(() =>
+            CollectionJson.Read<string>(Encoding.UTF8.GetBytes("{not-valid-json")));
+        Assert.IsAssignableFrom<JsonException>(jsonErr.InnerException);
     }
 
     [Fact]
@@ -371,6 +397,199 @@ public sealed class ClassicScalabilityRegressionTests
         // Duplicate (Kind, Key) fails with ArgumentException.
         await Assert.ThrowsAsync<ArgumentException>(() =>
             reportWriter.PublishStreamingAsync(Stream([rows[0], rows[0]]), default));
+    }
+
+    [Fact]
+    public async Task Legacy_v1_snapshot_format_is_rejected_with_explicit_version_error()
+    {
+        using StoreCase data = new("classic-v1-snapshot-rejection");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment", new { ok = true });
+        await writer.SealAsync(default);
+
+        // Downgrade FormatVersion to 1 (simulating a snapshot sealed by v1.17.0).
+        using (ScanContext db = data.Store.CreateContext(assessmentId))
+        {
+            SourceSnapshotRow snap = await db.SourceSnapshots.SingleAsync();
+            Assert.Equal(SnapshotManifest.CurrentFormatVersion, snap.FormatVersion);
+            snap.FormatVersion = SnapshotManifest.LegacyFormatVersion;
+            snap.ManifestJson = "{\"FormatVersion\":1,\"Members\":[]}";
+            snap.ManifestDigest = SnapshotManifest.Digest(snap.ManifestJson);
+            await db.SaveChangesAsync();
+        }
+
+        ISnapshotReader reader = data.Store.SnapshotReader(assessmentId, snapshotId);
+        NotSupportedException ex = await Assert.ThrowsAsync<NotSupportedException>(() => reader.OpenAsync(default));
+        Assert.Contains("format version 1", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Compatibility_mappers_preserve_every_property_of_SPFile_and_ClassicPageWebPart()
+    {
+        PhysicalFileFacts file = new()
+        {
+            SiteCollectionId = Guid.NewGuid(),
+            FileUniqueId = Guid.NewGuid(),
+            ScanId = Guid.NewGuid(),
+            WebId = Guid.NewGuid(),
+            ListId = Guid.NewGuid(),
+            FolderUniqueId = Guid.NewGuid(),
+            ListItemId = 42,
+            Length = 123456L,
+            SiteUrl = "https://contoso.sharepoint.com/sites/a",
+            WebUrl = "/sub",
+            ServerRelativeUrl = "/sites/a/sub/Pages/Default.aspx",
+            FileName = "Default.aspx",
+            ContentTypeId = "0x010100C5",
+            CustomizedPageStatus = "Customized",
+            SetupPath = "SiteTemplates\\STS\\default.aspx",
+            FileReadState = "Available",
+            FileErrorCodes = "E1",
+            FileErrorDetail = "detail",
+            ProvenanceJson = "[{\"s\":\"test\"}]",
+            CoverageState = "Observed",
+            FirstObservedAtUtc = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc),
+            ObservedAtUtc = new DateTime(2026, 1, 3, 4, 5, 6, DateTimeKind.Utc),
+            ClientSideApplicationId = "b6917cb1-93a0-4b97-a84d-7cf49975d4ec",
+            HtmlFileType = "SharePoint.WebPartPage.Document",
+            FileType = "aspx",
+            BSN = "10",
+            WikiFieldHasValue = true,
+            ItemMetadataReadState = "Available",
+            ItemMetadataFieldStatesJson = "{\"NoExecute\":\"value\"}",
+            NoExecuteRaw = "0",
+            NoExecuteSource = "SPO.ListItem.NoExecute",
+            NoExecuteReadState = "Available",
+            AspxEvidenceJson = "{\"PageHandler\":\"System.Web.UI.Page\"}",
+        };
+        SPFile mappedFile = ClassicCompatibility.ToSPFile(file);
+        foreach (System.Reflection.PropertyInfo destProp in typeof(SPFile).GetProperties())
+        {
+            System.Reflection.PropertyInfo? srcProp = typeof(PhysicalFileFacts).GetProperty(destProp.Name);
+            Assert.NotNull(srcProp);
+            Assert.Equal(srcProp!.GetValue(file), destProp.GetValue(mappedFile));
+        }
+
+        ClassicPageWebPartRow part = new()
+        {
+            ScanId = Guid.NewGuid(),
+            SiteUrl = "https://contoso.sharepoint.com/sites/a",
+            WebUrl = "/",
+            PageUrl = "/sites/a/SitePages/Home.aspx",
+            WebPartIndex = 3,
+            WebPartType = "Microsoft.SharePoint.WebPartPages.ContentEditorWebPart",
+            WebPartTypeShort = "ContentEditorWebPart",
+            WebPartTitle = "Banner",
+            WebPartProperties = "{\"Content\":\"Hello\"}",
+            ZoneId = "TopZone",
+            Row = 1,
+            Column = 2,
+            Order = 5,
+            Hidden = true,
+            IsClosed = true,
+            IsMappable = true,
+        };
+        ClassicPageWebPart mappedPart = ClassicCompatibility.ToLegacyWebPart(part);
+        foreach (System.Reflection.PropertyInfo destProp in typeof(ClassicPageWebPart).GetProperties())
+        {
+            System.Reflection.PropertyInfo? srcProp = typeof(ClassicPageWebPartRow).GetProperty(destProp.Name);
+            Assert.NotNull(srcProp);
+            Assert.Equal(srcProp!.GetValue(part), destProp.GetValue(mappedPart));
+        }
+    }
+
+    [Fact]
+    public async Task PublishingLayoutReader_lru_eviction_preserves_active_site_seeds_beyond_capacity()
+    {
+        PnP.Scanning.Core.ClassicPages.Collection.Page.PublishingLayoutReader reader = new(maxEntries: 16);
+        Guid activeSite = Guid.NewGuid();
+        Uri activeSiteUri = new("https://contoso.sharepoint.com/sites/active");
+        string activeLayout = "/sites/active/_catalogs/masterpage/CustomLayout.aspx";
+        reader.Seed(activeSite, activeLayout, "Customized");
+
+        // Exceed capacity with 40 other sites while keeping activeSite recently used.
+        for (int i = 0; i < 40; i++)
+        {
+            reader.Seed(Guid.NewGuid(), $"/sites/other{i}/_catalogs/masterpage/Layout{i}.aspx", "Uncustomized");
+            if (i % 5 == 0) reader.Seed(activeSite, activeLayout, "Customized");
+        }
+
+        int liveCalls = 0;
+        ClassicPublishingLayoutSource result = await reader.ReadAsync(
+            activeSite,
+            activeSiteUri,
+            activeLayout,
+            _ =>
+            {
+                liveCalls++;
+                return Task.FromResult("LiveFallback");
+            },
+            default);
+        Assert.Equal(0, liveCalls);
+        Assert.Equal("Customized", result.CustomizedPageStatusRaw);
+    }
+
+    [Fact]
+    public void ResolveOwnerSite_matches_longest_prefix_in_o1_path_depth()
+    {
+        Dictionary<string, string> lookup = PipelineStore.BuildSitePrefixLookup(
+        [
+            "https://contoso.sharepoint.com",
+            "https://contoso.sharepoint.com/sites/hr",
+            "https://contoso.sharepoint.com/sites/hr/subsite",
+        ]);
+        Assert.Equal(
+            "https://contoso.sharepoint.com/sites/hr/subsite",
+            PipelineStore.ResolveOwnerSite("https://contoso.sharepoint.com/sites/hr/subsite/Pages/Default.aspx?ID=1", lookup));
+        Assert.Equal(
+            "https://contoso.sharepoint.com/sites/hr",
+            PipelineStore.ResolveOwnerSite("https://contoso.sharepoint.com/sites/hr/SitePages/Home.aspx#top", lookup));
+        Assert.Equal(
+            "https://contoso.sharepoint.com",
+            PipelineStore.ResolveOwnerSite("https://contoso.sharepoint.com/SitePages/Root.aspx", lookup));
+        Assert.Null(PipelineStore.ResolveOwnerSite("https://other.sharepoint.com/sites/hr/Home.aspx", lookup));
+    }
+
+    [Fact]
+    public async Task Report_digest_ordering_matches_ordinal_binary_collation_for_mixed_case_keys()
+    {
+        using StoreCase data = new("classic-digest-collation");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment", new { ok = true });
+        SnapshotInfo sealedInfo = await writer.SealAsync(default);
+        Guid analysisRunId = await StartClassicAnalysisAsync(data.Store, assessmentId, snapshotId);
+
+        IAnalysisResultWriter resultWriter = data.Store.ResultWriter(assessmentId, analysisRunId);
+        foreach (Guid id in sealedInfo.ObservationIds)
+            await resultWriter.WriteAsync(
+                new AnalysisResult(id, AnalysisOutcome.Analyzed, "ok", VersionedJson.From(new { ok = true })),
+                default);
+
+        // Mixed-case & punctuation keys where case-insensitive vs BINARY/Ordinal collation diverge ('Z' < '_' < 'a' < '~').
+        AnalysisReportRow[] rows =
+        [
+            new("k", "a", 0, VersionedJson.From(new { v = 1 })),
+            new("k", "Z", 1, VersionedJson.From(new { v = 2 })),
+            new("k", "_", 2, VersionedJson.From(new { v = 3 })),
+            new("k", "~", 3, VersionedJson.From(new { v = 4 })),
+            new("K", "a", 4, VersionedJson.From(new { v = 5 })),
+        ];
+
+        static async IAsyncEnumerable<AnalysisReportRow> Stream(IEnumerable<AnalysisReportRow> items)
+        {
+            foreach (AnalysisReportRow item in items) yield return item;
+            await Task.CompletedTask;
+        }
+
+        await data.Store.ReportWriter(assessmentId, analysisRunId).PublishStreamingAsync(Stream(rows), default);
+        using ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true);
+        AnalysisRunRow run = await db.AnalysisRuns.SingleAsync();
+        Assert.Equal(AnalysisReportDigest.Compute(rows), run.ReportDigest);
+        IReadOnlyList<AnalysisReportRow> readBack =
+            await data.Store.ReportReader(assessmentId, analysisRunId).ReadAsync(default);
+        Assert.Equal(rows.Length, readBack.Count);
     }
 
     private static async Task<(Guid AssessmentId, Guid SnapshotId, Guid CollectionId)> CreateClassicSnapshotAsync(

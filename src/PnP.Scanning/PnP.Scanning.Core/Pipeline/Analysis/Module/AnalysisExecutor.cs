@@ -25,7 +25,8 @@ internal sealed class AnalysisExecutor
         if (module is IAnalysisSnapshotPreparation preparation)
             await preparation.PrepareAsync(reader, cancellationToken);
         IReadOnlySet<Guid>? completed = await writer.GetCompletedObservationIdsAsync(cancellationToken);
-        if (completed.Any(id => !snapshot.ObservationIds.Contains(id)))
+        HashSet<Guid> knownObservations = snapshot.ObservationIds.ToHashSet();
+        if (completed.Any(id => !knownObservations.Contains(id)))
             throw new SnapshotIntegrityException("Committed results reference a record outside the selected snapshot.");
 
         ActionBlock<Guid>? workers = new ActionBlock<Guid>(

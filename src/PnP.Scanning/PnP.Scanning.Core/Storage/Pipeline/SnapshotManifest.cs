@@ -27,8 +27,7 @@ internal sealed record StreamedManifest(
     string MemberIdsJson,
     string ManifestDigest,
     IReadOnlyList<Guid> ObservationIds,
-    Dictionary<Guid, MemberFingerprint> Fingerprints,
-    IReadOnlyList<Guid> AuditChunkObservationIds)
+    Dictionary<Guid, MemberFingerprint> Fingerprints)
 {
     internal SnapshotInfo Info() => new(
         AssessmentId,
@@ -43,14 +42,21 @@ internal sealed record StreamedManifest(
 internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Guid SnapshotId,
     string ModuleKey, string InputVersion, string ScopeJson, IReadOnlyList<ManifestMember> Members)
 {
+    internal const int LegacyFormatVersion = 1;
+    internal const int CurrentFormatVersion = 2;
+
     internal static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     internal static string Digest(string text) => Digest(Encoding.UTF8.GetBytes(text));
 
     /// <summary>Validates snapshot identity columns and scope JSON before any observations exist.</summary>
     internal static void ValidateHeader(SourceSnapshotRow snapshot)
     {
-        if (snapshot.FormatVersion != 1 || snapshot.AssessmentId == Guid.Empty || snapshot.SnapshotId == Guid.Empty ||
-            string.IsNullOrWhiteSpace(snapshot.ModuleKey) || string.IsNullOrWhiteSpace(snapshot.InputVersion))
+        if (snapshot.FormatVersion == LegacyFormatVersion)
+            throw new NotSupportedException(
+                "Snapshot format version 1 is from an earlier tool version and is incompatible with streaming format version 2; re-collect the assessment to create a format v2 snapshot.");
+        if (snapshot.FormatVersion != CurrentFormatVersion || snapshot.AssessmentId == Guid.Empty ||
+            snapshot.SnapshotId == Guid.Empty || string.IsNullOrWhiteSpace(snapshot.ModuleKey) ||
+            string.IsNullOrWhiteSpace(snapshot.InputVersion))
             throw new SnapshotIntegrityException("Invalid snapshot identity or unsupported format version.");
         ValidatePayload(snapshot.ScopeJson);
     }
@@ -93,7 +99,6 @@ internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Gu
         using IncrementalHash membersHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         using IncrementalHash idsHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         List<Guid> ids = [];
-        List<Guid> auditChunkIds = [];
         Dictionary<Guid, MemberFingerprint> fingerprints = [];
         byte[] guidBytes = new byte[16];
         byte[] fpBytes = new byte[16];
@@ -119,8 +124,6 @@ internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Gu
             membersHash.AppendData(fpBytes);
 
             ids.Add(observation.ObservationId);
-            if (observation.SourceIdentity.StartsWith("AuditChunk:", StringComparison.Ordinal))
-                auditChunkIds.Add(observation.ObservationId);
             if (collectFingerprints) fingerprints.Add(observation.ObservationId, fp);
             count++;
         }
@@ -153,8 +156,7 @@ internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Gu
             memberIdsJson,
             manifestDigest,
             ids,
-            fingerprints,
-            auditChunkIds);
+            fingerprints);
     }
 
     internal static SnapshotManifest Build(SourceSnapshotRow snapshot,
