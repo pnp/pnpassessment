@@ -88,10 +88,56 @@ public sealed class ClassicScalabilityRegressionTests
         byte[] randomCompressed = CollectionJson.Bytes(randomBytes);
         Assert.Equal(randomBytes, CollectionJson.Read<byte[]>(randomCompressed));
 
-        // Malformed plain JSON normalizes to SnapshotIntegrityException preserving JsonException as inner.
-        SnapshotIntegrityException jsonErr = Assert.Throws<SnapshotIntegrityException>(() =>
-            CollectionJson.Read<string>(Encoding.UTF8.GetBytes("{not-valid-json")));
-        Assert.IsAssignableFrom<JsonException>(jsonErr.InnerException);
+        // Malformed plain and gzipped JSON at root, nested value, or EOF normalizes to SnapshotIntegrityException.
+        static byte[] GzipUtf8(string text)
+        {
+            using MemoryStream ms = new();
+            using (System.IO.Compression.GZipStream gz = new(ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                gz.Write(Encoding.UTF8.GetBytes(text));
+            return ms.ToArray();
+        }
+
+        foreach (string malformed in new[]
+                 {
+                     "{not-valid-json",
+                     "{\"schemaVersion\":1,\"value\":{\"items\":[}}",
+                     "{\"schemaVersion\":1,\"value\":{\"nested\":{\"x\":}}}",
+                     "{\"schemaVersion\":1,\"value\":{\"a\":1",
+                 })
+        {
+            SnapshotIntegrityException plainErr = Assert.Throws<SnapshotIntegrityException>(() =>
+                CollectionJson.Read<JsonElement>(Encoding.UTF8.GetBytes(malformed)));
+            Assert.IsAssignableFrom<JsonException>(plainErr.InnerException);
+
+            SnapshotIntegrityException gzipErr = Assert.Throws<SnapshotIntegrityException>(() =>
+                CollectionJson.Read<JsonElement>(GzipUtf8(malformed)));
+            Assert.IsAssignableFrom<JsonException>(gzipErr.InnerException);
+        }
+
+        // Non-object roots and invalid/missing envelope metadata throw ArgumentException.
+        foreach (string badEnvelope in new[]
+                 {
+                     "[1,2,3]",
+                     "\"scalar\"",
+                     "null",
+                     "{\"schemaVersion\":0,\"value\":\"x\"}",
+                     "{\"schemaVersion\":\"bad\",\"value\":\"x\"}",
+                     "{\"value\":\"x\"}",
+                     "{\"schemaVersion\":1}",
+                 })
+        {
+            Assert.Throws<ArgumentException>(() =>
+                CollectionJson.Read<JsonElement>(Encoding.UTF8.GetBytes(badEnvelope)));
+            Assert.Throws<ArgumentException>(() =>
+                CollectionJson.Read<JsonElement>(GzipUtf8(badEnvelope)));
+        }
+
+        // Syntactically valid JSON rejected by a domain converter propagates the original JsonException.
+        string badRowTypeJson = "{\"schemaVersion\":1,\"value\":{\"RecordKey\":\"k\",\"RowType\":1}}";
+        Assert.Throws<JsonException>(() =>
+            CollectionJson.Read<DiscoveryEvidence>(Encoding.UTF8.GetBytes(badRowTypeJson)));
+        Assert.Throws<JsonException>(() =>
+            CollectionJson.Read<DiscoveryEvidence>(GzipUtf8(badRowTypeJson)));
     }
 
     [Fact]
@@ -1130,8 +1176,15 @@ public sealed class ClassicScalabilityRegressionTests
             .Where(r => r.AnalysisRunId == secondRunId && r.Kind == ClassicCompatibility.DiscoveryKind)
             .OrderBy(r => r.Ordinal)
             .ToArrayAsync();
-        Assert.Equal(4, discoveryChunks.Length);
-        Assert.Equal(discoveryChunks.Length, discoveryChunks.Select(c => c.RowKey).Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(
+            new[]
+            {
+                "https://contoso.sharepoint.com/sites/alpha|/|000000",
+                "https://contoso.sharepoint.com/sites/alpha|/|000001",
+                "https://contoso.sharepoint.com/sites/alpha|/sub|000000",
+                "https://contoso.sharepoint.com/sites/alpha-2|/|000000",
+            },
+            discoveryChunks.Select(c => c.RowKey).ToArray());
 
         // 3. Exact field-for-field parity in materialized ClassicPageDiscoveries (no drops, no duplicates).
         ClassicPageDiscovery[] materialized = await check.ClassicPageDiscoveries.AsNoTracking().ToArrayAsync();

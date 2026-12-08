@@ -42,7 +42,7 @@ internal static class CollectionJson
         CollectionEnvelope<T>? envelope;
         if (!IsGzip(bytes))
         {
-            envelope = DeserializeStream<T>(input);
+            envelope = DeserializeStream<T>(input, bytes);
         }
         else
         {
@@ -51,7 +51,7 @@ internal static class CollectionJson
             try
             {
                 using GZipStream gzip = new(input, CompressionMode.Decompress, leaveOpen: true);
-                envelope = DeserializeStream<T>(gzip);
+                envelope = DeserializeStream<T>(gzip, bytes);
             }
             catch (InvalidDataException ex)
             {
@@ -70,7 +70,7 @@ internal static class CollectionJson
         return envelope.Value;
     }
 
-    private static CollectionEnvelope<T>? DeserializeStream<T>(Stream stream)
+    private static CollectionEnvelope<T>? DeserializeStream<T>(Stream stream, byte[] rawBytes)
     {
         try
         {
@@ -80,18 +80,112 @@ internal static class CollectionJson
         {
             throw new SnapshotIntegrityException($"Classic Page source artifact has invalid gzip data: {ex.Message}", ex);
         }
-        catch (JsonException ex) when (ex.GetType() != typeof(JsonException) ||
-                                       (ex.InnerException is JsonException inner && inner.GetType() != typeof(JsonException)))
+        catch (JsonException ex)
         {
-            // JsonReaderException (either directly or wrapped by ThrowHelper.ReThrowWithPath) indicates
-            // malformed/truncated JSON syntax, whereas exact JsonException from converters (e.g.
-            // DiscoveryRowTypeJsonConverter) has no JsonReaderException inner and must propagate.
-            throw new SnapshotIntegrityException($"Classic Page source artifact has invalid JSON: {ex.Message}", ex);
+            Exception classified = ClassifyJsonFailure(rawBytes, ex);
+            if (ReferenceEquals(classified, ex))
+                throw;
+            throw classified;
         }
-        catch (JsonException ex) when (ex.Path == "$")
+    }
+
+    /// <summary>
+    /// Runs only when deserialization fails with <see cref="JsonException"/>: streams the raw bytes through
+    /// <see cref="Utf8JsonReader"/> to separate malformed/truncated JSON syntax (<see cref="SnapshotIntegrityException"/>)
+    /// and non-object roots (<see cref="ArgumentException"/>) from syntactically valid payloads rejected by domain
+    /// converters (<see cref="JsonException"/>).
+    /// </summary>
+    private static Exception ClassifyJsonFailure(byte[] bytes, JsonException original)
+    {
+        using MemoryStream input = new(bytes, writable: false);
+        Stream stream = IsGzip(bytes)
+            ? new GZipStream(input, CompressionMode.Decompress, leaveOpen: true)
+            : input;
+        try
         {
-            // Non-object JSON root (e.g. array or primitive) violates the versioned envelope contract.
-            throw new ArgumentException("Module JSON requires a positive schemaVersion and a value.", "bytes", ex);
+            byte[] buffer = new byte[16 * 1024];
+            int buffered = 0;
+            bool isFinalBlock = false;
+            bool checkedBom = false;
+            JsonReaderState state = default;
+            JsonTokenType firstToken = JsonTokenType.None;
+            bool sawAnyToken = false;
+
+            while (true)
+            {
+                if (!isFinalBlock)
+                {
+                    if (buffered == buffer.Length)
+                    {
+                        if (buffer.Length == Array.MaxLength)
+                            return new SnapshotIntegrityException(
+                                $"Classic Page source artifact has an oversized JSON token: {original.Message}",
+                                original);
+                        int nextSize = buffer.Length > Array.MaxLength / 2 ? Array.MaxLength : buffer.Length * 2;
+                        Array.Resize(ref buffer, nextSize);
+                    }
+
+                    int read = stream.Read(buffer, buffered, buffer.Length - buffered);
+                    if (read == 0)
+                        isFinalBlock = true;
+                    else
+                        buffered += read;
+                }
+
+                if (!checkedBom)
+                {
+                    if (buffered < 3 && !isFinalBlock)
+                        continue;
+                    checkedBom = true;
+                    if (buffered >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF)
+                    {
+                        buffered -= 3;
+                        if (buffered > 0)
+                            Buffer.BlockCopy(buffer, 3, buffer, 0, buffered);
+                    }
+                }
+
+                Utf8JsonReader reader = new(buffer.AsSpan(0, buffered), isFinalBlock, state);
+                while (reader.Read())
+                {
+                    if (!sawAnyToken)
+                    {
+                        firstToken = reader.TokenType;
+                        sawAnyToken = true;
+                    }
+                }
+
+                int consumed = (int)reader.BytesConsumed;
+                int remaining = buffered - consumed;
+                if (remaining > 0 && consumed > 0)
+                    Buffer.BlockCopy(buffer, consumed, buffer, 0, remaining);
+                buffered = remaining;
+                state = reader.CurrentState;
+
+                if (isFinalBlock)
+                    break;
+            }
+
+            if (!sawAnyToken)
+                return new SnapshotIntegrityException($"Classic Page source artifact has invalid JSON: {original.Message}", original);
+            if (firstToken != JsonTokenType.StartObject)
+                return new ArgumentException("Module JSON requires a positive schemaVersion and a value.", "bytes", original);
+
+            // Syntactically valid JSON object root: preserve the original domain/converter JsonException.
+            return original;
+        }
+        catch (InvalidDataException ex)
+        {
+            return new SnapshotIntegrityException($"Classic Page source artifact has invalid gzip data: {ex.Message}", ex);
+        }
+        catch (JsonException syntaxEx)
+        {
+            return new SnapshotIntegrityException($"Classic Page source artifact has invalid JSON: {syntaxEx.Message}", syntaxEx);
+        }
+        finally
+        {
+            if (!ReferenceEquals(stream, input))
+                stream.Dispose();
         }
     }
 
