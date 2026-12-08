@@ -50,6 +50,7 @@ internal static class ClassicCompatibility
 {
     internal const string ScopeKind = "ClassicCompatibilityScope";
     internal const string WebKind = "ClassicCompatibilityWeb";
+    internal const string DiscoveryKind = "ClassicCompatibilityDiscovery";
     internal const string AuditKind = "ClassicCompatibilityAudit";
 
     internal static readonly Scanners.WebPartMapping.WebPartMappingManager MappingManager = new();
@@ -148,6 +149,18 @@ internal static class ClassicCompatibility
             auditChunkObservationIds?.ToArray());
         return new(ScopeKind, "assessment", 0, VersionedJson.From(payload));
     }
+
+    /// <summary>Creates one chunked non-Page discovery report row so large Webs with tens of thousands of Scope/Pagination rows never build giant JSON blobs.</summary>
+    internal static AnalysisReportRow CreateDiscoveryChunkReportRow(
+        string webKey,
+        int chunkOrdinal,
+        int globalOrdinal,
+        DiscoveryEvidence[] discovery) =>
+        new(
+            DiscoveryKind,
+            $"{webKey}|{chunkOrdinal:D6}",
+            globalOrdinal,
+            VersionedJson.From(discovery.Select(DiscoveryEvidenceMapper.ToLegacy).ToArray()));
 
     /// <summary>Creates one chunked audit-stats report row.</summary>
     internal static AnalysisReportRow CreateAuditReportRow(int ordinal, ClassicAuditPageStats[] stats) =>

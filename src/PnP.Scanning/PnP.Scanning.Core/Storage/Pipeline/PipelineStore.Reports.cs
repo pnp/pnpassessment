@@ -190,7 +190,7 @@ internal sealed partial class PipelineStore
                         Ordinal = row.Ordinal,
                         PayloadJson = row.Payload.Json,
                     });
-                    if (++buffered >= 50)
+                    if (++buffered >= 10)
                     {
                         await db.SaveChangesAsync(cancellationToken);
                         db.ChangeTracker.Clear();

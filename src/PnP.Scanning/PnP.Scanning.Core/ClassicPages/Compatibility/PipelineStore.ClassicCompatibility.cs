@@ -75,14 +75,20 @@ internal sealed partial class PipelineStore
 
                 Dictionary<string, int> omittedCounts = new(StringComparer.Ordinal);
 
-                // Stream per-Web publication rows one Web at a time so RAM stays O(1 Web).
-                await foreach (AnalysisReportRowEntry entry in db.AnalysisReportRows.AsNoTracking()
-                                   .Where(x => x.AnalysisRunId == runId && x.Kind == ClassicCompatibility.WebKind)
-                                   .OrderBy(x => x.Ordinal)
-                                   .ThenBy(x => x.RowKey)
-                                   .AsAsyncEnumerable()
-                                   .WithCancellation(token))
+                // Keyset-stream per-Web publication rows one Web at a time (closing each reader before SaveChangesAsync).
+                string? afterWebKey = null;
+                while (true)
                 {
+                    IQueryable<AnalysisReportRowEntry> webQuery = db.AnalysisReportRows.AsNoTracking()
+                        .Where(x => x.AnalysisRunId == runId && x.Kind == ClassicCompatibility.WebKind);
+                    if (afterWebKey != null)
+                        webQuery = webQuery.Where(x => string.Compare(EF.Functions.Collate(x.RowKey, "BINARY"), afterWebKey) > 0);
+                    AnalysisReportRowEntry? entry = await webQuery
+                        .OrderBy(x => EF.Functions.Collate(x.RowKey, "BINARY"))
+                        .FirstOrDefaultAsync(token);
+                    if (entry == null) break;
+                    afterWebKey = entry.RowKey;
+
                     ClassicCompatibilityWebPayload webPayload =
                         new VersionedJson(entry.PayloadJson).DeserializeValue<ClassicCompatibilityWebPayload>() ??
                         throw new SnapshotIntegrityException("Classic compatibility Web publication is missing.");
@@ -157,6 +163,26 @@ internal sealed partial class PipelineStore
                         assessment,
                         leftOut.Key,
                         ClassicReportCsvProjection.OmittedCsv);
+
+                // Keyset-stream chunked non-Page discovery rows (Scope/Pagination/Reference/Gap) into ClassicPageDiscoveries.
+                string? afterDiscoveryKey = null;
+                while (true)
+                {
+                    IQueryable<AnalysisReportRowEntry> discoveryQuery = db.AnalysisReportRows.AsNoTracking()
+                        .Where(x => x.AnalysisRunId == runId && x.Kind == ClassicCompatibility.DiscoveryKind);
+                    if (afterDiscoveryKey != null)
+                        discoveryQuery = discoveryQuery.Where(x =>
+                            string.Compare(EF.Functions.Collate(x.RowKey, "BINARY"), afterDiscoveryKey) > 0);
+                    AnalysisReportRowEntry? discoveryEntry = await discoveryQuery
+                        .OrderBy(x => EF.Functions.Collate(x.RowKey, "BINARY"))
+                        .FirstOrDefaultAsync(token);
+                    if (discoveryEntry == null) break;
+                    afterDiscoveryKey = discoveryEntry.RowKey;
+
+                    ClassicPageDiscovery[] chunk =
+                        new VersionedJson(discoveryEntry.PayloadJson).DeserializeValue<ClassicPageDiscovery[]>() ?? [];
+                    await AddBatchedAsync(db, db.ClassicPageDiscoveries, chunk, token);
+                }
 
                 if (!scopePayload.Scope.Options.SkipUsageInformation)
                 {

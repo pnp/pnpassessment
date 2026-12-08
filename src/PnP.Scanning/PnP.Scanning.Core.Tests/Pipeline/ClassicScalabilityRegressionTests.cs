@@ -829,6 +829,89 @@ public sealed class ClassicScalabilityRegressionTests
         Assert.Equal("PartialTimeout", overlapped.SkipReason);
     }
 
+    [Fact]
+    public async Task Large_non_page_discovery_is_chunked_and_file_inventory_analysis_result_stays_compact()
+    {
+        const int scopeRowCount = 2500; // expects 3 ClassicCompatibilityDiscovery chunks (1000 + 1000 + 500)
+        using StoreCase data = new("classic-discovery-chunking");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/manyfolders";
+        Guid siteId = Guid.NewGuid();
+        Guid webId = Guid.NewGuid();
+        string webKey = CollectionJson.WebKey(siteUrl, "/");
+
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment",
+            new ClassicCollectionScope(
+                [siteUrl],
+                [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "STS#0")], SourceReadState.Complete)],
+                true,
+                new ClassicCollectionOptions(false, true, true, false, 14, ""),
+                DateTime.UnixEpoch,
+                DateTime.UnixEpoch,
+                []));
+        await CommitAsync(writer, assessmentId, "WebFacts", webKey,
+            new WebFacts(siteUrl, "/", "STS#0", siteId, webId, DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+                SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                SourceReadState.Complete));
+
+        DiscoveryEvidence[] denseScopes = Enumerable.Range(0, scopeRowCount)
+            .Select(i => new DiscoveryEvidence
+            {
+                ScanId = assessmentId,
+                SiteUrl = siteUrl,
+                WebUrl = "/",
+                RecordKey = $"folder:{i:D5}",
+                RowType = DiscoveryRowType.Scope,
+                ScopeType = "Folder",
+                Url = $"/sites/manyfolders/Shared Documents/Folder_{i:D5}",
+                DiscoveryStatus = "Complete",
+                EvidenceJson = $"{{\"folderIndex\":{i},\"detail\":\"{new string('x', 512)}\"}}",
+                ObservedAtUtc = DateTime.UnixEpoch,
+            })
+            .ToArray();
+
+        await CommitAsync(writer, assessmentId, "FileInventory", webKey,
+            new WebFileInventory(siteUrl, "/", denseScopes, []));
+        await CommitAsync(writer, assessmentId, "ListItemQueries", webKey,
+            new WebListItemQueries(siteUrl, "/", [], SourceReadState.Complete));
+
+        await writer.SealAsync(default);
+        Guid analysisRunId = await StartClassicAnalysisAsync(data.Store, assessmentId, snapshotId);
+        ClassicPageAnalysisModule module = new();
+        await new AnalysisExecutor().ExecuteAsync(
+            module,
+            data.Store.SnapshotReader(assessmentId, snapshotId),
+            data.Store.ResultWriter(assessmentId, analysisRunId),
+            VersionedJson.Empty,
+            threads: 2,
+            default);
+        await module.FinalizeAsync(
+            data.Store.SnapshotReader(assessmentId, snapshotId),
+            data.Store.ResultReader(assessmentId, analysisRunId),
+            data.Store.ReportWriter(assessmentId, analysisRunId),
+            VersionedJson.Empty,
+            default);
+        await data.Store.FinishAnalysisAsync(assessmentId, analysisRunId);
+        await data.Store.MaterializeClassicAsync(assessmentId, analysisRunId, default);
+
+        using ScanContext check = data.Store.CreateContext(assessmentId, readOnly: true);
+        // FileInventory AnalysisResult must stay compact (deduplicated coverage summary, not 2,500 full Scope JSON blobs).
+        AnalysisResultRow inventoryResult = (await check.AnalysisResults.AsNoTracking().ToListAsync())
+            .Single(row => new VersionedJson(row.PayloadJson).Value.GetProperty("kind").GetString() == "FileInventory");
+        Assert.True(inventoryResult.PayloadJson.Length < 4096,
+            $"FileInventory AnalysisResult should be compact, was {inventoryResult.PayloadJson.Length} bytes");
+
+        // ClassicCompatibilityWeb stays tiny; non-Page discovery rows are emitted in 3 chunks (1000 + 1000 + 500).
+        AnalysisReportRowEntry webRow = await check.AnalysisReportRows.AsNoTracking()
+            .SingleAsync(r => r.Kind == ClassicCompatibility.WebKind);
+        Assert.True(webRow.PayloadJson.Length < 4096,
+            $"ClassicCompatibilityWeb should not embed 2,500 Scope rows, was {webRow.PayloadJson.Length} bytes");
+        Assert.Equal(3, await check.AnalysisReportRows.CountAsync(r => r.Kind == ClassicCompatibility.DiscoveryKind));
+        Assert.Equal(scopeRowCount, await check.ClassicPageDiscoveries.CountAsync(d => d.ScopeType == "Folder"));
+    }
+
     private static async Task<(Guid AssessmentId, Guid SnapshotId, Guid CollectionId)> CreateClassicSnapshotAsync(
         PipelineStore store)
     {

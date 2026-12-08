@@ -24,6 +24,7 @@ namespace PnP.Scanning.Core.ClassicPages.Analysis.Module;
 internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnapshotPreparation, IAnalysisFinalizer
 {
     private const int WebCacheCapacity = 16;
+    private const int DiscoveryChunkRowLimit = 1000;
     private const int AuditChunkRowLimit = 500;
 
     private ClassicStreamingSummary summary = null!;
@@ -116,8 +117,13 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             PhysicalFileAnalysis[] files = (input.Files ?? []).Select(file => PhysicalFileAnalysisRules.Analyze(
                     webFiles[(file.SiteCollectionId, file.FileUniqueId)]))
                 .ToArray();
-            DiscoveryEvidence[] coverage = input.Evidence
+            var coverage = input.Evidence
                 .Where(row => row.RowType is DiscoveryRowType.Scope or DiscoveryRowType.Gap)
+                .Select(row => (RowType: row.RowType.ToString(), row.DiscoveryStatus))
+                .Distinct()
+                .OrderBy(item => item.RowType, StringComparer.Ordinal)
+                .ThenBy(item => item.DiscoveryStatus, StringComparer.Ordinal)
+                .Select(item => new { item.RowType, item.DiscoveryStatus })
                 .ToArray();
             bool incomplete =
                 coverage.Any(row => row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded"));
@@ -219,6 +225,7 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             .ToArray();
 
         int webOrdinal = 0;
+        int discoveryGlobalOrdinal = 0;
         foreach (string webKey in orderedWebKeys)
         {
             Dictionary<(Guid Site, Guid File), string>? preResolvedAspx =
@@ -230,7 +237,22 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                 resolveAspxSources: preResolvedAspx == null,
                 token,
                 preResolvedAspx);
-            yield return await BuildWebReportRowAsync(webCtx, webOrdinal++, scope, results, coverage, token);
+            (AnalysisReportRow webRow, DiscoveryEvidence[] nonPageDiscoveries) =
+                await BuildWebReportRowsAsync(webCtx, webOrdinal++, scope, results, coverage, token);
+            yield return webRow;
+
+            int chunkOrdinal = 0;
+            for (int offset = 0; offset < nonPageDiscoveries.Length; offset += DiscoveryChunkRowLimit)
+            {
+                int count = Math.Min(DiscoveryChunkRowLimit, nonPageDiscoveries.Length - offset);
+                DiscoveryEvidence[] slice = new DiscoveryEvidence[count];
+                Array.Copy(nonPageDiscoveries, offset, slice, 0, count);
+                yield return ClassicCompatibility.CreateDiscoveryChunkReportRow(
+                    webKey,
+                    chunkOrdinal++,
+                    discoveryGlobalOrdinal++,
+                    slice);
+            }
         }
 
         // Stream AuditPage results in bounded chunks so audit data never builds one giant JSON string.
@@ -305,7 +327,7 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         return null;
     }
 
-    private async Task<AnalysisReportRow> BuildWebReportRowAsync(
+    private async Task<(AnalysisReportRow WebRow, DiscoveryEvidence[] NonPageDiscoveries)> BuildWebReportRowsAsync(
         ClassicWebContext webCtx,
         int ordinal,
         ClassicCollectionScope scope,
@@ -383,7 +405,14 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             .ThenBy(x => x.PageUrl, StringComparer.Ordinal)
             .ThenBy(x => x.WebPartIndex)
             .ToArray();
-        DiscoveryEvidence[] orderedDiscovery = discoveries.Values
+        DiscoveryEvidence[] pageDiscoveries = discoveries.Values
+            .Where(x => x.RowType == DiscoveryRowType.Page)
+            .OrderBy(x => x.SiteUrl, StringComparer.Ordinal)
+            .ThenBy(x => x.WebUrl, StringComparer.Ordinal)
+            .ThenBy(x => x.RecordKey, StringComparer.Ordinal)
+            .ToArray();
+        DiscoveryEvidence[] nonPageDiscoveries = discoveries.Values
+            .Where(x => x.RowType != DiscoveryRowType.Page)
             .OrderBy(x => x.SiteUrl, StringComparer.Ordinal)
             .ThenBy(x => x.WebUrl, StringComparer.Ordinal)
             .ThenBy(x => x.RecordKey, StringComparer.Ordinal)
@@ -393,15 +422,16 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             .ThenBy(x => x.FileUniqueId)
             .ToArray();
 
-        return ClassicCompatibility.CreateWebReportRow(
+        AnalysisReportRow webRow = ClassicCompatibility.CreateWebReportRow(
             webCtx.WebKey,
             ordinal,
             webCtx.Web,
             pages,
             orderedParts,
-            orderedDiscovery,
+            pageDiscoveries,
             orderedFiles,
             webCtx.Components);
+        return (webRow, nonPageDiscoveries);
     }
 
     private void AddWebItemAcquisitionEvidence(

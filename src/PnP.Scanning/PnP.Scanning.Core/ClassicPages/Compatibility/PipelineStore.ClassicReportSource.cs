@@ -438,6 +438,19 @@ internal sealed partial class PipelineStore
                 measurements[item.Key] = item.Value;
         }
 
+        await foreach (AnalysisReportRowEntry discoveryEntry in context.AnalysisReportRows.AsNoTracking()
+                           .Where(row => row.AnalysisRunId == stream.AnalysisRunId &&
+                                         row.Kind == ClassicCompatibility.DiscoveryKind)
+                           .OrderBy(row => row.Ordinal)
+                           .ThenBy(row => row.RowKey)
+                           .AsAsyncEnumerable()
+                           .WithCancellation(token))
+        {
+            ClassicPageDiscovery[] chunk =
+                new VersionedJson(discoveryEntry.PayloadJson).DeserializeValue<ClassicPageDiscovery[]>() ?? [];
+            discoveries.AddRange(chunk);
+        }
+
         List<ClassicAuditPageStats> audit = [];
         await foreach (AnalysisReportRowEntry auditEntry in context.AnalysisReportRows.AsNoTracking()
                            .Where(row => row.AnalysisRunId == stream.AnalysisRunId && row.Kind == ClassicCompatibility.AuditKind)
