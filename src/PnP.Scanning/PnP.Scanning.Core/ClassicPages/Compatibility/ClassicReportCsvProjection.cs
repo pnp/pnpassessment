@@ -408,7 +408,7 @@ internal static class ClassicReportCsvProjection
         Guid snapshotId,
         Contracts.Module.ClassicCollectionScope scope,
         string usageQueryStatus,
-        Func<string, IEnumerable<ClassicAuditPageStats>>? auditLookup,
+        Func<string?, string?, AggregatedAuditUsage?>? auditLookup,
         ClassicCompatibilityWebPayload webPayload,
         IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements> measurements,
         out ClassicPageOmission[] omitted)
@@ -475,7 +475,7 @@ internal static class ClassicReportCsvProjection
         Contracts.Web.WebFacts web = webPayload.Web;
         foreach (ClassicPageCsvRow row in kept)
         {
-            ApplyUsageCore(row, scope, usageQueryStatus, auditLookup);
+            ApplyAggregatedUsage(row, scope, usageQueryStatus, auditLookup);
             bool sameWeb = web.SiteCollectionId == row.SiteCollectionId && web.WebId == row.WebId;
             row.CanModernizeReadState = sameWeb ? web.CanModernizeState.Status : "NotAcquired";
             row.WebHomeFallbackReadState = sameWeb ? web.HomeFallbackState.Status : "NotAcquired";
@@ -487,6 +487,39 @@ internal static class ClassicReportCsvProjection
 
         omitted = left.OrderBy(row => row.ContentKey, StringComparer.Ordinal).ToArray();
         return kept.OrderBy(row => row.ContentKey, StringComparer.Ordinal).ToArray();
+    }
+
+    private static void ApplyAggregatedUsage(
+        ClassicPageCsvRow row,
+        Contracts.Module.ClassicCollectionScope scope,
+        string queryStatus,
+        Func<string?, string?, AggregatedAuditUsage?>? auditLookup)
+    {
+        row.AuditWindowStart = scope.AuditWindowStart;
+        row.AuditWindowEnd = scope.AuditWindowEnd;
+        row.UsageQueryStatus = queryStatus;
+        if (auditLookup == null) return;
+        string? locator = row.PageUrl == null
+            ? null
+            : new Uri(row.SiteUrl).GetLeftPart(UriPartial.Authority) + row.PageUrl;
+        if (row.PageUrl?.StartsWith("https://", StringComparison.OrdinalIgnoreCase) == true) locator = row.PageUrl;
+        string? absoluteKey = locator == null ? null : ClassicPageAuditAnalysis.LocatorKey(locator);
+        string? relativeKey =
+            row.PageUrl?.StartsWith('/') == true && !string.Equals(row.PageUrl, locator, StringComparison.Ordinal)
+                ? ClassicPageAuditAnalysis.LocatorKey(row.PageUrl)
+                : null;
+        AggregatedAuditUsage? stats = auditLookup(absoluteKey, relativeKey);
+        if (row.ObjectKind == nameof(PageObjectKind.ListItem) && stats == null)
+        {
+            row.UsageAttributionState = "ItemLocatorNotObserved";
+            return;
+        }
+
+        row.UsageAttributionState = stats == null ? "CoveredFileNoEvents" : "ExactContentLocator";
+        row.AuditViewsCount = stats?.Views ?? 0;
+        row.AuditCreatesCount = stats?.Creates ?? 0;
+        row.AuditEditsCount = stats?.Edits ?? 0;
+        row.AuditUniqueUsers = stats?.UniqueUsers ?? 0;
     }
 
     private sealed record UsageCsvRow(

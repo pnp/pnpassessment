@@ -592,6 +592,243 @@ public sealed class ClassicScalabilityRegressionTests
         Assert.Equal(rows.Length, readBack.Count);
     }
 
+    [Fact]
+    public async Task AcquisitionJournal_deduplicates_repeated_identity_during_fresh_collection()
+    {
+        using StoreCase data = new("classic-journal-fresh-dedup");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ICollectionJournal journalWriter = data.Store.CollectionJournal(assessmentId, snapshotId, collectionId);
+        AcquisitionJournal journal = new(new CollectionContext(
+            ClassicContentFixture.MakeOptions(),
+            VersionedJson.Empty,
+            null,
+            new ForbiddenOnlineEnvironment(),
+            assessmentId,
+            journalWriter));
+        await journal.InitializeAsync(default);
+
+        int calls = 0;
+        string first = await journal.ReadOrAcquireAsync("WebFacts", "https://contoso.sharepoint.com/sites/a|/", () =>
+        {
+            calls++;
+            return Task.FromResult("acquired-once");
+        }, default);
+        string second = await journal.ReadOrAcquireAsync("WebFacts", "https://contoso.sharepoint.com/sites/a|/", () =>
+        {
+            calls++;
+            return Task.FromResult("should-not-run");
+        }, default);
+
+        Assert.Equal(1, calls);
+        Assert.Equal("acquired-once", first);
+        Assert.Equal("acquired-once", second);
+        using ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true);
+        Assert.Equal(1, await db.SourceObservations.CountAsync());
+    }
+
+    [Fact]
+    public async Task StreamHeadersAsync_keyset_pagination_returns_all_observations_in_binary_order_across_multiple_batches()
+    {
+        const int total = 1100; // 2 full 512-row pages + 76-row final page
+        using StoreCase data = new("classic-keyset-pagination");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        string[] prefixes = ["A", "Z", "_", "a", "~"];
+        List<string> expected = new(total);
+        using (ScanContext db = data.Store.CreateContext(assessmentId))
+        {
+            byte[] payload = CollectionJson.Bytes(new { ok = true });
+            string sha = SnapshotManifest.Digest(payload);
+            for (int i = 0; i < total; i++)
+            {
+                string identity = $"{prefixes[i % prefixes.Length]}:item:{i:D4}";
+                expected.Add(identity);
+                db.SourceObservations.Add(new SourceObservationRow
+                {
+                    ObservationId = Guid.NewGuid(),
+                    SnapshotId = snapshotId,
+                    SourceIdentity = identity,
+                    AcquisitionStatus = AcquisitionStatus.Complete,
+                    MetadataJson = VersionedJson.From(new { kind = "Synthetic", key = i }).Json,
+                    RawBytes = payload,
+                    Length = payload.LongLength,
+                    Sha256 = sha,
+                });
+            }
+
+            PhaseRunRow run = await db.PhaseRuns.SingleAsync(x => x.RunId == collectionId);
+            run.CompletedRecords = total;
+            await db.SaveChangesAsync();
+        }
+
+        expected.Sort(StringComparer.Ordinal);
+
+        // Verify collection journal keyset pagination before sealing.
+        ICollectionJournal journal = data.Store.CollectionJournal(assessmentId, snapshotId, collectionId);
+        List<string> journalOrder = [];
+        await foreach (ObservationHeader header in journal.StreamHeadersAsync(default))
+            journalOrder.Add(header.SourceIdentity);
+        Assert.Equal(expected, journalOrder);
+
+        // Seal and verify sealed snapshot reader keyset pagination.
+        await data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId).SealAsync(default);
+        ISnapshotReader reader = data.Store.SnapshotReader(assessmentId, snapshotId);
+        List<string> readerOrder = [];
+        await foreach (ObservationHeader header in reader.StreamHeadersAsync(default))
+            readerOrder.Add(header.SourceIdentity);
+        Assert.Equal(expected, readerOrder);
+    }
+
+    [Fact]
+    public async Task EphemeralAuditIndex_aggregates_over_10000_unique_users_without_materializing_user_arrays()
+    {
+        using StoreCase data = new("classic-audit-high-users");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment", new { ok = true });
+        SnapshotInfo sealedInfo = await writer.SealAsync(default);
+        Guid analysisRunId = await StartClassicAnalysisAsync(data.Store, assessmentId, snapshotId);
+
+        IAnalysisResultWriter resultWriter = data.Store.ResultWriter(assessmentId, analysisRunId);
+        foreach (Guid id in sealedInfo.ObservationIds)
+            await resultWriter.WriteAsync(
+                new AnalysisResult(id, AnalysisOutcome.Analyzed, "ok", VersionedJson.From(new { ok = true })),
+                default);
+
+        string pageUrl = "https://contoso.sharepoint.com/sites/busy/SitePages/Hot.aspx";
+        string[] users1 = Enumerable.Range(0, 6500).Select(i => $"u{i:D6}").ToArray();
+        string[] users2 = Enumerable.Range(5500, 6500).Select(i => $"u{i:D6}").ToArray(); // 1,000 overlap => 12,000 unique
+
+        static async IAsyncEnumerable<AnalysisReportRow> Stream(IEnumerable<AnalysisReportRow> items)
+        {
+            foreach (AnalysisReportRow item in items) yield return item;
+            await Task.CompletedTask;
+        }
+
+        AnalysisReportRow[] rows =
+        [
+            ClassicCompatibility.CreateAuditReportRow(0, [new Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(pageUrl, 7000, 1, 5, users1)]),
+            ClassicCompatibility.CreateAuditReportRow(1, [new Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(pageUrl, 8000, 0, 7, users2)]),
+        ];
+        await data.Store.ReportWriter(assessmentId, analysisRunId).PublishStreamingAsync(Stream(rows), default);
+
+        using ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true);
+        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildAsync(db, analysisRunId, default);
+        string locatorKey = Core.ClassicPages.Analysis.Audit.ClassicPageAuditAnalysis.LocatorKey(pageUrl);
+        AggregatedAuditUsage? usage = index.LookupAggregated(locatorKey, null);
+        Assert.NotNull(usage);
+        Assert.Equal(15000, usage!.Value.Views);
+        Assert.Equal(1, usage.Value.Creates);
+        Assert.Equal(12, usage.Value.Edits);
+        Assert.Equal(12000, usage.Value.UniqueUsers);
+    }
+
+    [Fact]
+    public async Task Audit_materialization_aggregates_over_500_locators_across_chunks_with_partial_status()
+    {
+        const int locatorCount = 550; // crosses 500-row keyset materialization batch boundary
+        using StoreCase data = new("classic-audit-550-locators");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/auditscale";
+        Guid siteId = Guid.NewGuid();
+        Guid webId = Guid.NewGuid();
+        string webKey = CollectionJson.WebKey(siteUrl, "/");
+        DateTime start = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        DateTime mid = new(2026, 1, 8, 0, 0, 0, DateTimeKind.Utc);
+        DateTime end = new(2026, 1, 15, 0, 0, 0, DateTimeKind.Utc);
+
+        ClassicCollectionScope scope = new(
+            [siteUrl],
+            [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "STS#0")], SourceReadState.Complete)],
+            true,
+            new ClassicCollectionOptions(false, false, true, false, 14, ""),
+            start,
+            end,
+            []);
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment", scope);
+        await CommitAsync(writer, assessmentId, "WebFacts", webKey,
+            new WebFacts(siteUrl, "/", "STS#0", siteId, webId, start, [], [], "SitePages/Home.aspx",
+                SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                SourceReadState.Complete));
+        await CommitAsync(writer, assessmentId, "FileInventory", webKey, new WebFileInventory(siteUrl, "/", [], []));
+        await CommitAsync(writer, assessmentId, "ListItemQueries", webKey,
+            new WebListItemQueries(siteUrl, "/", [], SourceReadState.Complete));
+        await CommitAsync(writer, assessmentId, "AuditChunk", "0",
+            new Core.ClassicPages.Contracts.Audit.ClassicPageAuditChunkSource(0, start, mid, "q0", "succeeded", null));
+        await CommitAsync(writer, assessmentId, "AuditChunk", "1",
+            new Core.ClassicPages.Contracts.Audit.ClassicPageAuditChunkSource(1, mid, end, "q1", "failed", "PartialTimeout"));
+
+        SnapshotInfo sealedInfo = await writer.SealAsync(default);
+        Guid analysisRunId = await StartClassicAnalysisAsync(data.Store, assessmentId, snapshotId);
+        IAnalysisResultWriter resultWriter = data.Store.ResultWriter(assessmentId, analysisRunId);
+        Guid[] auditChunkIds;
+        using (ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true))
+        {
+            auditChunkIds = await db.SourceObservations
+                .Where(x => x.SnapshotId == snapshotId && x.SourceIdentity.StartsWith("AuditChunk:"))
+                .Select(x => x.ObservationId)
+                .ToArrayAsync();
+        }
+        foreach (Guid id in sealedInfo.ObservationIds)
+            await resultWriter.WriteAsync(
+                new AnalysisResult(id, AnalysisOutcome.Analyzed, "ok", VersionedJson.From(new { kind = "Synthetic" })),
+                default);
+
+        // Build 550 locators split across 2 audit chunks, with first 50 locators overlapping across both chunks.
+        Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats[] chunk0 = Enumerable.Range(0, 300)
+            .Select(i => new Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(
+                $"{siteUrl}/SitePages/Page{i:D4}.aspx", 2, 1, 0, ["u1", "u2"]))
+            .ToArray();
+        Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats[] chunk1 = Enumerable.Range(0, 50)
+            .Select(i => new Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(
+                $"{siteUrl}/SitePages/Page{i:D4}.aspx", 3, 0, 1, ["u2", "u3"]))
+            .Concat(Enumerable.Range(300, locatorCount - 300)
+                .Select(i => new Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(
+                    $"{siteUrl}/SitePages/Page{i:D4}.aspx", 1, 0, 0, ["u1"])))
+            .ToArray();
+
+        static async IAsyncEnumerable<AnalysisReportRow> Stream(IEnumerable<AnalysisReportRow> items)
+        {
+            foreach (AnalysisReportRow item in items) yield return item;
+            await Task.CompletedTask;
+        }
+
+        AnalysisReportRow[] reportRows =
+        [
+            ClassicCompatibility.CreateWebReportRow(
+                webKey,
+                0,
+                new WebFacts(siteUrl, "/", "STS#0", siteId, webId, start, [], [], "SitePages/Home.aspx",
+                    SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null,
+                    SourceReadState.NotAttempted, SourceReadState.Complete),
+                [],
+                [],
+                [],
+                [],
+                null),
+            ClassicCompatibility.CreateAuditReportRow(0, chunk0),
+            ClassicCompatibility.CreateAuditReportRow(1, chunk1),
+            ClassicCompatibility.CreateScopeReportRow(scope, [], auditChunkIds),
+        ];
+
+        await data.Store.ReportWriter(assessmentId, analysisRunId).PublishStreamingAsync(Stream(reportRows), default);
+        await data.Store.FinishAnalysisAsync(assessmentId, analysisRunId);
+        await data.Store.MaterializeClassicAsync(assessmentId, analysisRunId, default);
+
+        using ScanContext check = data.Store.CreateContext(assessmentId, readOnly: true);
+        // 550 locator rows + 1 partial-status site sentinel row.
+        Assert.Equal(locatorCount + 1, await check.ClassicPageAuditUsages.CountAsync());
+        ClassicPageAuditUsage overlapped = await check.ClassicPageAuditUsages
+            .SingleAsync(x => x.PageUrl == "/sites/auditscale/SitePages/Page0000.aspx");
+        Assert.Equal(5, overlapped.AuditViewsCount);
+        Assert.Equal(1, overlapped.AuditCreatesCount);
+        Assert.Equal(1, overlapped.AuditEditsCount);
+        Assert.Equal(3, overlapped.AuditUniqueUsers);
+        Assert.Equal("partial", overlapped.QueryStatus);
+        Assert.Equal("PartialTimeout", overlapped.SkipReason);
+    }
+
     private static async Task<(Guid AssessmentId, Guid SnapshotId, Guid CollectionId)> CreateClassicSnapshotAsync(
         PipelineStore store)
     {

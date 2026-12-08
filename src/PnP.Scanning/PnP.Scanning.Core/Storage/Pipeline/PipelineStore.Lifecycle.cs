@@ -454,13 +454,6 @@ internal sealed partial class PipelineStore
             return Observation(row);
         }
 
-        public async Task<bool> HasCommittedObservationsAsync(CancellationToken cancellationToken)
-        {
-            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
-            return await db.SourceObservations.AsNoTracking()
-                .AnyAsync(x => x.SnapshotId == snapshotId, cancellationToken);
-        }
-
         public async Task<bool> ContainsIdentityAsync(string sourceIdentity, CancellationToken cancellationToken)
         {
             using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
@@ -514,9 +507,9 @@ internal sealed partial class PipelineStore
                     IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
                         .Where(x => x.SnapshotId == snapshotId);
                     if (afterIdentity != null)
-                        query = query.Where(x => string.Compare(x.SourceIdentity, afterIdentity) > 0);
+                        query = query.Where(x => string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), afterIdentity) > 0);
                     var rows = await query
-                        .OrderBy(x => x.SourceIdentity)
+                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
                         .Take(batchSize)
                         .Select(x => new
                         {

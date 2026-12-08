@@ -29,29 +29,46 @@ internal sealed record ClassicReportSource(
         new Dictionary<PageIdentity, ClassicPageMeasurements>();
 }
 
+/// <summary>Aggregated audit totals for one page locator pair computed in SQLite without materializing user hash arrays.</summary>
+internal readonly record struct AggregatedAuditUsage(int Views, int Creates, int Edits, int UniqueUsers);
+
 /// <summary>
 /// File-backed ephemeral SQLite index for audit statistics during streaming CSV export so memory stays O(1)
-/// regardless of how many audit locators exist in the tenant.
+/// even for highly accessed pages with tens of thousands of distinct user hashes.
 /// </summary>
 internal sealed class EphemeralAuditIndex : IAsyncDisposable
 {
     private readonly string path;
     private readonly SqliteConnection connection;
-    private readonly SqliteCommand lookupAgg;
-    private readonly SqliteCommand lookupUsers;
+    private readonly SqliteCommand lookupOneAgg;
+    private readonly SqliteCommand lookupOneUsers;
+    private readonly SqliteCommand lookupTwoAgg;
+    private readonly SqliteCommand lookupTwoUsers;
 
     private EphemeralAuditIndex(string path, SqliteConnection connection)
     {
         this.path = path;
         this.connection = connection;
 
-        lookupAgg = connection.CreateCommand();
-        lookupAgg.CommandText = "SELECT Views, Creates, Edits FROM AuditAgg WHERE LocatorKey = $k;";
-        lookupAgg.Parameters.Add("$k", SqliteType.Text);
+        lookupOneAgg = connection.CreateCommand();
+        lookupOneAgg.CommandText = "SELECT Views, Creates, Edits FROM AuditAgg WHERE LocatorKey = $k1;";
+        lookupOneAgg.Parameters.Add("$k1", SqliteType.Text);
 
-        lookupUsers = connection.CreateCommand();
-        lookupUsers.CommandText = "SELECT UserHash FROM AuditUsers WHERE LocatorKey = $k;";
-        lookupUsers.Parameters.Add("$k", SqliteType.Text);
+        lookupOneUsers = connection.CreateCommand();
+        lookupOneUsers.CommandText = "SELECT COUNT(*) FROM AuditUsers WHERE LocatorKey = $k1;";
+        lookupOneUsers.Parameters.Add("$k1", SqliteType.Text);
+
+        lookupTwoAgg = connection.CreateCommand();
+        lookupTwoAgg.CommandText =
+            "SELECT COUNT(*), COALESCE(SUM(Views), 0), COALESCE(SUM(Creates), 0), COALESCE(SUM(Edits), 0) " +
+            "FROM AuditAgg WHERE LocatorKey IN ($k1, $k2);";
+        lookupTwoAgg.Parameters.Add("$k1", SqliteType.Text);
+        lookupTwoAgg.Parameters.Add("$k2", SqliteType.Text);
+
+        lookupTwoUsers = connection.CreateCommand();
+        lookupTwoUsers.CommandText = "SELECT COUNT(DISTINCT UserHash) FROM AuditUsers WHERE LocatorKey IN ($k1, $k2);";
+        lookupTwoUsers.Parameters.Add("$k1", SqliteType.Text);
+        lookupTwoUsers.Parameters.Add("$k2", SqliteType.Text);
     }
 
     internal static async Task<EphemeralAuditIndex> BuildAsync(
@@ -148,28 +165,49 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         }
     }
 
-    internal IEnumerable<ClassicAuditPageStats> Lookup(string locatorKey)
+    /// <summary>Computes aggregated audit totals directly in SQLite without materializing user hash strings in memory.</summary>
+    internal AggregatedAuditUsage? LookupAggregated(string? firstKey, string? secondKey)
     {
-        lookupAgg.Parameters["$k"].Value = locatorKey;
-        using SqliteDataReader reader = lookupAgg.ExecuteReader();
-        if (!reader.Read()) return [];
-        int views = reader.GetInt32(0);
-        int creates = reader.GetInt32(1);
-        int edits = reader.GetInt32(2);
-        reader.Close();
+        if (firstKey == null && secondKey == null) return null;
+        if (firstKey == null || secondKey == null || string.Equals(firstKey, secondKey, StringComparison.Ordinal))
+        {
+            string key = firstKey ?? secondKey!;
+            lookupOneAgg.Parameters["$k1"].Value = key;
+            using SqliteDataReader reader = lookupOneAgg.ExecuteReader();
+            if (!reader.Read()) return null;
+            int views = reader.GetInt32(0);
+            int creates = reader.GetInt32(1);
+            int edits = reader.GetInt32(2);
+            reader.Close();
 
-        List<string> users = [];
-        lookupUsers.Parameters["$k"].Value = locatorKey;
-        using SqliteDataReader userReader = lookupUsers.ExecuteReader();
-        while (userReader.Read()) users.Add(userReader.GetString(0));
+            lookupOneUsers.Parameters["$k1"].Value = key;
+            int uniqueUsers = Convert.ToInt32(lookupOneUsers.ExecuteScalar());
+            return new AggregatedAuditUsage(views, creates, edits, uniqueUsers);
+        }
 
-        return [new ClassicAuditPageStats(locatorKey, views, creates, edits, users.ToArray())];
+        lookupTwoAgg.Parameters["$k1"].Value = firstKey;
+        lookupTwoAgg.Parameters["$k2"].Value = secondKey;
+        using (SqliteDataReader reader = lookupTwoAgg.ExecuteReader())
+        {
+            if (!reader.Read() || reader.GetInt32(0) == 0) return null;
+            int views = reader.GetInt32(1);
+            int creates = reader.GetInt32(2);
+            int edits = reader.GetInt32(3);
+            reader.Close();
+
+            lookupTwoUsers.Parameters["$k1"].Value = firstKey;
+            lookupTwoUsers.Parameters["$k2"].Value = secondKey;
+            int uniqueUsers = Convert.ToInt32(lookupTwoUsers.ExecuteScalar());
+            return new AggregatedAuditUsage(views, creates, edits, uniqueUsers);
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
-        lookupAgg.Dispose();
-        lookupUsers.Dispose();
+        lookupOneAgg.Dispose();
+        lookupOneUsers.Dispose();
+        lookupTwoAgg.Dispose();
+        lookupTwoUsers.Dispose();
         await connection.DisposeAsync();
         TryDelete(path);
     }
@@ -224,8 +262,8 @@ internal sealed class ClassicReportStream : IAsyncDisposable
     internal Guid SnapshotId { get; }
     internal ClassicCollectionScope Scope { get; }
     internal ClassicPageAuditChunkSource[] AuditChunks { get; }
-    internal Func<string, IEnumerable<ClassicAuditPageStats>>? AuditLookup =>
-        auditIndex == null ? null : auditIndex.Lookup;
+    internal Func<string?, string?, AggregatedAuditUsage?>? AuditLookup =>
+        auditIndex == null ? null : auditIndex.LookupAggregated;
 
     /// <summary>Streams verified per-Web publications ordered by SiteUrl and WebUrl.</summary>
     internal async IAsyncEnumerable<(string WebKey, ClassicCompatibilityWebPayload Payload)> StreamWebsAsync(
