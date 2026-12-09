@@ -371,56 +371,12 @@ namespace PnP.Scanning.Core.Services
 
                     #endregion
 
-                    // Failure-safe staging before publication: back up overwritten destination files so any
-                    // failure mid-publish (e.g. a locked CSV on Windows) rolls back to the previous generation.
-                    bool wroteUsageCsv = File.Exists(Path.Join(stagingPath, ClassicPageAuditUsageCsv));
-                    string backupPath = Path.Combine(exportPath, ".backup-" + Guid.NewGuid().ToString("N"));
-                    List<(string DestFile, string BackupFile)> replacedFiles = [];
-                    List<string> newlyCreatedFiles = [];
-                    try
-                    {
-                        Directory.CreateDirectory(backupPath);
-                        foreach (string stagedFile in Directory.EnumerateFiles(stagingPath))
-                        {
-                            string fileName = Path.GetFileName(stagedFile);
-                            string destFile = Path.Join(exportPath, fileName);
-                            if (File.Exists(destFile))
-                            {
-                                string backupFile = Path.Join(backupPath, fileName);
-                                File.Move(destFile, backupFile, overwrite: true);
-                                replacedFiles.Add((destFile, backupFile));
-                            }
-                            else
-                            {
-                                newlyCreatedFiles.Add(destFile);
-                            }
-
-                            File.Move(stagedFile, destFile, overwrite: true);
-                        }
-
-                        if (scan.CLIMode == Mode.Classic.ToString() && !wroteUsageCsv)
-                        {
-                            string staleUsage = Path.Join(exportPath, ClassicPageAuditUsageCsv);
-                            if (File.Exists(staleUsage))
-                            {
-                                string backupUsage = Path.Join(backupPath, ClassicPageAuditUsageCsv);
-                                File.Move(staleUsage, backupUsage, overwrite: true);
-                                replacedFiles.Add((staleUsage, backupUsage));
-                            }
-                        }
-                    }
-                    catch
-                    {
-                        foreach (string created in newlyCreatedFiles)
-                            try { if (File.Exists(created)) File.Delete(created); } catch { }
-                        foreach ((string destFile, string backupFile) in replacedFiles)
-                            try { if (File.Exists(backupFile)) File.Move(backupFile, destFile, overwrite: true); } catch { }
-                        throw;
-                    }
-                    finally
-                    {
-                        try { if (Directory.Exists(backupPath)) Directory.Delete(backupPath, recursive: true); } catch { }
-                    }
+                    // Failure-safe staging before publication: serialize per destination directory, back up overwritten
+                    // files before replacement, and preserve backups if rollback cannot restore every file.
+                    PublishStagedDirectory(
+                        stagingPath,
+                        exportPath,
+                        removeStaleUsageCsv: scan.CLIMode == Mode.Classic.ToString());
                 }
                 finally
                 {
@@ -439,9 +395,108 @@ namespace PnP.Scanning.Core.Services
             return exportPath;
         }
 
-        /// <summary>
-        /// Counts what the stored discovery evidence of an assessment says stayed incomplete.
-        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim>
+            ExportPublishLocks = new(StringComparer.OrdinalIgnoreCase);
+
+        internal static void PublishStagedDirectory(
+            string stagingPath,
+            string exportPath,
+            bool removeStaleUsageCsv,
+            Action<string, string> moveFile = null)
+        {
+            Action<string, string> move = moveFile ?? ((src, dst) => File.Move(src, dst, overwrite: true));
+            string canonicalExport = Path.GetFullPath(exportPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            SemaphoreSlim publishGate = ExportPublishLocks.GetOrAdd(canonicalExport, _ => new SemaphoreSlim(1, 1));
+            publishGate.Wait();
+            try
+            {
+                bool wroteUsageCsv = File.Exists(Path.Join(stagingPath, ClassicPageAuditUsageCsv));
+                string backupPath = Path.Combine(exportPath, ".backup-" + Guid.NewGuid().ToString("N"));
+                List<(string DestFile, string BackupFile)> replacedFiles = [];
+                List<string> newlyCreatedFiles = [];
+                bool publicationSucceeded = false;
+                bool rollbackSucceeded = false;
+                try
+                {
+                    Directory.CreateDirectory(backupPath);
+                    foreach (string stagedFile in Directory.EnumerateFiles(stagingPath))
+                    {
+                        string fileName = Path.GetFileName(stagedFile);
+                        string destFile = Path.Join(exportPath, fileName);
+                        if (File.Exists(destFile))
+                        {
+                            string backupFile = Path.Join(backupPath, fileName);
+                            move(destFile, backupFile);
+                            replacedFiles.Add((destFile, backupFile));
+                        }
+                        else
+                        {
+                            newlyCreatedFiles.Add(destFile);
+                        }
+
+                        move(stagedFile, destFile);
+                    }
+
+                    if (removeStaleUsageCsv && !wroteUsageCsv)
+                    {
+                        string staleUsage = Path.Join(exportPath, ClassicPageAuditUsageCsv);
+                        if (File.Exists(staleUsage))
+                        {
+                            string backupUsage = Path.Join(backupPath, ClassicPageAuditUsageCsv);
+                            move(staleUsage, backupUsage);
+                            replacedFiles.Add((staleUsage, backupUsage));
+                        }
+                    }
+
+                    publicationSucceeded = true;
+                }
+                catch (Exception publishError)
+                {
+                    List<string> unrestored = [];
+                    foreach (string created in newlyCreatedFiles)
+                    {
+                        try { if (File.Exists(created)) File.Delete(created); }
+                        catch { /* best-effort cleanup of newly written files */ }
+                    }
+
+                    foreach ((string destFile, string backupFile) in replacedFiles)
+                    {
+                        try
+                        {
+                            if (File.Exists(backupFile))
+                                move(backupFile, destFile);
+                        }
+                        catch
+                        {
+                            unrestored.Add(Path.GetFileName(destFile));
+                        }
+                    }
+
+                    rollbackSucceeded = unrestored.Count == 0;
+                    if (!rollbackSucceeded)
+                    {
+                        throw new IOException(
+                            $"Report export failed during publication and could not restore [{string.Join(", ", unrestored)}]. " +
+                            $"Unrestored backup files were preserved at '{backupPath}'.",
+                            publishError);
+                    }
+
+                    throw;
+                }
+                finally
+                {
+                    if (publicationSucceeded || rollbackSucceeded)
+                    {
+                        try { if (Directory.Exists(backupPath)) Directory.Delete(backupPath, recursive: true); }
+                        catch { }
+                    }
+                }
+            }
+            finally
+            {
+                publishGate.Release();
+            }
+        }
         internal async Task<IncompleteListings> CountIncompleteListingsAsync(Guid scanId)
         {
             using (var dbContext = await StorageManager.GetScanContextForDataExportAsync(scanId))

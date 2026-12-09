@@ -476,10 +476,10 @@ internal static class ClassicWebStreaming
         foreach (PhysicalFileFacts file in files.Values)
         {
             if (file.AspxEvidenceJson == null) continue;
-            string? aspxSourceJson = await ReadRequiredAspxSourceAsync(source, file, token);
+            byte[]? sourceBytes = await ReadRequiredAspxSourceBytesAsync(source, file, token);
             file.AspxEvidenceJson = PhysicalFileAnalysisRules.ParseAndStripOriginalBytes(
                 file.AspxEvidenceJson,
-                aspxSourceJson);
+                sourceBytes);
         }
 
         return files;
@@ -498,7 +498,7 @@ internal static class ClassicWebStreaming
         };
     }
 
-    private static async Task<string?> ReadRequiredAspxSourceAsync(
+    private static async Task<byte[]?> ReadRequiredAspxSourceBytesAsync(
         ObservationSource source,
         PhysicalFileFacts file,
         CancellationToken token)
@@ -509,15 +509,11 @@ internal static class ClassicWebStreaming
         if (aspxBytes != null)
         {
             string receiptJson = CollectionJson.Read<string>(aspxBytes);
-            if (requiresSource)
-            {
-                AspxPageEvidence? receipt = JsonSerializer.Deserialize<AspxPageEvidence>(receiptJson);
-                if (receipt is not { SourceReadState: "Available", OriginalBytes: not null })
-                    throw new SnapshotIntegrityException(
-                        $"AspxSource observation does not supply the claimed available ASPX source bytes ({identity}).");
-            }
-
-            return receiptJson;
+            AspxPageEvidence? receipt = JsonSerializer.Deserialize<AspxPageEvidence>(receiptJson);
+            if (requiresSource && receipt is not { SourceReadState: "Available", OriginalBytes: not null })
+                throw new SnapshotIntegrityException(
+                    $"AspxSource observation does not supply the claimed available ASPX source bytes ({identity}).");
+            return receipt?.OriginalBytes;
         }
 
         if (requiresSource)
@@ -650,10 +646,10 @@ internal static class ClassicWebStreaming
             foreach (PhysicalFileFacts file in files.Values)
             {
                 if (file.AspxEvidenceJson == null) continue;
-                string? aspxSourceJson = await ReadRequiredAspxSourceAsync(source, file, token);
+                byte[]? sourceBytes = await ReadRequiredAspxSourceBytesAsync(source, file, token);
                 file.AspxEvidenceJson = PhysicalFileAnalysisRules.ParseAndStripOriginalBytes(
                     file.AspxEvidenceJson,
-                    aspxSourceJson);
+                    sourceBytes);
             }
         }
         else if (expectedScope != null)
@@ -662,7 +658,7 @@ internal static class ClassicWebStreaming
             foreach (PhysicalFileFacts file in files.Values)
             {
                 if (file.AspxEvidenceJson != null && RequiresSeparateAspxSource(file.AspxEvidenceJson))
-                    _ = await ReadRequiredAspxSourceAsync(source, file, token);
+                    _ = await ReadRequiredAspxSourceBytesAsync(source, file, token);
             }
         }
 

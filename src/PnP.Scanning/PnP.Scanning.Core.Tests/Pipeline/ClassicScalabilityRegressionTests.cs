@@ -2074,6 +2074,72 @@ public sealed class ClassicScalabilityRegressionTests
         Assert.Equal(2, readBack.Count);
     }
 
+    [Fact]
+    public async Task PublishStagedDirectory_preserves_backup_when_rollback_cannot_restore_locked_file()
+    {
+        using StoreCase data = new("classic-staging-rollback-preserve");
+        string destDir = Path.Combine(data.DirectoryPath, "dest");
+        string stageDir = Path.Combine(data.DirectoryPath, "stage");
+        Directory.CreateDirectory(destDir);
+        Directory.CreateDirectory(stageDir);
+
+        string aDest = Path.Combine(destDir, "a.csv");
+        string zDest = Path.Combine(destDir, "z.csv");
+        await File.WriteAllTextAsync(aDest, "ORIGINAL_A");
+        await File.WriteAllTextAsync(zDest, "ORIGINAL_Z");
+        await File.WriteAllTextAsync(Path.Combine(stageDir, "a.csv"), "NEW_A");
+        await File.WriteAllTextAsync(Path.Combine(stageDir, "z.csv"), "NEW_Z");
+
+        // 1. Publication fails on z.csv, rollback succeeds -> a.csv & z.csv restored and backup cleaned up.
+        Assert.Throws<IOException>(() =>
+            ReportManager.PublishStagedDirectory(
+                stageDir,
+                destDir,
+                removeStaleUsageCsv: false,
+                moveFile: (src, dst) =>
+                {
+                    if (src.StartsWith(stageDir, StringComparison.OrdinalIgnoreCase) && dst == zDest)
+                        throw new IOException("Simulated publish failure on z.csv");
+                    File.Move(src, dst, overwrite: true);
+                }));
+        Assert.Equal("ORIGINAL_A", await File.ReadAllTextAsync(aDest));
+        Assert.Equal("ORIGINAL_Z", await File.ReadAllTextAsync(zDest));
+        Assert.Empty(Directory.GetDirectories(destDir, ".backup-*"));
+
+        // 2. Publication fails on z.csv AND rollback fails on a.csv -> backup directory preserved with ORIGINAL_A!
+        await File.WriteAllTextAsync(Path.Combine(stageDir, "a.csv"), "NEW_A_2");
+        await File.WriteAllTextAsync(Path.Combine(stageDir, "z.csv"), "NEW_Z_2");
+        IOException rollbackError = Assert.Throws<IOException>(() =>
+            ReportManager.PublishStagedDirectory(
+                stageDir,
+                destDir,
+                removeStaleUsageCsv: false,
+                moveFile: (src, dst) =>
+                {
+                    if (src.StartsWith(stageDir, StringComparison.OrdinalIgnoreCase) && dst == zDest)
+                        throw new IOException("Simulated publish failure on z.csv");
+                    if (src.Contains(".backup-", StringComparison.Ordinal) && dst == aDest)
+                        throw new IOException("Simulated rollback failure on a.csv");
+                    File.Move(src, dst, overwrite: true);
+                }));
+        Assert.Contains(".backup-", rollbackError.Message);
+        Assert.Contains("a.csv", rollbackError.Message);
+        string backupDir = Assert.Single(Directory.GetDirectories(destDir, ".backup-*"));
+        Assert.Equal("ORIGINAL_A", await File.ReadAllTextAsync(Path.Combine(backupDir, "a.csv")));
+        Directory.Delete(backupDir, recursive: true);
+
+        // 3. Clean publish succeeds and removes stale usage CSV + backup dir.
+        await File.WriteAllTextAsync(Path.Combine(stageDir, "a.csv"), "NEW_A_3");
+        await File.WriteAllTextAsync(Path.Combine(stageDir, "z.csv"), "NEW_Z_3");
+        string staleUsage = Path.Combine(destDir, "classicpageauditusage.csv");
+        await File.WriteAllTextAsync(staleUsage, "STALE_USAGE");
+        ReportManager.PublishStagedDirectory(stageDir, destDir, removeStaleUsageCsv: true);
+        Assert.Equal("NEW_A_3", await File.ReadAllTextAsync(aDest));
+        Assert.Equal("NEW_Z_3", await File.ReadAllTextAsync(zDest));
+        Assert.False(File.Exists(staleUsage));
+        Assert.Empty(Directory.GetDirectories(destDir, ".backup-*"));
+    }
+
     private static async Task<(Guid AssessmentId, Guid SnapshotId, Guid CollectionId)> CreateClassicSnapshotAsync(
         PipelineStore store)
     {

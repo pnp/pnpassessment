@@ -105,7 +105,8 @@ internal sealed partial class PipelineStore
         PhaseRunRow root,
         PhaseRunRow? collectionChild,
         CancellationToken token,
-        bool adoptLegacy = false) =>
+        bool adoptLegacy = false,
+        string? collectionOptionsJson = null) =>
         WriteAsync(
             snapshot.AssessmentId,
             async db =>
@@ -169,6 +170,18 @@ internal sealed partial class PipelineStore
                                 Type = property.GetProperty("Type").GetString(),
                                 Value = property.GetProperty("Value").GetString(),
                             });
+                if (collectionOptionsJson != null)
+                {
+                    db.Properties.Add(
+                        new Property
+                        {
+                            ScanId = assessment.ScanId,
+                            Name = CollectionOptionsProperty(root.RunId),
+                            Type = "System.String",
+                            Value = collectionOptionsJson,
+                        });
+                }
+
                 db.SourceSnapshots.Add(snapshot);
                 db.PhaseRuns.Add(root);
                 if (collectionChild != null) db.PhaseRuns.Add(collectionChild);
@@ -176,6 +189,19 @@ internal sealed partial class PipelineStore
             },
             token,
             create: true);
+
+    private static string CollectionOptionsProperty(Guid rootRunId) => $"PipelineCollectionOptions:{rootRunId:D}";
+
+    /// <summary>Reads saved collection options stored off the hot PhaseRuns progress row.</summary>
+    internal async Task<string?> ReadCollectionOptionsAsync(Guid assessmentId, Guid rootRunId, CancellationToken token)
+    {
+        string propName = CollectionOptionsProperty(rootRunId);
+        using ScanContext db = CreateContext(assessmentId, readOnly: true);
+        return await db.Properties.AsNoTracking()
+            .Where(x => x.ScanId == assessmentId && x.Name == propName)
+            .Select(x => x.Value)
+            .SingleOrDefaultAsync(token);
+    }
 
     /// <summary>
     /// Starts only the queued phase belonging to the selected root and updates assessment status.
@@ -238,7 +264,7 @@ internal sealed partial class PipelineStore
                     InputVersion = root.InputVersion,
                     SnapshotId = root.SnapshotId,
                     RuleVersion = root.RuleVersion,
-                    ParametersJson = settings.Serialize(),
+                    ParametersJson = (settings with { CollectionOptionsJson = null }).Serialize(),
                     TotalRecords = manifest.MemberCount,
                     CreatedAtUtc = DateTime.UtcNow,
                 };

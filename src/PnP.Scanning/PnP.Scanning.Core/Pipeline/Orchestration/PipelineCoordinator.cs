@@ -158,9 +158,12 @@ internal sealed class PipelineCoordinator(
                 analysisParameters);
             root.CurrentPhase = PhaseKind.Collection;
             root.RuleVersion = analyzer?.RuleVersion;
+            // Store CollectionOptionsJson in Properties (never updated by per-observation progress writes) so
+            // PhaseRuns.ParametersJson stays O(1) bytes even when --siteslist contains thousands of URLs.
+            string collectionOptionsJson = JsonFormatter.Default.Format(protectedOptions);
             root.ParametersJson = (PipelineRunSettings.Read(root) with
             {
-                AnalysisRunId = analysisId, CollectionOptionsJson = JsonFormatter.Default.Format(protectedOptions),
+                AnalysisRunId = analysisId, CollectionOptionsJson = null,
             }).Serialize();
             PhaseRunRow? child = null;
             if (analyzer != null)
@@ -233,7 +236,8 @@ internal sealed class PipelineCoordinator(
                 root,
                 child,
                 token,
-                adoptLegacy: existingAssessment.HasValue);
+                adoptLegacy: existingAssessment.HasValue,
+                collectionOptionsJson: collectionOptionsJson);
             await LaunchAsync(root);
             return Ticket(root);
         }
@@ -526,6 +530,7 @@ internal sealed class PipelineCoordinator(
                 await store.SetRunningAsync(root.AssessmentId, root.RunId, phase.RunId, token);
                 PipelineRunSettings? settings = PipelineRunSettings.Read(root);
                 string? savedOptions = settings.CollectionOptionsJson ??
+                                       await store.ReadCollectionOptionsAsync(root.AssessmentId, root.RunId, token) ??
                                        throw new InvalidDataException("Saved collection options are absent.");
                 StartRequest? options =
                     collectionEnvironment.Restore(JsonParser.Default.Parse<StartRequest>(savedOptions));

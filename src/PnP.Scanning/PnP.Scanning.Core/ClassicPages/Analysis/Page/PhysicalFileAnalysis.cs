@@ -67,16 +67,26 @@ internal static class PhysicalFileAnalysisRules
     /// </summary>
     internal static string ParseAndStripOriginalBytes(string evidenceJson, string? aspxSourceObservationJson = null)
     {
-        AspxPageEvidence evidence = JsonSerializer.Deserialize<AspxPageEvidence>(evidenceJson) ??
-                                    throw new InvalidDataException("ASPX evidence must be an object.");
-        byte[]? bytes = evidence.OriginalBytes;
-        if (bytes == null && aspxSourceObservationJson != null)
+        byte[]? sourceBytes = null;
+        if (aspxSourceObservationJson != null)
         {
             AspxPageEvidence? sourceEvidence =
                 JsonSerializer.Deserialize<AspxPageEvidence>(aspxSourceObservationJson);
-            bytes = sourceEvidence?.OriginalBytes;
+            sourceBytes = sourceEvidence?.OriginalBytes;
         }
 
+        return ParseAndStripOriginalBytes(evidenceJson, sourceBytes);
+    }
+
+    /// <summary>
+    /// Parses ASPX evidence using pre-validated raw bytes (avoiding double JSON/base64 decoding of large ASPX payloads)
+    /// and strips OriginalBytes from the returned JSON.
+    /// </summary>
+    internal static string ParseAndStripOriginalBytes(string evidenceJson, byte[]? resolvedOriginalBytes)
+    {
+        AspxPageEvidence evidence = JsonSerializer.Deserialize<AspxPageEvidence>(evidenceJson) ??
+                                    throw new InvalidDataException("ASPX evidence must be an object.");
+        byte[]? bytes = evidence.OriginalBytes ?? resolvedOriginalBytes;
         if (bytes == null) return evidenceJson;
         AspxSourceFacts parsed = AspxSourceParser.Parse(bytes);
         AspxPageEvidence compact = evidence with

@@ -24,8 +24,14 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
     /// </summary>
     internal sealed record ViewRegistration(Guid ListId, bool Hidden);
 
+    private sealed class PathSegmentNode
+    {
+        internal Dictionary<string, PathSegmentNode>? Children;
+        internal ListContext? Owner;
+    }
+
     private readonly Dictionary<Guid, ListContext> lists = [];
-    private readonly Dictionary<string, ListContext> listsByRoot = new(StringComparer.OrdinalIgnoreCase);
+    private readonly PathSegmentNode listRootTrie = new();
     private readonly Dictionary<string, System.Collections.Generic.List<ViewRegistration>> views =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> forms = new(StringComparer.OrdinalIgnoreCase);
@@ -62,10 +68,7 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
                 ListContext ctx = new(list.Id, list.BaseTemplate, list.IsCatalog, list.RootFolder.ServerRelativeUrl);
                 lists.Add(list.Id, ctx);
                 if (ctx.Root != null)
-                {
-                    string normalizedRoot = ctx.Root.TrimEnd('/');
-                    listsByRoot.TryAdd(normalizedRoot, ctx);
-                }
+                    IndexListRoot(ctx);
                 Add(forms, list.DefaultDisplayFormUrl);
                 Add(forms, list.DefaultEditFormUrl);
                 Add(forms, list.DefaultNewFormUrl);
@@ -302,21 +305,49 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
     /// Captures independent native role evidence for one physical file, and its bounded original source bytes unless
     /// the file is a registered list view or list form.
     /// </summary>
-    private ListContext? FindOwnerByPathPrefix(string serverRelativeUrl)
+    private void IndexListRoot(ListContext ctx)
     {
-        if (listsByRoot.Count == 0) return null;
-        string trimmed = serverRelativeUrl.TrimEnd('/');
-        if (trimmed.Length > 0 && listsByRoot.TryGetValue(trimmed, out ListContext? exact))
-            return exact;
-        int pos = trimmed.LastIndexOf('/');
-        while (pos > 0)
+        ReadOnlySpan<char> path = ctx.Root.AsSpan().TrimEnd('/');
+        if (path.Length > 0 && path[0] == '/') path = path[1..];
+        PathSegmentNode current = listRootTrie;
+        while (!path.IsEmpty)
         {
-            if (listsByRoot.TryGetValue(trimmed[..pos], out ListContext? ancestor))
-                return ancestor;
-            pos = trimmed.LastIndexOf('/', pos - 1);
+            int slash = path.IndexOf('/');
+            ReadOnlySpan<char> segment = slash < 0 ? path : path[..slash];
+            path = slash < 0 ? ReadOnlySpan<char>.Empty : path[(slash + 1)..];
+            current.Children ??= new Dictionary<string, PathSegmentNode>(StringComparer.OrdinalIgnoreCase);
+            string key = segment.ToString();
+            if (!current.Children.TryGetValue(key, out PathSegmentNode? next))
+            {
+                next = new PathSegmentNode();
+                current.Children.Add(key, next);
+            }
+
+            current = next;
         }
 
-        return listsByRoot.GetValueOrDefault(string.Empty);
+        current.Owner ??= ctx;
+    }
+
+    private ListContext? FindOwnerByPathPrefix(string serverRelativeUrl)
+    {
+        PathSegmentNode current = listRootTrie;
+        ListContext? deepest = current.Owner;
+        ReadOnlySpan<char> path = serverRelativeUrl.AsSpan().TrimEnd('/');
+        if (path.Length > 0 && path[0] == '/') path = path[1..];
+        while (!path.IsEmpty && current.Children != null)
+        {
+            int slash = path.IndexOf('/');
+            ReadOnlySpan<char> segment = slash < 0 ? path : path[..slash];
+            path = slash < 0 ? ReadOnlySpan<char>.Empty : path[(slash + 1)..];
+            if (!current.Children.TryGetValue(segment.ToString(), out PathSegmentNode? next))
+                break;
+            current = next;
+            if (current.Owner != null)
+                deepest = current.Owner;
+        }
+
+        return deepest;
     }
 
     internal async Task<string> ReadAsync(PhysicalFileFacts file, CancellationToken token)

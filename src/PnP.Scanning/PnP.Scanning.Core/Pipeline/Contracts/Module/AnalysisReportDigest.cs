@@ -22,17 +22,26 @@ internal static class AnalysisReportDigest
             if (ReferenceEquals(x, y)) return 0;
             if (x == null) return -1;
             if (y == null) return 1;
-            // Fast path for identical prefix; compare first differing scalar in UTF-8 order (code point order,
-            // since UTF-8 preserves Unicode code-point order whereas UTF-16 puts U+E000..U+FFFF above U+10000..U+10FFFF).
+            // Zero-allocation UTF-8 byte order comparison: UTF-8 preserves Unicode scalar value order,
+            // so comparing the first differing Unicode scalar matches SQLite BINARY collation identically.
             int minLen = Math.Min(x.Length, y.Length);
             int i = 0;
             while (i < minLen && x[i] == y[i]) i++;
             if (i == minLen) return x.Length.CompareTo(y.Length);
-            // If either side differs inside/at a surrogate pair, decode UTF-8 bytes from the divergence point.
+
             int start = i > 0 && char.IsHighSurrogate(x[i - 1]) ? i - 1 : i;
-            byte[] bx = Encoding.UTF8.GetBytes(x.AsSpan(start).ToString());
-            byte[] by = Encoding.UTF8.GetBytes(y.AsSpan(start).ToString());
-            return bx.AsSpan().SequenceCompareTo(by.AsSpan());
+            int sx = ScalarAt(x, start);
+            int sy = ScalarAt(y, start);
+            return sx.CompareTo(sy);
+        }
+
+        private static int ScalarAt(string s, int index)
+        {
+            char c = s[index];
+            if (char.IsHighSurrogate(c) && index + 1 < s.Length && char.IsLowSurrogate(s[index + 1]))
+                return char.ConvertToUtf32(c, s[index + 1]);
+            // Unpaired surrogate encodes as U+FFFD in UTF-8; fall back to code unit.
+            return c;
         }
     }
 
