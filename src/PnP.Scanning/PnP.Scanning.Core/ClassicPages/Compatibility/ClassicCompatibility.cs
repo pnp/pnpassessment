@@ -294,8 +294,8 @@ internal static class ClassicCompatibility
     }
 
     /// <summary>
-    /// Running O(1)-RAM accumulator producing the exact same <see cref="ClassicSiteSummary"/> totals as
-    /// <see cref="BuildSite"/> without retaining a list of all Web summaries for a site.
+    /// Running accumulator (O(1) scalar totals + O(distinct templates + remediation codes) per site) producing the
+    /// exact same <see cref="ClassicSiteSummary"/> totals as <see cref="BuildSite"/> without retaining all Web summaries.
     /// </summary>
     internal sealed class SiteSummaryAccumulator
     {

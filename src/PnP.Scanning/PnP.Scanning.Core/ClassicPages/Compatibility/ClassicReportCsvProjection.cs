@@ -198,7 +198,7 @@ internal static class ClassicReportCsvProjection
         {
             while (hasExtraPub &&
                    (upToSiteUrlExclusive == null ||
-                    string.CompareOrdinal(extraPubCursor.Current.SiteUrl, upToSiteUrlExclusive) < 0))
+                    AnalysisReportDigest.Utf8Ordinal.Compare(extraPubCursor.Current.SiteUrl, upToSiteUrlExclusive) < 0))
             {
                 ClassicPublishingSiteSummary extraPub = extraPubCursor.Current;
                 extraPub.NumberOfPages = 0;

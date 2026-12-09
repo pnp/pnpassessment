@@ -319,8 +319,8 @@ internal sealed class ClassicReportStream : IAsyncDisposable
                 .ToDictionary(c => CollectionJson.WebKey(c.SiteUrl, c.WebUrl), StringComparer.Ordinal);
 
             foreach (WebFacts web in legacyV1Payload.Webs
-                         .OrderBy(w => w.SiteUrl, StringComparer.Ordinal)
-                         .ThenBy(w => w.WebUrl, StringComparer.Ordinal))
+                         .OrderBy(w => w.SiteUrl, AnalysisReportDigest.Utf8Ordinal)
+                         .ThenBy(w => w.WebUrl, AnalysisReportDigest.Utf8Ordinal))
             {
                 token.ThrowIfCancellationRequested();
                 string key = CollectionJson.WebKey(web.SiteUrl, web.WebUrl);

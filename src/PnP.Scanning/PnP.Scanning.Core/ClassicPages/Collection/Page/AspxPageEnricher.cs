@@ -25,6 +25,7 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
     internal sealed record ViewRegistration(Guid ListId, bool Hidden);
 
     private readonly Dictionary<Guid, ListContext> lists = [];
+    private readonly Dictionary<string, ListContext> listsByRoot = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, System.Collections.Generic.List<ViewRegistration>> views =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> forms = new(StringComparer.OrdinalIgnoreCase);
@@ -58,7 +59,13 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
             rolesComplete = true;
             foreach (Microsoft.SharePoint.Client.List? list in csom.Web.Lists)
             {
-                lists.Add(list.Id, new(list.Id, list.BaseTemplate, list.IsCatalog, list.RootFolder.ServerRelativeUrl));
+                ListContext ctx = new(list.Id, list.BaseTemplate, list.IsCatalog, list.RootFolder.ServerRelativeUrl);
+                lists.Add(list.Id, ctx);
+                if (ctx.Root != null)
+                {
+                    string normalizedRoot = ctx.Root.TrimEnd('/');
+                    listsByRoot.TryAdd(normalizedRoot, ctx);
+                }
                 Add(forms, list.DefaultDisplayFormUrl);
                 Add(forms, list.DefaultEditFormUrl);
                 Add(forms, list.DefaultNewFormUrl);
@@ -295,15 +302,30 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
     /// Captures independent native role evidence for one physical file, and its bounded original source bytes unless
     /// the file is a registered list view or list form.
     /// </summary>
+    private ListContext? FindOwnerByPathPrefix(string serverRelativeUrl)
+    {
+        if (listsByRoot.Count == 0) return null;
+        string trimmed = serverRelativeUrl.TrimEnd('/');
+        if (trimmed.Length > 0 && listsByRoot.TryGetValue(trimmed, out ListContext? exact))
+            return exact;
+        int pos = trimmed.LastIndexOf('/');
+        while (pos > 0)
+        {
+            if (listsByRoot.TryGetValue(trimmed[..pos], out ListContext? ancestor))
+                return ancestor;
+            pos = trimmed.LastIndexOf('/', pos - 1);
+        }
+
+        return listsByRoot.GetValueOrDefault(string.Empty);
+    }
+
     internal async Task<string> ReadAsync(PhysicalFileFacts file, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         ListContext? owner = null;
         if (file.ListId is { } id) lists.TryGetValue(id, out owner);
         if (owner == null && file.ServerRelativeUrl != null)
-            owner = lists.Values.Where(l => SharePointAspxUrlPolicy.IsPathWithinRoot(file.ServerRelativeUrl, l.Root))
-                .OrderByDescending(l => l.Root.Length)
-                .FirstOrDefault();
+            owner = FindOwnerByPathPrefix(file.ServerRelativeUrl);
         string? normalized = urls.TryNormalizeDecodedPhysicalPath(file.ServerRelativeUrl, out string? path)
             ? path
             : null;

@@ -1198,70 +1198,103 @@ namespace PnP.Scanning.Core.Storage
             Log.Information("ComputeAndStoreWebPageRollupsAsync succeeded");
         }
 
-        // T9: build the scan-wide unique web part inventory in O(1) RAM by keyset-streaming bounded batches of
-        // distinct WebPartType values and flushing each batch after closing its reader.
+        // T9: build the scan-wide unique web part inventory in a single O(P) scan of ClassicPageWebParts
+        // backed by a 2 MB-capped ephemeral file-backed SQLite deduplication table (O(1) RAM, zero O(P x T) rescan).
         internal static async Task PopulateWebPartUniqueAsync(
             ScanContext dbContext,
             Guid scanId,
             WebPartMappingManager mappingManager)
         {
-            const int typeBatchSize = 50;
-            string afterType = null;
-            while (true)
+            string tempPath = Path.Combine(Path.GetTempPath(), $"pnp-wp-uniq-{Guid.NewGuid():N}.db");
+            try
             {
-                IQueryable<string> typeQuery = dbContext.ClassicPageWebParts.AsNoTracking()
-                    .Where(wp => wp.ScanId == scanId)
-                    .Select(wp => wp.WebPartType);
-                if (afterType != null)
+                using Microsoft.Data.Sqlite.SqliteConnection scratch = new(
+                    new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                    {
+                        DataSource = tempPath,
+                        Pooling = false,
+                    }.ToString());
+                await scratch.OpenAsync();
+                using (var setup = scratch.CreateCommand())
                 {
-                    string cursor = afterType;
-                    typeQuery = typeQuery.Where(t => string.Compare(EF.Functions.Collate(t, "BINARY"), cursor) > 0);
+                    setup.CommandText =
+                        """
+                        PRAGMA journal_mode = OFF;
+                        PRAGMA synchronous = OFF;
+                        PRAGMA cache_size = -2000;
+                        CREATE TABLE Seen (
+                            WebPartType TEXT NOT NULL,
+                            SiteUrl TEXT NOT NULL,
+                            WebUrl TEXT NOT NULL,
+                            PageUrl TEXT NOT NULL,
+                            PRIMARY KEY (WebPartType, SiteUrl, WebUrl, PageUrl)
+                        ) WITHOUT ROWID;
+                        """;
+                    await setup.ExecuteNonQueryAsync();
                 }
 
-                List<string> types = await typeQuery
-                    .Distinct()
-                    .OrderBy(t => EF.Functions.Collate(t, "BINARY"))
-                    .Take(typeBatchSize)
-                    .ToListAsync();
-                if (types.Count == 0) break;
-
-                foreach (string type in types)
+                using (var tx = scratch.BeginTransaction())
+                using (var insert = scratch.CreateCommand())
                 {
-                    string prevSite = null;
-                    string prevWeb = null;
-                    string prevPage = null;
-                    int distinctPages = 0;
+                    insert.Transaction = tx;
+                    insert.CommandText =
+                        "INSERT OR IGNORE INTO Seen (WebPartType, SiteUrl, WebUrl, PageUrl) VALUES ($t, $s, $w, $p);";
+                    var pType = insert.Parameters.Add("$t", Microsoft.Data.Sqlite.SqliteType.Text);
+                    var pSite = insert.Parameters.Add("$s", Microsoft.Data.Sqlite.SqliteType.Text);
+                    var pWeb = insert.Parameters.Add("$w", Microsoft.Data.Sqlite.SqliteType.Text);
+                    var pPage = insert.Parameters.Add("$p", Microsoft.Data.Sqlite.SqliteType.Text);
+
                     await foreach (var wp in dbContext.ClassicPageWebParts.AsNoTracking()
-                                       .Where(w => w.ScanId == scanId && w.WebPartType == type)
-                                       .OrderBy(w => w.SiteUrl)
-                                       .ThenBy(w => w.WebUrl)
-                                       .ThenBy(w => w.PageUrl)
-                                       .Select(w => new { w.SiteUrl, w.WebUrl, w.PageUrl })
+                                       .Where(wp => wp.ScanId == scanId)
+                                       .Select(wp => new { wp.WebPartType, wp.SiteUrl, wp.WebUrl, wp.PageUrl })
                                        .AsAsyncEnumerable())
                     {
-                        if (prevSite != wp.SiteUrl || prevWeb != wp.WebUrl || prevPage != wp.PageUrl)
+                        pType.Value = wp.WebPartType ?? "";
+                        pSite.Value = wp.SiteUrl ?? "";
+                        pWeb.Value = wp.WebUrl ?? "";
+                        pPage.Value = wp.PageUrl ?? "";
+                        insert.ExecuteNonQuery();
+                    }
+
+                    tx.Commit();
+                }
+
+                // Stream aggregated counts from the scratch DB (separate connection from dbContext, so SaveChangesAsync is safe).
+                using (var query = scratch.CreateCommand())
+                {
+                    query.CommandText =
+                        "SELECT WebPartType, COUNT(*) FROM Seen GROUP BY WebPartType ORDER BY WebPartType;";
+                    using var reader = await query.ExecuteReaderAsync();
+                    int buffered = 0;
+                    while (await reader.ReadAsync())
+                    {
+                        string type = reader.GetString(0);
+                        int pageCount = reader.GetInt32(1);
+                        dbContext.ClassicWebPartUniques.Add(new ClassicWebPartUnique
                         {
-                            prevSite = wp.SiteUrl;
-                            prevWeb = wp.WebUrl;
-                            prevPage = wp.PageUrl;
-                            distinctPages++;
+                            ScanId = scanId,
+                            WebPartType = type,
+                            InMappingFile = mappingManager.InMappingFile(type),
+                            PageCount = pageCount,
+                        });
+                        if (++buffered >= 200)
+                        {
+                            await dbContext.SaveChangesAsync();
+                            dbContext.ChangeTracker.Clear();
+                            buffered = 0;
                         }
                     }
 
-                    dbContext.ClassicWebPartUniques.Add(new ClassicWebPartUnique
+                    if (buffered > 0)
                     {
-                        ScanId = scanId,
-                        WebPartType = type,
-                        InMappingFile = mappingManager.InMappingFile(type),
-                        PageCount = distinctPages,
-                    });
+                        await dbContext.SaveChangesAsync();
+                        dbContext.ChangeTracker.Clear();
+                    }
                 }
-
-                await dbContext.SaveChangesAsync();
-                dbContext.ChangeTracker.Clear();
-
-                afterType = types[^1];
-                if (types.Count < typeBatchSize) break;
+            }
+            finally
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
             }
 
             Log.Information("PopulateWebPartUniqueAsync succeeded");
@@ -1305,7 +1338,9 @@ namespace PnP.Scanning.Core.Storage
                             WebCount = g.Count(),
                             PageCount = g.Sum(w => w.ClassicPublishingPages),
                         })
-                        .SingleAsync();
+                        .SingleOrDefaultAsync();
+                    int webCount = totals?.WebCount ?? 0;
+                    int pageCount = totals?.PageCount ?? 0;
 
                     // Join against publishing webs directly in SQLite so we never hold a site's Web URLs in RAM.
                     IQueryable<ClassicExtensibility> pubExt =
@@ -1347,8 +1382,8 @@ namespace PnP.Scanning.Core.Storage
                     {
                         ScanId = scanId,
                         SiteUrl = siteUrl,
-                        NumberOfWebs = totals.WebCount,
-                        NumberOfPages = totals.PageCount,
+                        NumberOfWebs = webCount,
+                        NumberOfPages = pageCount,
                         UsedSiteMasterPages = siteMasters.Count > 0 ? string.Join(",", siteMasters) : null,
                         UsedSystemMasterPages = systemMasters.Count > 0 ? string.Join(",", systemMasters) : null,
                         UsedPageLayouts = layouts.Count > 0 ? string.Join(",", layouts) : null,

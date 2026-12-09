@@ -505,9 +505,22 @@ internal static class ClassicWebStreaming
     {
         string identity = "AspxSource:" + file.SiteCollectionId.ToString("D") + "|" + file.FileUniqueId.ToString("D");
         byte[]? aspxBytes = await source.TryReadIdentityAsync(identity, token);
+        bool requiresSource = file.AspxEvidenceJson != null && RequiresSeparateAspxSource(file.AspxEvidenceJson);
         if (aspxBytes != null)
-            return CollectionJson.Read<string>(aspxBytes);
-        if (file.AspxEvidenceJson != null && RequiresSeparateAspxSource(file.AspxEvidenceJson))
+        {
+            string receiptJson = CollectionJson.Read<string>(aspxBytes);
+            if (requiresSource)
+            {
+                AspxPageEvidence? receipt = JsonSerializer.Deserialize<AspxPageEvidence>(receiptJson);
+                if (receipt is not { SourceReadState: "Available", OriginalBytes: not null })
+                    throw new SnapshotIntegrityException(
+                        $"AspxSource observation does not supply the claimed available ASPX source bytes ({identity}).");
+            }
+
+            return receiptJson;
+        }
+
+        if (requiresSource)
             throw new SnapshotIntegrityException(
                 $"Missing AspxSource observation for available ASPX file evidence ({identity}).");
         return null;

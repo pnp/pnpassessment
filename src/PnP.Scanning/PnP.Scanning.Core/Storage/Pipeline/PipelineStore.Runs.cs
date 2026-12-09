@@ -197,9 +197,13 @@ internal sealed partial class PipelineStore
         SourceSnapshotRow? snapshot =
             await db.SourceSnapshots.AsNoTracking().SingleAsync(x => x.SnapshotId == run.SnapshotId, token);
         StreamedManifest manifest = await ValidateSnapshotAsync(db, snapshot, token, collectFingerprints);
-        PinnedManifest? pinned = new PinnedManifest(manifest, snapshot.SealedAtUtc!.Value);
+        PinnedManifest pinned = new PinnedManifest(manifest, snapshot.SealedAtUtc!.Value);
         if (pinned.Digest != run.ManifestDigest || run.ModuleKey != snapshot.ModuleKey)
+        {
+            pinned.Dispose();
             throw new SnapshotIntegrityException("The analysis run's pinned input differs from its selected snapshot.");
+        }
+
         return pinned;
     }
 

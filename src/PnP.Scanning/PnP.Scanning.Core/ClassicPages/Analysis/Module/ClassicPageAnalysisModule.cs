@@ -214,13 +214,13 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
 
         foreach (DiscoveryEvidence row in scopeDiscoveries.Values) coverage.Add(row);
 
-        // Stream Webs in deterministic SiteUrl -> WebUrl order.
+        // Stream Webs in deterministic SiteUrl -> WebUrl UTF-8 binary order matching SQLite ORDER BY SiteUrl.
         string[] orderedWebKeys = scope.SiteCollections
             .SelectMany(site => site.Webs)
             .Select(web => (Site: web.SiteCollectionUrl, Web: web.WebUrl,
                 Key: CollectionJson.WebKey(web.SiteCollectionUrl, web.WebUrl)))
-            .OrderBy(item => item.Site, StringComparer.Ordinal)
-            .ThenBy(item => item.Web, StringComparer.Ordinal)
+            .OrderBy(item => item.Site, AnalysisReportDigest.Utf8Ordinal)
+            .ThenBy(item => item.Web, AnalysisReportDigest.Utf8Ordinal)
             .Select(item => item.Key)
             .ToArray();
 

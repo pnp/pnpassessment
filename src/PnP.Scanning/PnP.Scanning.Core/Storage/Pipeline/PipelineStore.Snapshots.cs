@@ -244,8 +244,12 @@ internal sealed partial class PipelineStore
         StreamedManifest actual = await StreamManifestAsync(db, snapshot, collectFingerprints, token);
         if (actual.ManifestJson != snapshot.ManifestJson || actual.MemberIdsJson != snapshot.MemberIdsJson ||
             actual.ManifestDigest != snapshot.ManifestDigest)
+        {
+            actual.Dispose();
             throw new SnapshotIntegrityException(
                 "Snapshot membership or source evidence differs from its sealed manifest.");
+        }
+
         return actual;
     }
 

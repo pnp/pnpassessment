@@ -1875,6 +1875,205 @@ public sealed class ClassicScalabilityRegressionTests
             ClassicWebStreaming.ValidateAsync(source, assessmentId, default));
     }
 
+    [Fact]
+    public async Task TelemetryManager_native_two_arg_overload_runs_against_migrated_db_with_exact_metrics()
+    {
+        using StoreCase data = new("classic-telemetry-migrated-db");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/telemetry";
+        Guid siteId = Guid.NewGuid();
+        Guid webId = Guid.NewGuid();
+        Guid fileId = Guid.NewGuid();
+        string webKey = CollectionJson.WebKey(siteUrl, "/");
+
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment",
+            new ClassicCollectionScope(
+                [siteUrl],
+                [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "STS#0")], SourceReadState.Complete)],
+                true,
+                new ClassicCollectionOptions(false, true, true, false, 14, ""),
+                DateTime.UnixEpoch,
+                DateTime.UnixEpoch,
+                []));
+        await CommitAsync(writer, assessmentId, "WebFacts", webKey,
+            new WebFacts(siteUrl, "/", "STS#0", siteId, webId, DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+                SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                SourceReadState.Complete));
+        await CommitAsync(writer, assessmentId, "FileInventory", webKey, new WebFileInventory(siteUrl, "/", [], []));
+        await CommitAsync(writer, assessmentId, "ListItemQueries", webKey,
+            new WebListItemQueries(siteUrl, "/", [], SourceReadState.Complete));
+        await writer.SealAsync(default);
+
+        using (ScanContext seed = data.Store.CreateContext(assessmentId))
+        {
+            seed.SPFiles.Add(new SPFile
+            {
+                ScanId = assessmentId,
+                SiteCollectionId = siteId,
+                WebId = webId,
+                FileUniqueId = fileId,
+                SiteUrl = siteUrl,
+                WebUrl = "/",
+                FileName = "Wiki.aspx",
+                ServerRelativeUrl = "/sites/telemetry/SitePages/Wiki.aspx",
+                FileReadState = "Complete",
+                ItemMetadataReadState = "Complete",
+                NoExecuteReadState = "Complete",
+                NoExecuteRaw = "false",
+                CoverageState = "Observed",
+                FirstObservedAtUtc = DateTime.UnixEpoch,
+                ObservedAtUtc = DateTime.UnixEpoch,
+                AspxEvidenceJson = JsonSerializer.Serialize(new AspxPageEvidence(
+                    "Available",
+                    "sha",
+                    "Microsoft.SharePoint.WebPartPages.WikiEditPage",
+                    "Parsed",
+                    null,
+                    null,
+                    101,
+                    false,
+                    false,
+                    false,
+                    "Complete",
+                    DateTime.UnixEpoch,
+                    null)),
+            });
+            seed.ClassicPages.Add(new ClassicPage
+            {
+                ScanId = assessmentId,
+                SiteCollectionId = siteId,
+                WebId = webId,
+                FileUniqueId = fileId,
+                SiteUrl = siteUrl,
+                WebUrl = "/",
+                PageUrl = "/sites/telemetry/SitePages/Wiki.aspx",
+                PageName = "Wiki.aspx",
+                PageType = ClassicPageRules.WikiPage,
+                WebPartCount = 1,
+                MappingPercentage = 100,
+            });
+            seed.ClassicPageWebParts.Add(new ClassicPageWebPart
+            {
+                ScanId = assessmentId,
+                SiteUrl = siteUrl,
+                WebUrl = "/",
+                PageUrl = "/sites/telemetry/SitePages/Wiki.aspx",
+                WebPartIndex = 0,
+                WebPartType = "Contoso.CustomPart",
+            });
+            seed.ClassicWebPartUniques.Add(new ClassicWebPartUnique
+            {
+                ScanId = assessmentId,
+                WebPartType = "Contoso.CustomPart",
+                InMappingFile = false,
+                PageCount = 1,
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        using ScanContext readDb = data.Store.CreateContext(assessmentId, readOnly: true);
+        Dictionary<string, double> metrics = new(StringComparer.Ordinal);
+        TelemetryManager.BuildClassicMetrics(readDb, metrics);
+
+        Assert.Equal(1, metrics["ClassicPageCount"]);
+        Assert.Equal(1, metrics["ClassicPageWikiCount"]);
+        Assert.Equal(1, metrics["ClassicPageWebPartCount"]);
+        Assert.Equal(1, metrics["ClassicPageUniqueWebPartTypeCount"]);
+        Assert.Equal(1, metrics["ClassicAspxFileCount"]);
+        Assert.Equal(1, metrics["ClassicAspxHandlerWikiEditPageCount"]);
+    }
+
+    [Fact]
+    public async Task Byte_less_failed_aspx_source_receipt_fails_validation()
+    {
+        using StoreCase data = new("classic-byteless-aspx-source");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/bytelessaspx";
+        Guid siteId = Guid.NewGuid();
+        Guid webId = Guid.NewGuid();
+        Guid fileId = Guid.NewGuid();
+        string webKey = CollectionJson.WebKey(siteUrl, "/");
+
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment",
+            new ClassicCollectionScope(
+                [siteUrl],
+                [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "STS#0")], SourceReadState.Complete)],
+                true,
+                new ClassicCollectionOptions(false, true, true, true, 14, ""),
+                DateTime.UnixEpoch,
+                DateTime.UnixEpoch,
+                []));
+        await CommitAsync(writer, assessmentId, "WebFacts", webKey,
+            new WebFacts(siteUrl, "/", "STS#0", siteId, webId, DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+                SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                SourceReadState.Complete));
+
+        PhysicalFileFacts claimedAvailable = new()
+        {
+            ScanId = assessmentId,
+            SiteCollectionId = siteId,
+            WebId = webId,
+            FileUniqueId = fileId,
+            SiteUrl = siteUrl,
+            WebUrl = "/",
+            FileName = "BadReceipt.aspx",
+            ServerRelativeUrl = "/sites/bytelessaspx/SitePages/BadReceipt.aspx",
+            FileReadState = "Complete",
+            ItemMetadataReadState = "NotRequested",
+            NoExecuteReadState = "NotRequested",
+            CoverageState = "Observed",
+            FirstObservedAtUtc = DateTime.UnixEpoch,
+            ObservedAtUtc = DateTime.UnixEpoch,
+            AspxEvidenceJson = JsonSerializer.Serialize(new AspxPageEvidence(
+                "Available", null, null, "PendingAnalysis", null, null, 101, false, false, false, "Complete",
+                DateTime.UnixEpoch, null)),
+        };
+
+        // Commit a receipt at the exact AspxSource identity, but with Failed / null OriginalBytes.
+        string failedReceiptJson = JsonSerializer.Serialize(new AspxPageEvidence(
+            "Failed", null, null, "Unresolved", null, "500", 101, false, false, false, "Complete",
+            DateTime.UnixEpoch, null));
+        await CommitAsync(writer, assessmentId, "AspxSource", $"{siteId:D}|{fileId:D}", failedReceiptJson);
+        await CommitAsync(writer, assessmentId, "FileInventory", webKey,
+            new WebFileInventory(siteUrl, "/", [], [claimedAvailable]));
+        await CommitAsync(writer, assessmentId, "ListItemQueries", webKey,
+            new WebListItemQueries(siteUrl, "/", [], SourceReadState.Complete));
+        await writer.SealAsync(default);
+
+        ClassicWebStreaming.ObservationSource source =
+            ClassicWebStreaming.ObservationSource.FromSnapshot(data.Store.SnapshotReader(assessmentId, snapshotId));
+        await Assert.ThrowsAsync<SnapshotIntegrityException>(() =>
+            ClassicWebStreaming.ValidateAsync(source, assessmentId, default));
+    }
+
+    [Fact]
+    public async Task Non_streaming_report_publish_and_readback_agree_on_unicode_supplementary_plane_keys()
+    {
+        using StoreCase data = new("classic-utf8-report-digest");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+        await CommitAsync(writer, assessmentId, "Synthetic", "item:0", new { v = 1 });
+        SnapshotInfo sealedInfo = await writer.SealAsync(default);
+
+        Guid runId = await StartClassicAnalysisAsync(data.Store, assessmentId, snapshotId);
+        await data.Store.ResultWriter(assessmentId, runId).WriteAsync(
+            new AnalysisResult(sealedInfo.ObservationIds[0], AnalysisOutcome.Analyzed, "ok", VersionedJson.Empty),
+            default);
+
+        AnalysisReportRow[] rows =
+        [
+            new("UnicodeKind", "site/\U0001F600", 0, VersionedJson.From(new { emoji = true })),
+            new("UnicodeKind", "site/\uF900", 1, VersionedJson.From(new { bmp = true })),
+        ];
+        await data.Store.ReportWriter(assessmentId, runId).PublishAsync(rows, default);
+        IReadOnlyList<AnalysisReportRow> readBack = await data.Store.ReportReader(assessmentId, runId).ReadAsync(default);
+        Assert.Equal(2, readBack.Count);
+    }
+
     private static async Task<(Guid AssessmentId, Guid SnapshotId, Guid CollectionId)> CreateClassicSnapshotAsync(
         PipelineStore store)
     {

@@ -289,10 +289,13 @@ namespace PnP.Scanning.Core.Services
                 return;
             }
 
-            // Stream one (SiteUrl, WebUrl) group at a time so neither selected SPFiles nor reported Page URLs
-            // ever accumulate across the whole tenant in RAM.
-            Dictionary<string, int> handlers = new(StringComparer.Ordinal);
-            HashSet<string> reportedWebPartTypes = new(StringComparer.Ordinal);
+            // Single sequential scan per table (O(F + P + WP + T) time) backed by a 2 MB-capped ephemeral SQLite
+            // scratch index (strict O(1) RAM — zero tenant-wide dictionaries, sets, or unbounded handler maps).
+            int[] countedHandlers = new int[CountedHandlers.Length];
+            int handlerTotal = 0;
+            int handlerOtherMicrosoft = 0;
+            int handlerCustom = 0;
+            int handlerUnknown = 0;
 
             int pageCount = 0;
             int wikiPageCount = 0;
@@ -308,154 +311,142 @@ namespace PnP.Scanning.Core.Services
             int unmappedWebPartPages = 0;
             double mappingPercentageSum = 0;
             int webPartCount = 0;
-
-            void ProcessWeb(
-                string siteUrl,
-                string webUrl,
-                Dictionary<(Guid SiteCollectionId, Guid FileUniqueId), string> webReportedFiles)
-            {
-                HashSet<string> webReportedPages = new(StringComparer.Ordinal);
-                foreach (ClassicPage page in dbContext.ClassicPages.AsNoTracking()
-                             .Where(p => p.SiteUrl == siteUrl && p.WebUrl == webUrl))
-                {
-                    string pageType = ReportedPageType(page, webReportedFiles);
-                    if (pageType == null) continue;
-                    webReportedPages.Add(page.PageUrl);
-                    pageCount++;
-
-                    switch (pageType)
-                    {
-                        case ClassicPageRules.WikiPage:
-                            wikiPageCount++;
-                            break;
-                        case ClassicPageRules.WebPartPage:
-                            webPartPageCount++;
-                            break;
-                        case ClassicPageRules.ASPXPage:
-                            aspxPageCount++;
-                            break;
-                        case ClassicPageRules.PublishingPage:
-                            publishingPageCount++;
-                            break;
-                        case ClassicPageRules.BlogPage:
-                            blogPageCount++;
-                            break;
-                        case ClassicPageRules.DelveBlogPage:
-                            delveBlogPageCount++;
-                            break;
-                    }
-
-                    if (page.HomePage == true) homePageCount++;
-                    if (page.UncustomizedHomePage) uncustomizedHomePageCount++;
-                    if (page.WebPartCount > 0)
-                    {
-                        pagesWithWebParts++;
-                        mappingPercentageSum += page.MappingPercentage;
-                        if (page.MappingPercentage >= 100) mappableWebPartPages++;
-                        else unmappedWebPartPages++;
-                    }
-                }
-
-                if (webReportedPages.Count > 0)
-                {
-                    foreach (var wp in dbContext.ClassicPageWebParts.AsNoTracking()
-                                 .Where(w => w.SiteUrl == siteUrl && w.WebUrl == webUrl)
-                                 .Select(w => new { w.PageUrl, w.WebPartType }))
-                    {
-                        if (!webReportedPages.Contains(wp.PageUrl)) continue;
-                        reportedWebPartTypes.Add(wp.WebPartType);
-                        webPartCount++;
-                    }
-                }
-            }
-
-            // Keyset-iterate distinct (SiteUrl, WebUrl) pairs from SPFiles UNION ClassicPages in O(1) RAM.
-            System.Data.Common.DbConnection conn = dbContext.Database.GetDbConnection();
-            bool opened = conn.State != System.Data.ConnectionState.Open;
-            if (opened) conn.Open();
-            try
-            {
-                string lastSite = null;
-                string lastWeb = null;
-                while (true)
-                {
-                    List<(string SiteUrl, string WebUrl)> webBatch = new(128);
-                    using (System.Data.Common.DbCommand cmd = conn.CreateCommand())
-                    {
-                        if (lastSite == null)
-                        {
-                            cmd.CommandText =
-                                """
-                                SELECT SiteUrl, WebUrl FROM (
-                                    SELECT DISTINCT SiteUrl, WebUrl FROM SPFiles WHERE SiteUrl IS NOT NULL AND WebUrl IS NOT NULL
-                                    UNION
-                                    SELECT DISTINCT SiteUrl, WebUrl FROM ClassicPages WHERE SiteUrl IS NOT NULL AND WebUrl IS NOT NULL
-                                )
-                                ORDER BY SiteUrl, WebUrl
-                                LIMIT 128;
-                                """;
-                        }
-                        else
-                        {
-                            cmd.CommandText =
-                                """
-                                SELECT SiteUrl, WebUrl FROM (
-                                    SELECT DISTINCT SiteUrl, WebUrl FROM SPFiles WHERE SiteUrl IS NOT NULL AND WebUrl IS NOT NULL
-                                    UNION
-                                    SELECT DISTINCT SiteUrl, WebUrl FROM ClassicPages WHERE SiteUrl IS NOT NULL AND WebUrl IS NOT NULL
-                                )
-                                WHERE (SiteUrl > $s) OR (SiteUrl = $s AND WebUrl > $w)
-                                ORDER BY SiteUrl, WebUrl
-                                LIMIT 128;
-                                """;
-                            var ps = cmd.CreateParameter();
-                            ps.ParameterName = "$s";
-                            ps.Value = lastSite;
-                            cmd.Parameters.Add(ps);
-                            var pw = cmd.CreateParameter();
-                            pw.ParameterName = "$w";
-                            pw.Value = lastWeb;
-                            cmd.Parameters.Add(pw);
-                        }
-
-                        using System.Data.Common.DbDataReader reader = cmd.ExecuteReader();
-                        while (reader.Read())
-                            webBatch.Add((reader.GetString(0), reader.GetString(1)));
-                    }
-
-                    if (webBatch.Count == 0) break;
-                    foreach ((string siteUrl, string webUrl) in webBatch)
-                    {
-                        Dictionary<(Guid SiteCollectionId, Guid FileUniqueId), string> webReportedFiles =
-                            PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.SelectedFilePageTypes(
-                                dbContext.SPFiles.AsNoTracking().Where(f => f.SiteUrl == siteUrl && f.WebUrl == webUrl),
-                                handlers);
-                        ProcessWeb(siteUrl, webUrl, webReportedFiles);
-                    }
-
-                    (lastSite, lastWeb) = webBatch[^1];
-                    if (webBatch.Count < 128) break;
-                }
-
-                // Include any SPFiles whose SiteUrl/WebUrl was null (only contributes to handler counts).
-                _ = PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.SelectedFilePageTypes(
-                    dbContext.SPFiles.AsNoTracking().Where(f => f.SiteUrl == null || f.WebUrl == null),
-                    handlers);
-            }
-            finally
-            {
-                if (opened) conn.Close();
-            }
-
             int uniqueWebPartTypeCount = 0;
             int mappableWebPartTypeCount = 0;
             int unmappedWebPartTypeCount = 0;
-            foreach (ClassicWebPartUnique unique in dbContext.ClassicWebPartUniques.AsNoTracking())
+
+            using (EphemeralTelemetryIndex scratch = new())
             {
-                if (!reportedWebPartTypes.Contains(unique.WebPartType)) continue;
-                uniqueWebPartTypeCount++;
-                if (unique.InMappingFile) mappableWebPartTypeCount++;
-                else unmappedWebPartTypeCount++;
+                // 1. Single scan of SPFile: bucket handlers directly into fixed scalars + index selected file types.
+                using (Microsoft.Data.Sqlite.SqliteTransaction tx = scratch.BeginTransaction())
+                {
+                    foreach (SPFile facts in dbContext.SPFiles.AsNoTracking())
+                    {
+                        if (!PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.IsAspx(
+                                facts.FileName,
+                                facts.ServerRelativeUrl))
+                            continue;
+
+                        PnP.Scanning.Core.ClassicPages.Compatibility.AspxCsvRow row = new(facts);
+                        string handler = row.PageHandler ?? "";
+                        handlerTotal++;
+                        if (string.IsNullOrEmpty(handler))
+                        {
+                            handlerUnknown++;
+                        }
+                        else
+                        {
+                            int matched = -1;
+                            for (int i = 0; i < CountedHandlers.Length; i++)
+                            {
+                                if (string.Equals(CountedHandlers[i].Handler, handler, StringComparison.Ordinal))
+                                {
+                                    matched = i;
+                                    break;
+                                }
+                            }
+
+                            if (matched >= 0)
+                                countedHandlers[matched]++;
+                            else if (handler.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase) ||
+                                     handler.StartsWith("System.", StringComparison.OrdinalIgnoreCase))
+                                handlerOtherMicrosoft++;
+                            else
+                                handlerCustom++;
+                        }
+
+                        string type = PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection
+                            .SelectedPageType(row);
+                        if (type != null)
+                            scratch.UpsertFile(facts.SiteCollectionId, facts.FileUniqueId, type, tx);
+                    }
+
+                    tx.Commit();
+                }
+
+                // 2. Single scan of ClassicPages: resolve selected page type via PK lookup and record reported pages.
+                using (Microsoft.Data.Sqlite.SqliteTransaction tx = scratch.BeginTransaction())
+                {
+                    foreach (ClassicPage page in dbContext.ClassicPages.AsNoTracking())
+                    {
+                        string pageType;
+                        if (page.FileUniqueId is not Guid fileId)
+                        {
+                            pageType = ClassicPageRules.BlogPage;
+                        }
+                        else if (page.SiteCollectionId is Guid siteId)
+                        {
+                            pageType = scratch.LookupFilePageType(siteId, fileId, tx);
+                            if (pageType == null) continue;
+                        }
+                        else
+                        {
+                            continue;
+                        }
+
+                        scratch.AddReportedPage(page.SiteUrl ?? "", page.WebUrl ?? "", page.PageUrl ?? "", tx);
+                        pageCount++;
+
+                        switch (pageType)
+                        {
+                            case ClassicPageRules.WikiPage:
+                                wikiPageCount++;
+                                break;
+                            case ClassicPageRules.WebPartPage:
+                                webPartPageCount++;
+                                break;
+                            case ClassicPageRules.ASPXPage:
+                                aspxPageCount++;
+                                break;
+                            case ClassicPageRules.PublishingPage:
+                                publishingPageCount++;
+                                break;
+                            case ClassicPageRules.BlogPage:
+                                blogPageCount++;
+                                break;
+                            case ClassicPageRules.DelveBlogPage:
+                                delveBlogPageCount++;
+                                break;
+                        }
+
+                        if (page.HomePage == true) homePageCount++;
+                        if (page.UncustomizedHomePage) uncustomizedHomePageCount++;
+                        if (page.WebPartCount > 0)
+                        {
+                            pagesWithWebParts++;
+                            mappingPercentageSum += page.MappingPercentage;
+                            if (page.MappingPercentage >= 100) mappableWebPartPages++;
+                            else unmappedWebPartPages++;
+                        }
+                    }
+
+                    tx.Commit();
+                }
+
+                // 3. Single scan of ClassicPageWebParts: count parts on reported pages and record distinct types.
+                using (Microsoft.Data.Sqlite.SqliteTransaction tx = scratch.BeginTransaction())
+                {
+                    foreach (var wp in dbContext.ClassicPageWebParts.AsNoTracking()
+                                 .Select(w => new { w.SiteUrl, w.WebUrl, w.PageUrl, w.WebPartType }))
+                    {
+                        if (!scratch.IsReportedPage(wp.SiteUrl ?? "", wp.WebUrl ?? "", wp.PageUrl ?? "", tx))
+                            continue;
+                        scratch.AddReportedWebPartType(wp.WebPartType ?? "", tx);
+                        webPartCount++;
+                    }
+
+                    tx.Commit();
+                }
+
+                // 4. Single scan of ClassicWebPartUniques: count reported unique types.
+                foreach (ClassicWebPartUnique unique in dbContext.ClassicWebPartUniques.AsNoTracking())
+                {
+                    if (!scratch.IsReportedWebPartType(unique.WebPartType ?? ""))
+                        continue;
+                    uniqueWebPartTypeCount++;
+                    if (unique.InMappingFile) mappableWebPartTypeCount++;
+                    else unmappedWebPartTypeCount++;
+                }
             }
 
             metric.Add("ClassicPageCount", pageCount);
@@ -477,7 +468,173 @@ namespace PnP.Scanning.Core.Services
             metric.Add("ClassicPageUniqueWebPartTypeCount", uniqueWebPartTypeCount);
             metric.Add("ClassicPageMappableWebPartTypeCount", mappableWebPartTypeCount);
             metric.Add("ClassicPageUnmappedWebPartTypeCount", unmappedWebPartTypeCount);
-            AddHandlerMetrics(metric, handlers);
+
+            metric.Add("ClassicAspxFileCount", handlerTotal);
+            for (int i = 0; i < CountedHandlers.Length; i++)
+                metric.Add($"ClassicAspxHandler{CountedHandlers[i].Name}Count", countedHandlers[i]);
+            metric.Add("ClassicAspxHandlerOtherMicrosoftCount", handlerOtherMicrosoft);
+            metric.Add("ClassicAspxHandlerCustomCount", handlerCustom);
+            metric.Add("ClassicAspxHandlerUnknownCount", handlerUnknown);
+        }
+
+        /// <summary>
+        /// Ephemeral file-backed SQLite scratch store bounding completion-telemetry memory to O(1) RAM
+        /// while scanning SPFile, ClassicPages, ClassicPageWebParts, and ClassicWebPartUniques once each.
+        /// </summary>
+        private sealed class EphemeralTelemetryIndex : IDisposable
+        {
+            private readonly string path;
+            private readonly Microsoft.Data.Sqlite.SqliteConnection connection;
+            private readonly Microsoft.Data.Sqlite.SqliteCommand upsertFile;
+            private readonly Microsoft.Data.Sqlite.SqliteCommand lookupFile;
+            private readonly Microsoft.Data.Sqlite.SqliteCommand addPage;
+            private readonly Microsoft.Data.Sqlite.SqliteCommand hasPage;
+            private readonly Microsoft.Data.Sqlite.SqliteCommand addWpType;
+            private readonly Microsoft.Data.Sqlite.SqliteCommand hasWpType;
+
+            internal EphemeralTelemetryIndex()
+            {
+                path = Path.Combine(Path.GetTempPath(), $"pnp-telemetry-{Guid.NewGuid():N}.db");
+                connection = new Microsoft.Data.Sqlite.SqliteConnection(
+                    new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                    {
+                        DataSource = path,
+                        Pooling = false,
+                    }.ToString());
+                connection.Open();
+                try
+                {
+                    using (var setup = connection.CreateCommand())
+                    {
+                        setup.CommandText =
+                            """
+                            PRAGMA journal_mode = OFF;
+                            PRAGMA synchronous = OFF;
+                            PRAGMA cache_size = -2000;
+                            CREATE TABLE SelectedFiles (
+                                SiteId BLOB NOT NULL,
+                                FileId BLOB NOT NULL,
+                                PageType TEXT NOT NULL,
+                                PRIMARY KEY (SiteId, FileId)
+                            ) WITHOUT ROWID;
+                            CREATE TABLE ReportedPages (
+                                SiteUrl TEXT NOT NULL,
+                                WebUrl TEXT NOT NULL,
+                                PageUrl TEXT NOT NULL,
+                                PRIMARY KEY (SiteUrl, WebUrl, PageUrl)
+                            ) WITHOUT ROWID;
+                            CREATE TABLE ReportedWpTypes (
+                                WebPartType TEXT PRIMARY KEY
+                            ) WITHOUT ROWID;
+                            """;
+                        setup.ExecuteNonQuery();
+                    }
+
+                    upsertFile = connection.CreateCommand();
+                    upsertFile.CommandText = "INSERT OR REPLACE INTO SelectedFiles (SiteId, FileId, PageType) VALUES ($s, $f, $t);";
+                    upsertFile.Parameters.Add("$s", Microsoft.Data.Sqlite.SqliteType.Blob);
+                    upsertFile.Parameters.Add("$f", Microsoft.Data.Sqlite.SqliteType.Blob);
+                    upsertFile.Parameters.Add("$t", Microsoft.Data.Sqlite.SqliteType.Text);
+
+                    lookupFile = connection.CreateCommand();
+                    lookupFile.CommandText = "SELECT PageType FROM SelectedFiles WHERE SiteId = $s AND FileId = $f;";
+                    lookupFile.Parameters.Add("$s", Microsoft.Data.Sqlite.SqliteType.Blob);
+                    lookupFile.Parameters.Add("$f", Microsoft.Data.Sqlite.SqliteType.Blob);
+
+                    addPage = connection.CreateCommand();
+                    addPage.CommandText = "INSERT OR IGNORE INTO ReportedPages (SiteUrl, WebUrl, PageUrl) VALUES ($s, $w, $p);";
+                    addPage.Parameters.Add("$s", Microsoft.Data.Sqlite.SqliteType.Text);
+                    addPage.Parameters.Add("$w", Microsoft.Data.Sqlite.SqliteType.Text);
+                    addPage.Parameters.Add("$p", Microsoft.Data.Sqlite.SqliteType.Text);
+
+                    hasPage = connection.CreateCommand();
+                    hasPage.CommandText = "SELECT 1 FROM ReportedPages WHERE SiteUrl = $s AND WebUrl = $w AND PageUrl = $p;";
+                    hasPage.Parameters.Add("$s", Microsoft.Data.Sqlite.SqliteType.Text);
+                    hasPage.Parameters.Add("$w", Microsoft.Data.Sqlite.SqliteType.Text);
+                    hasPage.Parameters.Add("$p", Microsoft.Data.Sqlite.SqliteType.Text);
+
+                    addWpType = connection.CreateCommand();
+                    addWpType.CommandText = "INSERT OR IGNORE INTO ReportedWpTypes (WebPartType) VALUES ($t);";
+                    addWpType.Parameters.Add("$t", Microsoft.Data.Sqlite.SqliteType.Text);
+
+                    hasWpType = connection.CreateCommand();
+                    hasWpType.CommandText = "SELECT 1 FROM ReportedWpTypes WHERE WebPartType = $t;";
+                    hasWpType.Parameters.Add("$t", Microsoft.Data.Sqlite.SqliteType.Text);
+                }
+                catch
+                {
+                    connection.Dispose();
+                    TryDelete(path);
+                    throw;
+                }
+            }
+
+            internal Microsoft.Data.Sqlite.SqliteTransaction BeginTransaction() => connection.BeginTransaction();
+
+            internal void UpsertFile(Guid siteId, Guid fileId, string pageType, Microsoft.Data.Sqlite.SqliteTransaction tx)
+            {
+                upsertFile.Transaction = tx;
+                upsertFile.Parameters["$s"].Value = siteId.ToByteArray();
+                upsertFile.Parameters["$f"].Value = fileId.ToByteArray();
+                upsertFile.Parameters["$t"].Value = pageType;
+                upsertFile.ExecuteNonQuery();
+            }
+
+            internal string LookupFilePageType(Guid siteId, Guid fileId, Microsoft.Data.Sqlite.SqliteTransaction tx)
+            {
+                lookupFile.Transaction = tx;
+                lookupFile.Parameters["$s"].Value = siteId.ToByteArray();
+                lookupFile.Parameters["$f"].Value = fileId.ToByteArray();
+                return lookupFile.ExecuteScalar() as string;
+            }
+
+            internal void AddReportedPage(string siteUrl, string webUrl, string pageUrl, Microsoft.Data.Sqlite.SqliteTransaction tx)
+            {
+                addPage.Transaction = tx;
+                addPage.Parameters["$s"].Value = siteUrl;
+                addPage.Parameters["$w"].Value = webUrl;
+                addPage.Parameters["$p"].Value = pageUrl;
+                addPage.ExecuteNonQuery();
+            }
+
+            internal bool IsReportedPage(string siteUrl, string webUrl, string pageUrl, Microsoft.Data.Sqlite.SqliteTransaction tx)
+            {
+                hasPage.Transaction = tx;
+                hasPage.Parameters["$s"].Value = siteUrl;
+                hasPage.Parameters["$w"].Value = webUrl;
+                hasPage.Parameters["$p"].Value = pageUrl;
+                return hasPage.ExecuteScalar() != null;
+            }
+
+            internal void AddReportedWebPartType(string type, Microsoft.Data.Sqlite.SqliteTransaction tx)
+            {
+                addWpType.Transaction = tx;
+                addWpType.Parameters["$t"].Value = type;
+                addWpType.ExecuteNonQuery();
+            }
+
+            internal bool IsReportedWebPartType(string type)
+            {
+                hasWpType.Parameters["$t"].Value = type;
+                return hasWpType.ExecuteScalar() != null;
+            }
+
+            public void Dispose()
+            {
+                try { upsertFile.Dispose(); } catch { }
+                try { lookupFile.Dispose(); } catch { }
+                try { addPage.Dispose(); } catch { }
+                try { hasPage.Dispose(); } catch { }
+                try { addWpType.Dispose(); } catch { }
+                try { hasWpType.Dispose(); } catch { }
+                try { connection.Dispose(); } catch { }
+                TryDelete(path);
+            }
+
+            private static void TryDelete(string file)
+            {
+                try { if (File.Exists(file)) File.Delete(file); } catch { }
+            }
         }
 
         /// <summary>

@@ -371,18 +371,55 @@ namespace PnP.Scanning.Core.Services
 
                     #endregion
 
+                    // Failure-safe staging before publication: back up overwritten destination files so any
+                    // failure mid-publish (e.g. a locked CSV on Windows) rolls back to the previous generation.
                     bool wroteUsageCsv = File.Exists(Path.Join(stagingPath, ClassicPageAuditUsageCsv));
-                    foreach (string stagedFile in Directory.EnumerateFiles(stagingPath))
+                    string backupPath = Path.Combine(exportPath, ".backup-" + Guid.NewGuid().ToString("N"));
+                    List<(string DestFile, string BackupFile)> replacedFiles = [];
+                    List<string> newlyCreatedFiles = [];
+                    try
                     {
-                        string destFile = Path.Join(exportPath, Path.GetFileName(stagedFile));
-                        File.Move(stagedFile, destFile, overwrite: true);
-                    }
+                        Directory.CreateDirectory(backupPath);
+                        foreach (string stagedFile in Directory.EnumerateFiles(stagingPath))
+                        {
+                            string fileName = Path.GetFileName(stagedFile);
+                            string destFile = Path.Join(exportPath, fileName);
+                            if (File.Exists(destFile))
+                            {
+                                string backupFile = Path.Join(backupPath, fileName);
+                                File.Move(destFile, backupFile, overwrite: true);
+                                replacedFiles.Add((destFile, backupFile));
+                            }
+                            else
+                            {
+                                newlyCreatedFiles.Add(destFile);
+                            }
 
-                    if (scan.CLIMode == Mode.Classic.ToString() && !wroteUsageCsv)
+                            File.Move(stagedFile, destFile, overwrite: true);
+                        }
+
+                        if (scan.CLIMode == Mode.Classic.ToString() && !wroteUsageCsv)
+                        {
+                            string staleUsage = Path.Join(exportPath, ClassicPageAuditUsageCsv);
+                            if (File.Exists(staleUsage))
+                            {
+                                string backupUsage = Path.Join(backupPath, ClassicPageAuditUsageCsv);
+                                File.Move(staleUsage, backupUsage, overwrite: true);
+                                replacedFiles.Add((staleUsage, backupUsage));
+                            }
+                        }
+                    }
+                    catch
                     {
-                        string staleUsage = Path.Join(exportPath, ClassicPageAuditUsageCsv);
-                        if (File.Exists(staleUsage))
-                            File.Delete(staleUsage);
+                        foreach (string created in newlyCreatedFiles)
+                            try { if (File.Exists(created)) File.Delete(created); } catch { }
+                        foreach ((string destFile, string backupFile) in replacedFiles)
+                            try { if (File.Exists(backupFile)) File.Move(backupFile, destFile, overwrite: true); } catch { }
+                        throw;
+                    }
+                    finally
+                    {
+                        try { if (Directory.Exists(backupPath)) Directory.Delete(backupPath, recursive: true); } catch { }
                     }
                 }
                 finally

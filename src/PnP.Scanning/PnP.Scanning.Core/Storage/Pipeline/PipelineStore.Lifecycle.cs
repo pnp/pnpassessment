@@ -382,16 +382,23 @@ internal sealed partial class PipelineStore
     }
 
     /// <summary>
-    /// Copies active child progress and diagnostics onto its combined root.
+    /// Copies active child progress and diagnostics onto its combined root via a direct SQL UPDATE without loading
+    /// the parent row's ParametersJson (which may contain a large inline SitesList).
     /// </summary>
     private static async Task UpdateParentAsync(ScanContext db, PhaseRunRow phase, CancellationToken token)
     {
         if (phase.ParentRunId is not Guid id) return;
-        PhaseRunRow? parent = await db.PhaseRuns.SingleAsync(x => x.RunId == id, token);
-        parent.CompletedRecords = phase.CompletedRecords;
-        parent.TotalRecords = phase.TotalRecords;
-        parent.ErrorCount = phase.ErrorCount;
-        parent.LastError = phase.LastError;
+        int updated = await db.PhaseRuns
+            .Where(x => x.RunId == id)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(x => x.CompletedRecords, phase.CompletedRecords)
+                    .SetProperty(x => x.TotalRecords, phase.TotalRecords)
+                    .SetProperty(x => x.ErrorCount, phase.ErrorCount)
+                    .SetProperty(x => x.LastError, phase.LastError),
+                token);
+        if (updated != 1)
+            throw new InvalidOperationException($"Missing parent phase run {id}.");
     }
 
     /// <summary>

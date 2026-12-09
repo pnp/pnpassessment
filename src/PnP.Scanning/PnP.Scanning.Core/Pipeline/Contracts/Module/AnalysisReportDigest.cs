@@ -9,6 +9,33 @@ namespace PnP.Scanning.Core.Pipeline.Contracts.Module;
 /// <summary>Hashes the established report-row JSON representation without buffering or size-limiting escaped payload strings.</summary>
 internal static class AnalysisReportDigest
 {
+    /// <summary>
+    /// Compares strings in UTF-8 byte order (identical to SQLite BINARY collation), preventing UTF-16 vs UTF-8
+    /// ordering divergence on supplementary-plane Unicode characters (e.g. U+1F600 vs U+F900).
+    /// </summary>
+    internal static IComparer<string> Utf8Ordinal { get; } = new Utf8OrdinalComparer();
+
+    private sealed class Utf8OrdinalComparer : IComparer<string>
+    {
+        public int Compare(string x, string y)
+        {
+            if (ReferenceEquals(x, y)) return 0;
+            if (x == null) return -1;
+            if (y == null) return 1;
+            // Fast path for identical prefix; compare first differing scalar in UTF-8 order (code point order,
+            // since UTF-8 preserves Unicode code-point order whereas UTF-16 puts U+E000..U+FFFF above U+10000..U+10FFFF).
+            int minLen = Math.Min(x.Length, y.Length);
+            int i = 0;
+            while (i < minLen && x[i] == y[i]) i++;
+            if (i == minLen) return x.Length.CompareTo(y.Length);
+            // If either side differs inside/at a surrogate pair, decode UTF-8 bytes from the divergence point.
+            int start = i > 0 && char.IsHighSurrogate(x[i - 1]) ? i - 1 : i;
+            byte[] bx = Encoding.UTF8.GetBytes(x.AsSpan(start).ToString());
+            byte[] by = Encoding.UTF8.GetBytes(y.AsSpan(start).ToString());
+            return bx.AsSpan().SequenceCompareTo(by.AsSpan());
+        }
+    }
+
     /// <summary>Streams the same ordered properties, default JSON escaping and BOM-free UTF-8 bytes used by existing published digests.</summary>
     internal static string Compute(IEnumerable<AnalysisReportRow> rows)
     {
@@ -18,8 +45,8 @@ internal static class AnalysisReportDigest
         {
             output.Write('[');
             bool first = true;
-            foreach (AnalysisReportRow row in rows.OrderBy(x => x.Kind, StringComparer.Ordinal)
-                         .ThenBy(x => x.Key, StringComparer.Ordinal))
+            foreach (AnalysisReportRow row in rows.OrderBy(x => x.Kind, Utf8Ordinal)
+                         .ThenBy(x => x.Key, Utf8Ordinal))
                 WriteRow(output, row.Kind, row.Key, row.Ordinal, row.Payload.Json, ref first);
 
             output.Write(']');

@@ -22,13 +22,19 @@ internal sealed partial class PipelineStore
     private const string MaterializedReportDigestProperty = "ClassicMaterializedReportDigest";
 
     /// <summary>
-    /// Validates a finished Classic assessment for report export: reuses already-materialized v2 projections and
-    /// read-only finished v1 projections without rewriting compatibility tables, materializing v2 only when needed.
+    /// Ensures compatibility tables are ready for report export: avoids rebuilding already-materialized v2 projections
+    /// and skips materialization for finished format v1 assessments (leaving full stream validation to the exporter so
+    /// fingerprint/audit indexes are built only once per export).
     /// </summary>
     internal async Task EnsureClassicReportReadyAsync(Guid assessmentId, Guid runId, CancellationToken token)
     {
         using (ScanContext db = CreateContext(assessmentId, readOnly: true))
         {
+            PhaseRunRow phase = await db.PhaseRuns.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.RunId == runId, token)
+                ?? throw new InvalidOperationException("The selected assessment has no completed analysis run.");
+            if (phase.Status != ScanStatus.Finished || phase.ModuleKey != "classicpage")
+                throw new InvalidOperationException("Classic reporting requires a completed analysis.");
             AnalysisRunRow run = await db.AnalysisRuns.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.AnalysisRunId == runId, token)
                 ?? throw new InvalidOperationException("The selected assessment has no completed analysis run.");
@@ -37,10 +43,8 @@ internal sealed partial class PipelineStore
 
             if (snapshot.FormatVersion == SnapshotManifest.LegacyFormatVersion)
             {
-                await using ClassicReportStream? stream =
-                    await OpenClassicReportStreamAsync(db, assessmentId, token);
-                if (stream == null)
-                    throw new InvalidOperationException("The selected assessment has no completed analysis run.");
+                if (!snapshot.IsSealed || run.ReportDigest == null)
+                    throw new SnapshotIntegrityException("Legacy format v1 export requires a sealed snapshot and published report.");
                 return;
             }
 
@@ -57,13 +61,7 @@ internal sealed partial class PipelineStore
                 string.Equals(savedDigest, run.ReportDigest, StringComparison.Ordinal);
 
             if (alreadyMaterialized)
-            {
-                await using ClassicReportStream? stream =
-                    await OpenClassicReportStreamAsync(db, assessmentId, token);
-                if (stream == null)
-                    throw new InvalidOperationException("The selected assessment has no completed analysis run.");
                 return;
-            }
         }
 
         await MaterializeClassicAsync(assessmentId, runId, token);
