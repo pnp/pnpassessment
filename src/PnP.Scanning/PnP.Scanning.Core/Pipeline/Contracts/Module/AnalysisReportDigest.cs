@@ -22,26 +22,33 @@ internal static class AnalysisReportDigest
             if (ReferenceEquals(x, y)) return 0;
             if (x == null) return -1;
             if (y == null) return 1;
-            // Zero-allocation UTF-8 byte order comparison: UTF-8 preserves Unicode scalar value order,
-            // so comparing the first differing Unicode scalar matches SQLite BINARY collation identically.
-            int minLen = Math.Min(x.Length, y.Length);
-            int i = 0;
-            while (i < minLen && x[i] == y[i]) i++;
-            if (i == minLen) return x.Length.CompareTo(y.Length);
+            // Zero-allocation UTF-8 byte order comparison: Rune.DecodeFromUtf16 maps valid scalars identically
+            // to UTF-8 code-point order and normalizes unpaired surrogates to U+FFFD (matching Encoding.UTF8 / SQLite).
+            ReadOnlySpan<char> sx = x.AsSpan();
+            ReadOnlySpan<char> sy = y.AsSpan();
+            int ix = 0;
+            int iy = 0;
+            while (ix < sx.Length && iy < sy.Length)
+            {
+                // Fast ASCII / BMP non-surrogate path
+                char cx = sx[ix];
+                char cy = sy[iy];
+                if (cx == cy && !char.IsSurrogate(cx))
+                {
+                    ix++;
+                    iy++;
+                    continue;
+                }
 
-            int start = i > 0 && char.IsHighSurrogate(x[i - 1]) ? i - 1 : i;
-            int sx = ScalarAt(x, start);
-            int sy = ScalarAt(y, start);
-            return sx.CompareTo(sy);
-        }
+                Rune.DecodeFromUtf16(sx[ix..], out Rune rx, out int cxLen);
+                Rune.DecodeFromUtf16(sy[iy..], out Rune ry, out int cyLen);
+                int cmp = rx.Value.CompareTo(ry.Value);
+                if (cmp != 0) return cmp;
+                ix += cxLen;
+                iy += cyLen;
+            }
 
-        private static int ScalarAt(string s, int index)
-        {
-            char c = s[index];
-            if (char.IsHighSurrogate(c) && index + 1 < s.Length && char.IsLowSurrogate(s[index + 1]))
-                return char.ConvertToUtf32(c, s[index + 1]);
-            // Unpaired surrogate encodes as U+FFFD in UTF-8; fall back to code unit.
-            return c;
+            return (sx.Length - ix).CompareTo(sy.Length - iy);
         }
     }
 

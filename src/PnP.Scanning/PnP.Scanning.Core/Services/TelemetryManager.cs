@@ -1416,15 +1416,18 @@ namespace PnP.Scanning.Core.Services
             ClassicAspxProjectionContract.PropertyName,
             ClassicAspxProjectionContract.ScopeModePropertyName,
             Constants.StartExcludeSiteTemplates,
+            "ClassicMaterializedRunId",
+            "ClassicMaterializedReportDigest",
         };
 
         /// <summary>
         /// Adds one stored assessment setting to the properties of the done event, under its existing name. The
-        /// settings in <see cref="SettingsNotSent"/> are left out.
+        /// settings in <see cref="SettingsNotSent"/> and internal pipeline keys are left out.
         /// </summary>
         internal static void AddStoredSetting(Dictionary<string, string> properties, string name, string value)
         {
-            if (SettingsNotSent.Contains(name))
+            if (SettingsNotSent.Contains(name) ||
+                name.StartsWith("PipelineCollectionOptions:", StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
