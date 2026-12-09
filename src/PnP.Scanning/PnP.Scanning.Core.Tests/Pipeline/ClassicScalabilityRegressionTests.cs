@@ -2182,6 +2182,14 @@ public sealed class ClassicScalabilityRegressionTests
         Assert.False(File.Exists(staleUsage));
         Assert.Empty(Directory.GetDirectories(destDir, ".backup-*"));
         Assert.False(File.Exists(Path.Combine(destDir, ".pnp-assessment-publish.lock")));
+
+        // 5. Stale lock left by a crashed/exited PID on this host is safely recovered without manual intervention.
+        string staleLock = Path.Combine(destDir, ".pnp-assessment-publish.lock");
+        await File.WriteAllTextAsync(staleLock, $"99999999|1|{Environment.MachineName}");
+        await File.WriteAllTextAsync(Path.Combine(stageDir, "a.csv"), "NEW_A_4");
+        ReportManager.PublishStagedDirectory(stageDir, destDir, removeStaleUsageCsv: false);
+        Assert.Equal("NEW_A_4", await File.ReadAllTextAsync(aDest));
+        Assert.False(File.Exists(staleLock));
     }
 
     [Fact]

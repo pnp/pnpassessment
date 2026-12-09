@@ -400,27 +400,93 @@ namespace PnP.Scanning.Core.Services
             return exportPath;
         }
 
-        private static string AcquireDirectoryPublishLock(string exportPath)
+        private static FileStream AcquireDirectoryPublishLock(string exportPath)
         {
-            // Exclusive O_CREAT|O_EXCL file creation works across Windows, Linux, NFS, junctions, and processes
-            // without relying on advisory flock or deleting any pre-existing file this process did not create.
+            // Exclusive O_CREAT|O_EXCL file creation held open with DeleteOnClose works across Windows, Linux, NFS,
+            // junctions, and processes; records owner PID + start ticks + machine name so stale locks left by
+            // hard crashes (e.g. SIGKILL on Unix) are safely recovered only after verifying the owner process exited.
             string lockFile = Path.Combine(exportPath, ".pnp-assessment-publish.lock");
             DateTime deadline = DateTime.UtcNow.AddSeconds(30);
             while (true)
             {
                 try
                 {
-                    using FileStream created = new(
+                    FileStream stream = new(
                         lockFile,
                         FileMode.CreateNew,
-                        FileAccess.Write,
-                        FileShare.None);
-                    return lockFile;
+                        FileAccess.ReadWrite,
+                        FileShare.Read,
+                        bufferSize: 256,
+                        FileOptions.DeleteOnClose);
+                    try
+                    {
+                        using System.Diagnostics.Process current = System.Diagnostics.Process.GetCurrentProcess();
+                        byte[] stamp = Encoding.UTF8.GetBytes(
+                            $"{current.Id}|{current.StartTime.ToUniversalTime().Ticks}|{Environment.MachineName}");
+                        stream.Write(stamp, 0, stamp.Length);
+                        stream.Flush(flushToDisk: false);
+                        return stream;
+                    }
+                    catch
+                    {
+                        stream.Dispose();
+                        throw;
+                    }
                 }
                 catch (IOException) when (DateTime.UtcNow < deadline)
                 {
+                    if (TryRecoverStalePublishLock(lockFile))
+                        continue;
                     Thread.Sleep(25);
                 }
+            }
+        }
+
+        private static bool TryRecoverStalePublishLock(string lockFile)
+        {
+            try
+            {
+                string stamp;
+                using (FileStream probe = new(lockFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader reader = new(probe, Encoding.UTF8))
+                    stamp = reader.ReadToEnd();
+                if (string.IsNullOrWhiteSpace(stamp))
+                    return false;
+                string[] parts = stamp.Split('|');
+                if (parts.Length != 3 ||
+                    !int.TryParse(parts[0], CultureInfo.InvariantCulture, out int pid) ||
+                    !long.TryParse(parts[1], CultureInfo.InvariantCulture, out long startTicks) ||
+                    !string.Equals(parts[2], Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                bool ownerAlive;
+                try
+                {
+                    using System.Diagnostics.Process owner = System.Diagnostics.Process.GetProcessById(pid);
+                    ownerAlive = !owner.HasExited &&
+                                 Math.Abs(owner.StartTime.ToUniversalTime().Ticks - startTicks) <= TimeSpan.TicksPerSecond;
+                }
+                catch (ArgumentException)
+                {
+                    ownerAlive = false;
+                }
+                catch (InvalidOperationException)
+                {
+                    ownerAlive = false;
+                }
+
+                if (ownerAlive)
+                    return false;
+
+                // Atomically rename the confirmed stale lock before deleting so two recoverers cannot delete a new owner's lock.
+                string staleTarget = lockFile + ".stale-" + Guid.NewGuid().ToString("N");
+                File.Move(lockFile, staleTarget, overwrite: false);
+                try { File.Delete(staleTarget); } catch { }
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -433,105 +499,98 @@ namespace PnP.Scanning.Core.Services
         {
             Action<string, string> move = moveFile ?? ((src, dst) => File.Move(src, dst, overwrite: true));
             Action<string> remove = deleteFile ?? File.Delete;
-            string ownedLockFile = AcquireDirectoryPublishLock(exportPath);
+            using FileStream publishLock = AcquireDirectoryPublishLock(exportPath);
+            bool wroteUsageCsv = File.Exists(Path.Join(stagingPath, ClassicPageAuditUsageCsv));
+            string backupPath = Path.Combine(exportPath, ".backup-" + Guid.NewGuid().ToString("N"));
+            List<(string DestFile, string BackupFile)> replacedFiles = [];
+            List<string> newlyCreatedFiles = [];
+            bool publicationSucceeded = false;
+            bool rollbackSucceeded = false;
             try
             {
-                bool wroteUsageCsv = File.Exists(Path.Join(stagingPath, ClassicPageAuditUsageCsv));
-                string backupPath = Path.Combine(exportPath, ".backup-" + Guid.NewGuid().ToString("N"));
-                List<(string DestFile, string BackupFile)> replacedFiles = [];
-                List<string> newlyCreatedFiles = [];
-                bool publicationSucceeded = false;
-                bool rollbackSucceeded = false;
-                try
+                Directory.CreateDirectory(backupPath);
+                foreach (string stagedFile in Directory.EnumerateFiles(stagingPath))
                 {
-                    Directory.CreateDirectory(backupPath);
-                    foreach (string stagedFile in Directory.EnumerateFiles(stagingPath))
+                    string fileName = Path.GetFileName(stagedFile);
+                    string destFile = Path.Join(exportPath, fileName);
+                    bool existed = File.Exists(destFile);
+                    if (existed)
                     {
-                        string fileName = Path.GetFileName(stagedFile);
-                        string destFile = Path.Join(exportPath, fileName);
-                        bool existed = File.Exists(destFile);
-                        if (existed)
-                        {
-                            string backupFile = Path.Join(backupPath, fileName);
-                            move(destFile, backupFile);
-                            replacedFiles.Add((destFile, backupFile));
-                        }
-
-                        move(stagedFile, destFile);
-                        if (!existed)
-                            newlyCreatedFiles.Add(destFile);
+                        string backupFile = Path.Join(backupPath, fileName);
+                        move(destFile, backupFile);
+                        replacedFiles.Add((destFile, backupFile));
                     }
 
-                    if (removeStaleUsageCsv && !wroteUsageCsv)
-                    {
-                        string staleUsage = Path.Join(exportPath, ClassicPageAuditUsageCsv);
-                        if (File.Exists(staleUsage))
-                        {
-                            string backupUsage = Path.Join(backupPath, ClassicPageAuditUsageCsv);
-                            move(staleUsage, backupUsage);
-                            replacedFiles.Add((staleUsage, backupUsage));
-                        }
-                    }
-
-                    publicationSucceeded = true;
+                    move(stagedFile, destFile);
+                    if (!existed)
+                        newlyCreatedFiles.Add(destFile);
                 }
-                catch (Exception publishError)
-                {
-                    List<string> unrestored = [];
-                    foreach (string created in newlyCreatedFiles)
-                    {
-                        try
-                        {
-                            remove(created);
-                        }
-                        catch (FileNotFoundException)
-                        {
-                            // Already absent.
-                        }
-                        catch
-                        {
-                            unrestored.Add(Path.GetFileName(created));
-                        }
-                    }
 
-                    foreach ((string destFile, string backupFile) in replacedFiles)
+                if (removeStaleUsageCsv && !wroteUsageCsv)
+                {
+                    string staleUsage = Path.Join(exportPath, ClassicPageAuditUsageCsv);
+                    if (File.Exists(staleUsage))
                     {
-                        try
-                        {
-                            if (!File.Exists(backupFile))
-                                unrestored.Add(Path.GetFileName(destFile));
-                            else
-                                move(backupFile, destFile);
-                        }
-                        catch
-                        {
+                        string backupUsage = Path.Join(backupPath, ClassicPageAuditUsageCsv);
+                        move(staleUsage, backupUsage);
+                        replacedFiles.Add((staleUsage, backupUsage));
+                    }
+                }
+
+                publicationSucceeded = true;
+            }
+            catch (Exception publishError)
+            {
+                List<string> unrestored = [];
+                foreach (string created in newlyCreatedFiles)
+                {
+                    try
+                    {
+                        remove(created);
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        // Already absent.
+                    }
+                    catch
+                    {
+                        unrestored.Add(Path.GetFileName(created));
+                    }
+                }
+
+                foreach ((string destFile, string backupFile) in replacedFiles)
+                {
+                    try
+                    {
+                        if (!File.Exists(backupFile))
                             unrestored.Add(Path.GetFileName(destFile));
-                        }
+                        else
+                            move(backupFile, destFile);
                     }
-
-                    rollbackSucceeded = unrestored.Count == 0;
-                    if (!rollbackSucceeded)
+                    catch
                     {
-                        throw new IOException(
-                            $"Report export failed during publication and could not restore [{string.Join(", ", unrestored)}]. " +
-                            $"Unrestored backup files were preserved at '{backupPath}'.",
-                            publishError);
+                        unrestored.Add(Path.GetFileName(destFile));
                     }
-
-                    throw;
                 }
-                finally
+
+                rollbackSucceeded = unrestored.Count == 0;
+                if (!rollbackSucceeded)
                 {
-                    if (publicationSucceeded || rollbackSucceeded)
-                    {
-                        try { if (Directory.Exists(backupPath)) Directory.Delete(backupPath, recursive: true); }
-                        catch { }
-                    }
+                    throw new IOException(
+                        $"Report export failed during publication and could not restore [{string.Join(", ", unrestored)}]. " +
+                        $"Unrestored backup files were preserved at '{backupPath}'.",
+                        publishError);
                 }
+
+                throw;
             }
             finally
             {
-                try { File.Delete(ownedLockFile); } catch { }
+                if (publicationSucceeded || rollbackSucceeded)
+                {
+                    try { if (Directory.Exists(backupPath)) Directory.Delete(backupPath, recursive: true); }
+                    catch { }
+                }
             }
         }
         internal async Task<IncompleteListings> CountIncompleteListingsAsync(Guid scanId)
