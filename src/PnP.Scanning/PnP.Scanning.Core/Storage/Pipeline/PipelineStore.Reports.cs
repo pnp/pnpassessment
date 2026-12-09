@@ -66,15 +66,15 @@ internal sealed partial class PipelineStore
         }
     }
 
-    /// <summary>Computes the canonical SHA-256 digest of stored report rows using explicit BINARY (ordinal) ordering in O(1) memory.</summary>
+    /// <summary>Computes the canonical SHA-256 digest of stored report rows using PK_AnalysisReportRows in O(1) memory and zero temp sort.</summary>
     private static Task<string> ComputeStoredReportsDigestAsync(ScanContext db, Guid runId, CancellationToken token)
     {
         async IAsyncEnumerable<(string Kind, string Key, int Ordinal, string PayloadJson)> OrderedRows()
         {
             await foreach (AnalysisReportRowEntry row in db.AnalysisReportRows.AsNoTracking()
                                .Where(x => x.AnalysisRunId == runId)
-                               .OrderBy(x => EF.Functions.Collate(x.Kind, "BINARY"))
-                               .ThenBy(x => EF.Functions.Collate(x.RowKey, "BINARY"))
+                               .OrderBy(x => x.Kind)
+                               .ThenBy(x => x.RowKey)
                                .AsAsyncEnumerable()
                                .WithCancellation(token))
                 yield return (row.Kind, row.RowKey, row.Ordinal, row.PayloadJson);
@@ -147,19 +147,23 @@ internal sealed partial class PipelineStore
                 var phase = await db.PhaseRuns.AsNoTracking().SingleAsync(x => x.RunId == runId, cancellationToken);
                 if (phase.Status != ScanStatus.Running || phase.Kind != PhaseKind.Analysis)
                     throw new InvalidOperationException("Reports require a running analysis phase.");
-                var manifest = await AnalysisManifestAsync(db, runId, cancellationToken, collectFingerprints: false);
+                using var manifest = await AnalysisManifestAsync(db, runId, cancellationToken, collectFingerprints: false);
                 await VerifyAllResultsCommittedAsync(db, runId, manifest, cancellationToken);
                 var existingRun = await db.AnalysisRuns.AsNoTracking().SingleAsync(x => x.AnalysisRunId == runId, cancellationToken);
-                HashSet<MemberFingerprint> seenKeys = [];
                 if (existingRun.ReportDigest != null)
                 {
                     await VerifyReportsDigestAsync(db, runId, cancellationToken);
                     int publishedCount = await db.AnalysisReportRows.AsNoTracking()
                         .CountAsync(x => x.AnalysisRunId == runId, cancellationToken);
+                    using EphemeralFingerprintStore.Builder seenReplayKeys = EphemeralFingerprintStore.CreateBuilder();
                     int replayed = 0;
                     await foreach (AnalysisReportRow row in rows.WithCancellation(cancellationToken))
                     {
-                        ValidateReportRow(row, seenKeys);
+                        ValidateReportRowShape(row);
+                        Guid keyHash = ReportKeyId(row.Kind, row.Key);
+                        if (!seenReplayKeys.TryAdd(keyHash, default))
+                            throw new ArgumentException(
+                                "Report rows require unique kind/key pairs, nonnegative ordinals and versioned payloads.");
                         AnalysisReportRowEntry? published = await db.AnalysisReportRows.AsNoTracking()
                             .SingleOrDefaultAsync(
                                 x => x.AnalysisRunId == runId && x.Kind == row.Kind && x.RowKey == row.Key,
@@ -178,10 +182,17 @@ internal sealed partial class PipelineStore
                 if (await db.AnalysisReportRows.AnyAsync(x => x.AnalysisRunId == runId, cancellationToken))
                     throw new SnapshotIntegrityException("Unpublished report rows already exist.");
 
+                HashSet<(string Kind, string Key)> pendingBatchKeys = [];
                 int buffered = 0;
                 await foreach (AnalysisReportRow row in rows.WithCancellation(cancellationToken))
                 {
-                    ValidateReportRow(row, seenKeys);
+                    ValidateReportRowShape(row);
+                    if (!pendingBatchKeys.Add((row.Kind, row.Key)) ||
+                        await db.AnalysisReportRows.AsNoTracking().AnyAsync(
+                            x => x.AnalysisRunId == runId && x.Kind == row.Kind && x.RowKey == row.Key,
+                            cancellationToken))
+                        throw new ArgumentException(
+                            "Report rows require unique kind/key pairs, nonnegative ordinals and versioned payloads.");
                     db.AnalysisReportRows.Add(new AnalysisReportRowEntry
                     {
                         AnalysisRunId = runId,
@@ -194,6 +205,7 @@ internal sealed partial class PipelineStore
                     {
                         await db.SaveChangesAsync(cancellationToken);
                         db.ChangeTracker.Clear();
+                        pendingBatchKeys.Clear();
                         buffered = 0;
                     }
                 }
@@ -214,20 +226,19 @@ internal sealed partial class PipelineStore
             }, cancellationToken);
         }
 
-        private static void ValidateReportRow(AnalysisReportRow row, HashSet<MemberFingerprint> seenKeys)
+        private static void ValidateReportRowShape(AnalysisReportRow row)
         {
             if (string.IsNullOrWhiteSpace(row.Kind) || string.IsNullOrWhiteSpace(row.Key) ||
                 row.Ordinal < 0 || row.Payload == null)
                 throw new ArgumentException(
                     "Report rows require unique kind/key pairs, nonnegative ordinals and versioned payloads.");
+        }
+
+        private static Guid ReportKeyId(string kind, string key)
+        {
             Span<byte> hash = stackalloc byte[32];
-            SHA256.HashData(Encoding.UTF8.GetBytes(row.Kind + "\0" + row.Key), hash);
-            MemberFingerprint fp = new(
-                BinaryPrimitives.ReadUInt64LittleEndian(hash[..8]),
-                BinaryPrimitives.ReadUInt64LittleEndian(hash.Slice(8, 8)));
-            if (!seenKeys.Add(fp))
-                throw new ArgumentException(
-                    "Report rows require unique kind/key pairs, nonnegative ordinals and versioned payloads.");
+            SHA256.HashData(Encoding.UTF8.GetBytes(kind + "\0" + key), hash);
+            return new Guid(hash[..16]);
         }
     }
 }

@@ -1,6 +1,7 @@
 #nullable enable
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using PnP.Scanning.Core.ClassicPages.Analysis.Page;
 using PnP.Scanning.Core.ClassicPages.Contracts.Audit;
 using PnP.Scanning.Core.ClassicPages.Contracts.List;
@@ -238,10 +239,11 @@ internal static class ClassicWebStreaming
 
         ValidateAudit(scope, auditChunks, auditPages);
 
-        // Validate each Web sequentially in O(1 Web) RAM.
+        // Validate each Web sequentially in O(1 Web) RAM while enforcing cross-Web file and native item uniqueness in SQLite.
+        using EphemeralFileOwnershipIndex fileOwnership = new();
         foreach (KeyValuePair<string, (WebScope Scope, int Index)> entry in expectedWebs)
         {
-            _ = await LoadAndValidateWebAsync(
+            ClassicWebContext webCtx = await LoadAndValidateWebAsync(
                 source,
                 entry.Key,
                 entry.Value.Scope,
@@ -250,9 +252,182 @@ internal static class ClassicWebStreaming
                 resolveAspxSources: false,
                 preResolvedAspxEvidence: null,
                 token);
+            fileOwnership.VerifyAndRecordWebFiles(entry.Key, webCtx.Files.Values);
+            fileOwnership.VerifyAndRecordWebItems(entry.Key, webCtx.Web.SiteCollectionId, webCtx.ItemBatches);
         }
 
         return new(scope, auditChunks, auditChunkObservationIds);
+    }
+
+    /// <summary>
+    /// File-backed ephemeral SQLite index detecting cross-Web (SiteCollectionId, FileUniqueId) and native
+    /// (SiteCollectionId, ListId, ListItemId) collisions in O(1) RAM during snapshot validation before sealing or analysis.
+    /// </summary>
+    private sealed class EphemeralFileOwnershipIndex : IDisposable
+    {
+        private readonly string path;
+        private readonly SqliteConnection connection;
+        private readonly SqliteCommand insertFile;
+        private readonly SqliteParameter pSite;
+        private readonly SqliteParameter pFile;
+        private readonly SqliteParameter pWeb;
+        private readonly SqliteCommand lookupItem;
+        private readonly SqliteParameter pItemSite;
+        private readonly SqliteParameter pItemList;
+        private readonly SqliteParameter pItemId;
+        private readonly SqliteCommand insertItem;
+        private readonly SqliteParameter pInsSite;
+        private readonly SqliteParameter pInsList;
+        private readonly SqliteParameter pInsId;
+        private readonly SqliteParameter pInsWeb;
+        private readonly SqliteParameter pInsHash;
+
+        internal EphemeralFileOwnershipIndex()
+        {
+            path = Path.Combine(Path.GetTempPath(), $"pnp-file-own-{Guid.NewGuid():N}.db");
+            connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = path,
+                Pooling = false,
+            }.ToString());
+            connection.Open();
+            try
+            {
+                using SqliteCommand setup = connection.CreateCommand();
+                setup.CommandText =
+                    """
+                    PRAGMA journal_mode = OFF;
+                    PRAGMA synchronous = OFF;
+                    PRAGMA cache_size = -2000;
+                    CREATE TABLE SeenFiles (
+                        SiteId BLOB NOT NULL,
+                        FileId BLOB NOT NULL,
+                        WebKey TEXT NOT NULL,
+                        PRIMARY KEY (SiteId, FileId)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE SeenItems (
+                        SiteId BLOB NOT NULL,
+                        ListId BLOB NOT NULL,
+                        ListItemId INTEGER NOT NULL,
+                        WebKey TEXT NOT NULL,
+                        FieldsSha256 TEXT NOT NULL,
+                        PRIMARY KEY (SiteId, ListId, ListItemId)
+                    ) WITHOUT ROWID;
+                    """;
+                setup.ExecuteNonQuery();
+
+                insertFile = connection.CreateCommand();
+                insertFile.CommandText =
+                    "INSERT OR IGNORE INTO SeenFiles (SiteId, FileId, WebKey) VALUES ($s, $f, $w);";
+                pSite = insertFile.Parameters.Add("$s", SqliteType.Blob);
+                pFile = insertFile.Parameters.Add("$f", SqliteType.Blob);
+                pWeb = insertFile.Parameters.Add("$w", SqliteType.Text);
+
+                lookupItem = connection.CreateCommand();
+                lookupItem.CommandText =
+                    "SELECT WebKey, FieldsSha256 FROM SeenItems WHERE SiteId = $s AND ListId = $l AND ListItemId = $i;";
+                pItemSite = lookupItem.Parameters.Add("$s", SqliteType.Blob);
+                pItemList = lookupItem.Parameters.Add("$l", SqliteType.Blob);
+                pItemId = lookupItem.Parameters.Add("$i", SqliteType.Integer);
+
+                insertItem = connection.CreateCommand();
+                insertItem.CommandText =
+                    "INSERT INTO SeenItems (SiteId, ListId, ListItemId, WebKey, FieldsSha256) VALUES ($s, $l, $i, $w, $h);";
+                pInsSite = insertItem.Parameters.Add("$s", SqliteType.Blob);
+                pInsList = insertItem.Parameters.Add("$l", SqliteType.Blob);
+                pInsId = insertItem.Parameters.Add("$i", SqliteType.Integer);
+                pInsWeb = insertItem.Parameters.Add("$w", SqliteType.Text);
+                pInsHash = insertItem.Parameters.Add("$h", SqliteType.Text);
+            }
+            catch
+            {
+                connection.Dispose();
+                TryDelete(path);
+                throw;
+            }
+        }
+
+        internal void VerifyAndRecordWebFiles(string webKey, IEnumerable<PhysicalFileFacts> files)
+        {
+            using SqliteTransaction tx = connection.BeginTransaction();
+            insertFile.Transaction = tx;
+            pWeb.Value = webKey;
+            foreach (PhysicalFileFacts file in files)
+            {
+                pSite.Value = file.SiteCollectionId.ToByteArray();
+                pFile.Value = file.FileUniqueId.ToByteArray();
+                if (insertFile.ExecuteNonQuery() == 0)
+                    throw new SnapshotIntegrityException(
+                        "A physical file identity conflicts across Webs or backing items.");
+            }
+
+            tx.Commit();
+        }
+
+        internal void VerifyAndRecordWebItems(string webKey, Guid siteCollectionId, IEnumerable<ListItemBatch> batches)
+        {
+            byte[] siteBytes = siteCollectionId.ToByteArray();
+            using SqliteTransaction tx = connection.BeginTransaction();
+            lookupItem.Transaction = tx;
+            insertItem.Transaction = tx;
+            pItemSite.Value = siteBytes;
+            pInsSite.Value = siteBytes;
+            pInsWeb.Value = webKey;
+
+            foreach (ListItemBatch batch in batches)
+            {
+                byte[] listBytes = batch.ListId.ToByteArray();
+                pItemList.Value = listBytes;
+                pInsList.Value = listBytes;
+                foreach (ListItemFacts item in batch.Items)
+                {
+                    string fieldsHash = Convert.ToHexString(
+                        System.Security.Cryptography.SHA256.HashData(
+                            System.Text.Encoding.UTF8.GetBytes(SortedFieldsJson(item))));
+                    pItemId.Value = item.ListItemId;
+                    using SqliteDataReader reader = lookupItem.ExecuteReader();
+                    if (reader.Read())
+                    {
+                        string existingWeb = reader.GetString(0);
+                        string existingHash = reader.GetString(1);
+                        if (!string.Equals(existingWeb, webKey, StringComparison.Ordinal) ||
+                            !string.Equals(existingHash, fieldsHash, StringComparison.Ordinal))
+                            throw new SnapshotIntegrityException(
+                                "Repeated native item has conflicting Web ownership or fields.");
+                    }
+                    else
+                    {
+                        reader.Close();
+                        pInsId.Value = item.ListItemId;
+                        pInsHash.Value = fieldsHash;
+                        insertItem.ExecuteNonQuery();
+                    }
+                }
+            }
+
+            tx.Commit();
+        }
+
+        public void Dispose()
+        {
+            try { insertFile.Dispose(); } catch { }
+            try { lookupItem.Dispose(); } catch { }
+            try { insertItem.Dispose(); } catch { }
+            try { connection.Dispose(); } catch { }
+            TryDelete(path);
+        }
+
+        private static void TryDelete(string file)
+        {
+            try
+            {
+                if (File.Exists(file)) File.Delete(file);
+            }
+            catch
+            {
+                // Best-effort cleanup of temp scratch file.
+            }
+        }
     }
 
     /// <summary>Loads only WebFacts and FileCandidates for one Web without reading AspxSource, ListItems, or Components.</summary>
@@ -301,18 +476,41 @@ internal static class ClassicWebStreaming
         foreach (PhysicalFileFacts file in files.Values)
         {
             if (file.AspxEvidenceJson == null) continue;
-            string? aspxSourceJson = null;
-            byte[]? aspxBytes = await source.TryReadIdentityAsync(
-                "AspxSource:" + file.SiteCollectionId.ToString("D") + "|" + file.FileUniqueId.ToString("D"),
-                token);
-            if (aspxBytes != null)
-                aspxSourceJson = CollectionJson.Read<string>(aspxBytes);
+            string? aspxSourceJson = await ReadRequiredAspxSourceAsync(source, file, token);
             file.AspxEvidenceJson = PhysicalFileAnalysisRules.ParseAndStripOriginalBytes(
                 file.AspxEvidenceJson,
                 aspxSourceJson);
         }
 
         return files;
+    }
+
+    private static bool RequiresSeparateAspxSource(string aspxEvidenceJson)
+    {
+        AspxPageEvidence? evidence = JsonSerializer.Deserialize<AspxPageEvidence>(aspxEvidenceJson);
+        return evidence is
+        {
+            SourceReadState: "Available",
+            OriginalBytes: null,
+            PageHandler: null,
+            PageDeclaration: null,
+            SourceError: null,
+        };
+    }
+
+    private static async Task<string?> ReadRequiredAspxSourceAsync(
+        ObservationSource source,
+        PhysicalFileFacts file,
+        CancellationToken token)
+    {
+        string identity = "AspxSource:" + file.SiteCollectionId.ToString("D") + "|" + file.FileUniqueId.ToString("D");
+        byte[]? aspxBytes = await source.TryReadIdentityAsync(identity, token);
+        if (aspxBytes != null)
+            return CollectionJson.Read<string>(aspxBytes);
+        if (file.AspxEvidenceJson != null && RequiresSeparateAspxSource(file.AspxEvidenceJson))
+            throw new SnapshotIntegrityException(
+                $"Missing AspxSource observation for available ASPX file evidence ({identity}).");
+        return null;
     }
 
     /// <summary>Loads one Web's detached context on demand, optionally applying pre-resolved ASPX evidence to avoid reparsing.</summary>
@@ -439,15 +637,19 @@ internal static class ClassicWebStreaming
             foreach (PhysicalFileFacts file in files.Values)
             {
                 if (file.AspxEvidenceJson == null) continue;
-                string? aspxSourceJson = null;
-                byte[]? aspxBytes = await source.TryReadIdentityAsync(
-                    "AspxSource:" + file.SiteCollectionId.ToString("D") + "|" + file.FileUniqueId.ToString("D"),
-                    token);
-                if (aspxBytes != null)
-                    aspxSourceJson = CollectionJson.Read<string>(aspxBytes);
+                string? aspxSourceJson = await ReadRequiredAspxSourceAsync(source, file, token);
                 file.AspxEvidenceJson = PhysicalFileAnalysisRules.ParseAndStripOriginalBytes(
                     file.AspxEvidenceJson,
                     aspxSourceJson);
+            }
+        }
+        else if (expectedScope != null)
+        {
+            // During pre-seal / pre-analysis validation, verify every split available ASPX file has its AspxSource receipt.
+            foreach (PhysicalFileFacts file in files.Values)
+            {
+                if (file.AspxEvidenceJson != null && RequiresSeparateAspxSource(file.AspxEvidenceJson))
+                    _ = await ReadRequiredAspxSourceAsync(source, file, token);
             }
         }
 
@@ -522,19 +724,29 @@ internal static class ClassicWebStreaming
         WebListItemQueries queries,
         List<ListItemBatch> batches)
     {
+        Dictionary<Guid, ListItemQueryScope> queriesByListId = queries.Queries.ToDictionary(q => q.ListId);
+        Dictionary<Guid, List<ListItemBatch>> batchesByListId = new();
         Dictionary<(Guid Site, Guid List, int Item), ListItemFacts> items = [];
+        string expectedWebKey = CollectionJson.WebKey(web.SiteUrl, web.WebUrl);
         foreach (ListItemBatch batch in batches)
         {
-            if (CollectionJson.WebKey(batch.SiteUrl, batch.WebUrl) != CollectionJson.WebKey(web.SiteUrl, web.WebUrl) ||
+            if (CollectionJson.WebKey(batch.SiteUrl, batch.WebUrl) != expectedWebKey ||
                 batch.ListId == Guid.Empty || !Enum.IsDefined(batch.QueryKind) ||
                 !batch.State.Succeeded && batch.NextPage != null)
                 throw new SnapshotIntegrityException("List-item batch has foreign scope or unsettled paging.");
-            ListItemQueryScope? query = queries.Queries.SingleOrDefault(q => q.ListId == batch.ListId);
-            if (query == null || query.QueryKind != batch.QueryKind || query.ListTemplate != batch.ListTemplate ||
+            if (!queriesByListId.TryGetValue(batch.ListId, out ListItemQueryScope? query) ||
+                query.QueryKind != batch.QueryKind || query.ListTemplate != batch.ListTemplate ||
                 query.ListUrl != batch.ListUrl || query.DisplayFormUrl != batch.DisplayFormUrl ||
                 !(query.ContentTypeForms ?? []).SequenceEqual(batch.ContentTypeForms ?? []))
                 throw new SnapshotIntegrityException(
                     "List-item batch differs from its fixed query and observed list template.");
+            if (!batchesByListId.TryGetValue(batch.ListId, out List<ListItemBatch>? listGroup))
+            {
+                listGroup = [];
+                batchesByListId.Add(batch.ListId, listGroup);
+            }
+
+            listGroup.Add(batch);
             foreach (ListItemFacts item in batch.Items)
             {
                 if (web.SiteCollectionId == Guid.Empty || web.WebId == Guid.Empty || item.ListItemId <= 0 ||
@@ -557,10 +769,11 @@ internal static class ClassicWebStreaming
 
         foreach (ListItemQueryScope query in queries.Queries)
         {
-            ListItemBatch[] listBatches = batches.Where(batch => batch.ListId == query.ListId)
-                .OrderBy(batch => batch.PageOrdinal)
-                .ToArray();
-            if (listBatches.Length == 0 || listBatches.Where((b, i) => b.PageOrdinal != i).Any() ||
+            if (!batchesByListId.TryGetValue(query.ListId, out List<ListItemBatch>? rawBatches) || rawBatches.Count == 0)
+                throw new SnapshotIntegrityException(
+                    "List-item acquisition has an incomplete or repeated native pagination chain.");
+            ListItemBatch[] listBatches = rawBatches.OrderBy(batch => batch.PageOrdinal).ToArray();
+            if (listBatches.Where((b, i) => b.PageOrdinal != i).Any() ||
                 listBatches[0].PagingToken != null || listBatches[^1].NextPage != null ||
                 listBatches.Take(listBatches.Length - 1).Any(b => b.NextPage == null) ||
                 listBatches.Skip(1).Where((b, i) => b.PagingToken != listBatches[i].NextPage).Any() ||

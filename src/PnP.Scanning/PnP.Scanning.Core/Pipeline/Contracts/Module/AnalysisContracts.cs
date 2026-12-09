@@ -59,6 +59,27 @@ internal interface IAnalysisResultWriter
 {
     Task<IReadOnlySet<Guid>> GetCompletedObservationIdsAsync(CancellationToken cancellationToken);
     Task WriteAsync(AnalysisResult result, CancellationToken cancellationToken);
+
+    /// <summary>Verifies committed result membership and progress counts in O(1) RAM when supported by the store.</summary>
+    async Task ValidateCommittedMembershipAsync(ISnapshotReader snapshot, CancellationToken cancellationToken)
+    {
+        SnapshotInfo info = await snapshot.OpenAsync(cancellationToken);
+        IReadOnlySet<Guid> completed = await GetCompletedObservationIdsAsync(cancellationToken);
+        HashSet<Guid> known = info.ObservationIds.ToHashSet();
+        if (completed.Any(id => !known.Contains(id)))
+            throw new SnapshotIntegrityException("Committed results reference a record outside the selected snapshot.");
+    }
+
+    /// <summary>Streams uncommitted observation IDs in SourceIdentity order in O(1) RAM when supported by the store.</summary>
+    async IAsyncEnumerable<Guid> StreamPendingObservationIdsAsync(
+        ISnapshotReader snapshot,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        IReadOnlySet<Guid> completed = await GetCompletedObservationIdsAsync(cancellationToken);
+        await foreach (ObservationHeader header in snapshot.StreamHeadersAsync(cancellationToken))
+            if (!completed.Contains(header.ObservationId))
+                yield return header.ObservationId;
+    }
 }
 
 internal interface IAnalysisResultReader

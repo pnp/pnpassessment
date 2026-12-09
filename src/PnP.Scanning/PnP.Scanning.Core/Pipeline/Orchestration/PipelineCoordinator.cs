@@ -178,12 +178,16 @@ internal sealed class PipelineCoordinator(
                 child.ParentRunId = rootId;
             }
 
+            // Bound large inline --siteslist values to a SHA-256 digest in ScopeJson so per-observation seal reads stay O(1) bytes.
+            string? scopeSitesList = options.SitesList is { Length: > 256 } inlineSites
+                ? "sha256:" + SnapshotManifest.Digest(inlineSites)
+                : options.SitesList;
             VersionedJson? scope = VersionedJson.From(
                 new
                 {
                     options.Tenant,
                     options.Environment,
-                    options.SitesList,
+                    SitesList = scopeSitesList,
                     options.SitesFile,
                     options.AdminCenterUrl,
                     options.MySiteHostUrl,
@@ -323,7 +327,7 @@ internal sealed class PipelineCoordinator(
                 parameters);
             root.ParametersJson = (PipelineRunSettings.Read(root) with { AnalysisRunId = id }).Serialize();
             root.RuleVersion = analyzer.RuleVersion;
-            root.TotalRecords = snapshot.ObservationIds.Count;
+            root.TotalRecords = snapshot.MemberCount;
             await store.CreateAnalysisAsync(root, token);
             await LaunchAsync(root);
             return Ticket(root);
@@ -563,26 +567,36 @@ internal sealed class PipelineCoordinator(
                 if (phase.Status != ScanStatus.Finished)
                 {
                     await store.SetRunningAsync(root.AssessmentId, root.RunId, phase.RunId, token);
-                    await new AnalysisExecutor().ExecuteAsync(
-                        module,
-                        store.SnapshotReader(root.AssessmentId, root.SnapshotId),
-                        store.ResultWriter(root.AssessmentId, phase.RunId),
-                        new VersionedJson(PipelineRunSettings.Read(root).AnalysisParametersJson),
-                        PipelineRunSettings.Read(root).Threads,
-                        token);
-                    execution.Progress = new(PhaseStages.PreparingReport);
-                    if (module is IAnalysisFinalizer finalizer)
+                    ISnapshotReader snapshotReader = store.SnapshotReader(root.AssessmentId, root.SnapshotId);
+                    IAnalysisResultWriter resultWriter = store.ResultWriter(root.AssessmentId, phase.RunId);
+                    try
                     {
-                        await finalizer.FinalizeAsync(
-                            store.SnapshotReader(root.AssessmentId, root.SnapshotId),
-                            store.ResultReader(root.AssessmentId, phase.RunId),
-                            store.ReportWriter(root.AssessmentId, phase.RunId),
+                        await new AnalysisExecutor().ExecuteAsync(
+                            module,
+                            snapshotReader,
+                            resultWriter,
                             new VersionedJson(PipelineRunSettings.Read(root).AnalysisParametersJson),
+                            PipelineRunSettings.Read(root).Threads,
                             token);
-                        await store.FinishAnalysisAsync(root.AssessmentId, phase.RunId, token);
+                        execution.Progress = new(PhaseStages.PreparingReport);
+                        if (module is IAnalysisFinalizer finalizer)
+                        {
+                            await finalizer.FinalizeAsync(
+                                snapshotReader,
+                                store.ResultReader(root.AssessmentId, phase.RunId),
+                                store.ReportWriter(root.AssessmentId, phase.RunId),
+                                new VersionedJson(PipelineRunSettings.Read(root).AnalysisParametersJson),
+                                token);
+                            await store.FinishAnalysisAsync(root.AssessmentId, phase.RunId, token);
+                        }
+                        else
+                            await store.FinishResultsAsync(root.AssessmentId, phase.RunId, token);
                     }
-                    else
-                        await store.FinishResultsAsync(root.AssessmentId, phase.RunId, token);
+                    finally
+                    {
+                        (resultWriter as IDisposable)?.Dispose();
+                        (snapshotReader as IDisposable)?.Dispose();
+                    }
                 }
                 else
                     await store.OpenSnapshotAsync(root.AssessmentId, root.SnapshotId, token);
@@ -665,7 +679,8 @@ internal sealed class PipelineCoordinator(
     }
 
     /// <summary>
-    /// Validates completed Classic analysis and materializes its existing-report compatibility projection.
+    /// Validates completed Classic analysis and materializes its compatibility projection only when not yet materialized
+    /// (preserving read-only export for finished format v1 assessments and avoiding O(tenant) rewrites on repeated exports).
     /// </summary>
     internal async Task EnsureReportReadyAsync(Guid assessmentId, CancellationToken token)
     {
@@ -675,7 +690,7 @@ internal sealed class PipelineCoordinator(
                 "The selected assessment has not completed Classic collection and analysis.");
         Guid runId = PipelineRunSettings.Read(root).AnalysisRunId ??
                      throw new InvalidOperationException("The selected assessment has no completed analysis run.");
-        await store.MaterializeClassicAsync(assessmentId, runId, token);
+        await store.EnsureClassicReportReadyAsync(assessmentId, runId, token);
     }
 
     /// <summary>

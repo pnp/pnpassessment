@@ -120,6 +120,29 @@ internal sealed partial class PipelineStore
             },
             token);
 
+    /// <summary>Verifies committed results contain no foreign observations and match phase progress in O(1) RAM.</summary>
+    private static async Task VerifyCommittedMembershipAsync(
+        ScanContext db,
+        Guid runId,
+        Guid snapshotId,
+        CancellationToken token)
+    {
+        bool foreign = await db.AnalysisResults.AsNoTracking()
+            .Where(r => r.AnalysisRunId == runId)
+            .AnyAsync(
+                r => r.SnapshotId != snapshotId ||
+                     !db.SourceObservations.Any(o => o.SnapshotId == snapshotId && o.ObservationId == r.ObservationId),
+                token);
+        if (foreign)
+            throw new SnapshotIntegrityException("Committed results reference a record outside the selected snapshot.");
+        int committed = await db.AnalysisResults.AsNoTracking()
+            .Where(x => x.AnalysisRunId == runId && x.SnapshotId == snapshotId)
+            .CountAsync(token);
+        PhaseRunRow phase = await db.PhaseRuns.AsNoTracking().SingleAsync(x => x.RunId == runId, token);
+        if (phase.CompletedRecords != committed)
+            throw new SnapshotIntegrityException("Analysis progress differs from committed result membership.");
+    }
+
     /// <summary>Verifies exact set equality between sealed snapshot observations and committed results via SQLite anti-joins in O(1) RAM.</summary>
     private static async Task VerifyAllResultsCommittedAsync(
         ScanContext db,
@@ -135,20 +158,10 @@ internal sealed partial class PipelineStore
                 token);
         if (missing)
             throw new SnapshotIntegrityException("Analysis has uncommitted source records.");
-        bool foreign = await db.AnalysisResults.AsNoTracking()
-            .Where(r => r.AnalysisRunId == runId)
-            .AnyAsync(
-                r => r.SnapshotId != snapshotId ||
-                     !db.SourceObservations.Any(o => o.SnapshotId == snapshotId && o.ObservationId == r.ObservationId),
-                token);
-        if (foreign)
-            throw new SnapshotIntegrityException("Committed results reference a record outside the selected snapshot.");
+        await VerifyCommittedMembershipAsync(db, runId, snapshotId, token);
         int committed = await db.AnalysisResults.AsNoTracking()
             .Where(x => x.AnalysisRunId == runId && x.SnapshotId == snapshotId)
             .CountAsync(token);
-        PhaseRunRow phase = await db.PhaseRuns.AsNoTracking().SingleAsync(x => x.RunId == runId, token);
-        if (phase.CompletedRecords != committed)
-            throw new SnapshotIntegrityException("Analysis progress differs from committed result membership.");
         if (committed != pinned.MemberCount)
             throw new SnapshotIntegrityException("Analysis has uncommitted source records.");
     }

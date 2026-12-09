@@ -126,18 +126,37 @@ internal sealed partial class PipelineStore
     }
 
     private sealed class SnapshotReadCapability(PipelineStore store, Guid assessmentId, Guid snapshotId)
-        : ISnapshotReader
+        : ISnapshotReader, IDisposable
     {
         private PinnedManifest? pinned;
 
         public async Task<SnapshotInfo> OpenAsync(CancellationToken cancellationToken)
         {
-            var (manifest, sealedAtUtc) = await store.OpenSealedAsync(assessmentId, snapshotId, cancellationToken);
-            var next = new PinnedManifest(manifest, sealedAtUtc);
-            if (pinned != null && pinned.Digest != next.Digest)
-                throw new SnapshotIntegrityException("The selected manifest changed during analysis.");
-            pinned = next;
-            return next.Manifest.Info();
+            if (pinned != null)
+            {
+                await VerifyIntegrityAsync(cancellationToken);
+                return pinned.Manifest.Info(() => store.LoadObservationIds(assessmentId, snapshotId));
+            }
+
+            var (manifest, sealedAtUtc) = await store.OpenSealedAsync(assessmentId, snapshotId, cancellationToken, collectFingerprints: true);
+            pinned = new PinnedManifest(manifest, sealedAtUtc);
+            return pinned.Manifest.Info(() => store.LoadObservationIds(assessmentId, snapshotId));
+        }
+
+        public async Task VerifyIntegrityAsync(CancellationToken cancellationToken)
+        {
+            var (manifest, _) = await store.OpenSealedAsync(assessmentId, snapshotId, cancellationToken, collectFingerprints: false);
+            using (manifest)
+            {
+                if (pinned != null && pinned.Digest != manifest.ManifestDigest)
+                    throw new SnapshotIntegrityException("The selected manifest changed during analysis.");
+            }
+        }
+
+        public void Dispose()
+        {
+            pinned?.Dispose();
+            pinned = null;
         }
 
         public async Task<SourceRecord> ReadAsync(Guid observationId, CancellationToken cancellationToken)
@@ -218,7 +237,7 @@ internal sealed partial class PipelineStore
                     for (int i = 0; i < rows.Count; i++)
                     {
                         var row = rows[i];
-                        if (!pinned!.Fingerprints.ContainsKey(row.ObservationId))
+                        if (pinned!.Fingerprints == null || !pinned.Fingerprints.Contains(row.ObservationId))
                             throw new SnapshotIntegrityException(
                                 $"Observation {row.ObservationId} is not a member of the sealed snapshot.");
                         batch[i] = new(
@@ -237,19 +256,96 @@ internal sealed partial class PipelineStore
     }
 
     private sealed class AnalysisWriteCapability(PipelineStore store, Guid assessmentId, Guid runId)
-        : IAnalysisResultWriter
+        : IAnalysisResultWriter, IDisposable
     {
         private PinnedManifest? pinned;
+
+        public void Dispose()
+        {
+            pinned?.Dispose();
+            pinned = null;
+        }
+
+        private async Task<PinnedManifest> EnsurePinnedAsync(ScanContext db, CancellationToken cancellationToken)
+        {
+            PinnedManifest next = await AnalysisManifestAsync(db, runId, cancellationToken, collectFingerprints: true);
+            if (pinned != null && pinned.Digest != next.Digest)
+            {
+                next.Dispose();
+                throw new SnapshotIntegrityException("The analysis input changed.");
+            }
+
+            pinned?.Dispose();
+            pinned = next;
+            return next;
+        }
 
         public async Task<IReadOnlySet<Guid>> GetCompletedObservationIdsAsync(CancellationToken cancellationToken)
         {
             using var db = store.CreateContext(assessmentId, readOnly: true);
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            var next = await AnalysisManifestAsync(db, runId, cancellationToken);
-            if (pinned != null && pinned.Digest != next.Digest)
-                throw new SnapshotIntegrityException("The analysis input changed.");
-            pinned = next;
+            await EnsurePinnedAsync(db, cancellationToken);
             return await CompletedResultsAsync(db, runId, cancellationToken);
+        }
+
+        public async Task ValidateCommittedMembershipAsync(
+            ISnapshotReader snapshot,
+            CancellationToken cancellationToken)
+        {
+            using var db = store.CreateContext(assessmentId, readOnly: true);
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            PinnedManifest active = await EnsurePinnedAsync(db, cancellationToken);
+            await VerifyCommittedMembershipAsync(db, runId, active.Manifest.SnapshotId, cancellationToken);
+        }
+
+        public async IAsyncEnumerable<Guid> StreamPendingObservationIdsAsync(
+            ISnapshotReader snapshot,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            if (pinned == null)
+            {
+                using var initDb = store.CreateContext(assessmentId, readOnly: true);
+                await using var initTx = await initDb.Database.BeginTransactionAsync(cancellationToken);
+                await EnsurePinnedAsync(initDb, cancellationToken);
+            }
+
+            Guid snapshotId = pinned!.Manifest.SnapshotId;
+            const int batchSize = 512;
+            string? afterIdentity = null;
+            while (true)
+            {
+                (Guid ObservationId, string SourceIdentity)[] batch;
+                using (var db = store.CreateContext(assessmentId, readOnly: true))
+                await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
+                {
+                    var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
+                    ValidateSeal(seal, pinned!);
+                    IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
+                        .Where(o => o.SnapshotId == snapshotId);
+                    if (afterIdentity != null)
+                        query = query.Where(o => string.Compare(EF.Functions.Collate(o.SourceIdentity, "BINARY"), afterIdentity) > 0);
+                    // Keyset-stream only observations missing an AnalysisResult row via SQLite anti-join in O(1) RAM.
+                    var rows = await query
+                        .Where(o => !db.AnalysisResults.Any(r => r.AnalysisRunId == runId && r.ObservationId == o.ObservationId))
+                        .OrderBy(o => EF.Functions.Collate(o.SourceIdentity, "BINARY"))
+                        .Take(batchSize)
+                        .Select(o => new { o.ObservationId, o.SourceIdentity })
+                        .ToListAsync(cancellationToken);
+                    batch = new (Guid, string)[rows.Count];
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        var row = rows[i];
+                        if (pinned!.Fingerprints == null || !pinned.Fingerprints.Contains(row.ObservationId))
+                            throw new SnapshotIntegrityException(
+                                $"Observation {row.ObservationId} is not a member of the sealed snapshot.");
+                        batch[i] = (row.ObservationId, row.SourceIdentity);
+                    }
+                }
+
+                foreach ((Guid id, _) in batch) yield return id;
+                if (batch.Length < batchSize) break;
+                afterIdentity = batch[^1].SourceIdentity;
+            }
         }
 
         public async Task WriteAsync(AnalysisResult result, CancellationToken cancellationToken)
@@ -258,17 +354,17 @@ internal sealed partial class PipelineStore
             {
                 using var db = store.CreateContext(assessmentId, readOnly: true);
                 await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-                pinned = await AnalysisManifestAsync(db, runId, cancellationToken);
+                await EnsurePinnedAsync(db, cancellationToken);
             }
 
             await store.WriteAsync(
                 assessmentId,
-                db => CommitResultAsync(db, runId, result, pinned, cancellationToken),
+                db => CommitResultAsync(db, runId, result, pinned!, cancellationToken),
                 cancellationToken);
         }
     }
 
-    private sealed class PinnedManifest
+    private sealed class PinnedManifest : IDisposable
     {
         internal PinnedManifest(StreamedManifest manifest, DateTime sealedAtUtc)
         {
@@ -280,12 +376,14 @@ internal sealed partial class PipelineStore
         internal DateTime SealedAtUtc { get; }
         internal string Digest => Manifest.ManifestDigest;
         internal int MemberCount => Manifest.MemberCount;
-        internal IReadOnlyDictionary<Guid, MemberFingerprint> Fingerprints => Manifest.Fingerprints;
+        internal EphemeralFingerprintStore? Fingerprints => Manifest.Fingerprints;
+
+        public void Dispose() => Manifest.Dispose();
     }
 
     /// <summary>
-    /// Seal state and identity of a snapshot, read without its manifest text. A consumer that pinned the validated
-    /// manifest compares this row and one stored observation with its pinned copy.
+    /// Scalar seal state and identity of a snapshot, read without its scope or manifest text so per-observation
+    /// verification stays O(1) bytes regardless of tenant/site-list size.
     /// </summary>
     private sealed record SnapshotSeal(
         Guid SnapshotId,
@@ -295,18 +393,5 @@ internal sealed partial class PipelineStore
         int FormatVersion,
         string ScopeJson,
         bool IsSealed,
-        DateTime? SealedAtUtc)
-    {
-        /// <summary>Returns the identity columns in the shape the manifest builder validates.</summary>
-        internal SourceSnapshotRow Identity() =>
-            new()
-            {
-                SnapshotId = SnapshotId,
-                AssessmentId = AssessmentId,
-                ModuleKey = ModuleKey,
-                InputVersion = InputVersion,
-                FormatVersion = FormatVersion,
-                ScopeJson = ScopeJson,
-            };
-    }
+        DateTime? SealedAtUtc);
 }

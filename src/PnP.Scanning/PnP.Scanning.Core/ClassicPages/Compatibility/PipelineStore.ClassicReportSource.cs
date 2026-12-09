@@ -12,6 +12,7 @@ using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 using PnP.Scanning.Core.ClassicPages.Contracts.Web;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
+using PnP.Scanning.Core.Pipeline.Orchestration;
 
 namespace PnP.Scanning.Core.Storage.Pipeline;
 
@@ -71,9 +72,42 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         lookupTwoUsers.Parameters.Add("$k2", SqliteType.Text);
     }
 
-    internal static async Task<EphemeralAuditIndex> BuildAsync(
+        internal static async Task<EphemeralAuditIndex> BuildFromStatsAsync(
+        IEnumerable<ClassicAuditPageStats> stats,
+        CancellationToken token)
+    {
+        async IAsyncEnumerable<ClassicAuditPageStats[]> SingleBatch()
+        {
+            await Task.CompletedTask;
+            yield return stats.ToArray();
+        }
+
+        return await BuildCoreAsync(SingleBatch(), token);
+    }
+
+    internal static Task<EphemeralAuditIndex> BuildAsync(
         ScanContext context,
         Guid analysisRunId,
+        CancellationToken token)
+    {
+        async IAsyncEnumerable<ClassicAuditPageStats[]> StreamChunks()
+        {
+            await foreach (AnalysisReportRowEntry auditEntry in context.AnalysisReportRows.AsNoTracking()
+                               .Where(row => row.AnalysisRunId == analysisRunId &&
+                                             row.Kind == ClassicCompatibility.AuditKind)
+                               .OrderBy(row => row.RowKey)
+                               .AsAsyncEnumerable()
+                               .WithCancellation(token))
+            {
+                yield return new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
+            }
+        }
+
+        return BuildCoreAsync(StreamChunks(), token);
+    }
+
+    private static async Task<EphemeralAuditIndex> BuildCoreAsync(
+        IAsyncEnumerable<ClassicAuditPageStats[]> statChunks,
         CancellationToken token)
     {
         string tempPath = Path.Combine(Path.GetTempPath(), $"pnp-audit-export-{Guid.NewGuid():N}.db");
@@ -87,6 +121,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
                     """
                     PRAGMA journal_mode = OFF;
                     PRAGMA synchronous = OFF;
+                    PRAGMA cache_size = -2000;
                     CREATE TABLE AuditAgg (
                         LocatorKey TEXT PRIMARY KEY,
                         Views INTEGER NOT NULL,
@@ -125,16 +160,8 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             SqliteParameter pUserKey = insertUser.Parameters.Add("$k", SqliteType.Text);
             SqliteParameter pUserHash = insertUser.Parameters.Add("$u", SqliteType.Text);
 
-            await foreach (AnalysisReportRowEntry auditEntry in context.AnalysisReportRows.AsNoTracking()
-                               .Where(row => row.AnalysisRunId == analysisRunId &&
-                                             row.Kind == ClassicCompatibility.AuditKind)
-                               .OrderBy(row => row.Ordinal)
-                               .ThenBy(row => row.RowKey)
-                               .AsAsyncEnumerable()
-                               .WithCancellation(token))
+            await foreach (ClassicAuditPageStats[] stats in statChunks.WithCancellation(token))
             {
-                ClassicAuditPageStats[] stats =
-                    new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
                 foreach (ClassicAuditPageStats stat in stats)
                 {
                     if (stat.PageUrl == null) continue;
@@ -233,6 +260,8 @@ internal sealed class ClassicReportStream : IAsyncDisposable
 {
     private readonly ScanContext context;
     private readonly EphemeralAuditIndex? auditIndex;
+    private readonly IDisposable? manifestOwner;
+    private readonly ClassicCompatibilityPayload? legacyV1Payload;
     private readonly Func<string, ClassicCompatibilityWebPayload, CancellationToken,
         Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>>> readWebMeasurements;
 
@@ -244,8 +273,10 @@ internal sealed class ClassicReportStream : IAsyncDisposable
         ClassicCollectionScope scope,
         ClassicPageAuditChunkSource[] auditChunks,
         EphemeralAuditIndex? auditIndex,
+        IDisposable? manifestOwner,
         Func<string, ClassicCompatibilityWebPayload, CancellationToken,
-            Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>>> readWebMeasurements)
+            Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>>> readWebMeasurements,
+        ClassicCompatibilityPayload? legacyV1Payload = null)
     {
         this.context = context;
         AssessmentId = assessmentId;
@@ -254,7 +285,9 @@ internal sealed class ClassicReportStream : IAsyncDisposable
         Scope = scope;
         AuditChunks = auditChunks;
         this.auditIndex = auditIndex;
+        this.manifestOwner = manifestOwner;
         this.readWebMeasurements = readWebMeasurements;
+        this.legacyV1Payload = legacyV1Payload;
     }
 
     internal Guid AssessmentId { get; }
@@ -262,25 +295,59 @@ internal sealed class ClassicReportStream : IAsyncDisposable
     internal Guid SnapshotId { get; }
     internal ClassicCollectionScope Scope { get; }
     internal ClassicPageAuditChunkSource[] AuditChunks { get; }
+    internal ClassicCompatibilityPayload? LegacyV1Payload => legacyV1Payload;
     internal Func<string?, string?, AggregatedAuditUsage?>? AuditLookup =>
         auditIndex == null ? null : auditIndex.LookupAggregated;
 
-    /// <summary>Streams verified per-Web publications ordered by SiteUrl and WebUrl.</summary>
+    /// <summary>Streams verified per-Web publications ordered by SiteUrl and WebUrl using PK_AnalysisReportRows (zero temp sort).</summary>
     internal async IAsyncEnumerable<(string WebKey, ClassicCompatibilityWebPayload Payload)> StreamWebsAsync(
         [EnumeratorCancellation] CancellationToken token)
     {
+        if (legacyV1Payload != null)
+        {
+            ILookup<string, ClassicPageRow> pagesByWeb =
+                legacyV1Payload.Pages.ToLookup(p => CollectionJson.WebKey(p.SiteUrl, p.WebUrl), StringComparer.Ordinal);
+            ILookup<string, ClassicPageWebPart> partsByWeb =
+                legacyV1Payload.Parts.ToLookup(p => CollectionJson.WebKey(p.SiteUrl, p.WebUrl), StringComparer.Ordinal);
+            ILookup<string, ClassicPageDiscovery> discByWeb =
+                legacyV1Payload.Discovery
+                    .Where(d => !string.IsNullOrEmpty(d.SiteUrl) && !string.IsNullOrEmpty(d.WebUrl))
+                    .ToLookup(d => CollectionJson.WebKey(d.SiteUrl, d.WebUrl), StringComparer.Ordinal);
+            ILookup<string, SPFile> filesByWeb =
+                legacyV1Payload.Files.ToLookup(f => CollectionJson.WebKey(f.SiteUrl ?? "", f.WebUrl ?? ""), StringComparer.Ordinal);
+            Dictionary<string, ClassicComponentSource> componentsByWeb = legacyV1Payload.Components
+                .ToDictionary(c => CollectionJson.WebKey(c.SiteUrl, c.WebUrl), StringComparer.Ordinal);
+
+            foreach (WebFacts web in legacyV1Payload.Webs
+                         .OrderBy(w => w.SiteUrl, StringComparer.Ordinal)
+                         .ThenBy(w => w.WebUrl, StringComparer.Ordinal))
+            {
+                token.ThrowIfCancellationRequested();
+                string key = CollectionJson.WebKey(web.SiteUrl, web.WebUrl);
+                yield return (key, new ClassicCompatibilityWebPayload(
+                    web,
+                    pagesByWeb[key].ToArray(),
+                    partsByWeb[key].ToArray(),
+                    discByWeb[key].ToArray(),
+                    filesByWeb[key].ToArray(),
+                    componentsByWeb.GetValueOrDefault(key)));
+            }
+
+            yield break;
+        }
+
         await foreach (AnalysisReportRowEntry entry in context.AnalysisReportRows.AsNoTracking()
                            .Where(row => row.AnalysisRunId == AnalysisRunId &&
                                          row.Kind == ClassicCompatibility.WebKind)
-                           .OrderBy(row => row.Ordinal)
-                           .ThenBy(row => row.RowKey)
+                           .OrderBy(row => row.RowKey)
                            .AsAsyncEnumerable()
                            .WithCancellation(token))
         {
             ClassicCompatibilityWebPayload payload =
                 new VersionedJson(entry.PayloadJson).DeserializeValue<ClassicCompatibilityWebPayload>() ??
                 throw new SnapshotIntegrityException("Classic compatibility Web publication is missing.");
-            yield return (entry.RowKey, payload);
+            string webKey = CollectionJson.WebKey(payload.Web.SiteUrl, payload.Web.WebUrl);
+            yield return (webKey, payload);
         }
     }
 
@@ -290,7 +357,11 @@ internal sealed class ClassicReportStream : IAsyncDisposable
         ClassicCompatibilityWebPayload webPayload,
         CancellationToken token) => readWebMeasurements(webKey, webPayload, token);
 
-    public ValueTask DisposeAsync() => auditIndex?.DisposeAsync() ?? ValueTask.CompletedTask;
+    public async ValueTask DisposeAsync()
+    {
+        if (auditIndex != null) await auditIndex.DisposeAsync();
+        manifestOwner?.Dispose();
+    }
 }
 
 /// <summary>
@@ -299,7 +370,8 @@ internal sealed class ClassicReportStream : IAsyncDisposable
 internal sealed partial class PipelineStore
 {
     /// <summary>
-    /// Validates the latest Classic analysis and opens a per-Web streaming report handle in O(1 Web) memory.
+    /// Validates the latest finished Classic analysis (supporting both streaming v2 and read-only finished v1 publications)
+    /// and opens a per-Web streaming report handle in O(1 Web) memory.
     /// Returns null for historical assessments without a native pipeline.
     /// </summary>
     internal static async Task<ClassicReportStream?> OpenClassicReportStreamAsync(
@@ -310,46 +382,110 @@ internal sealed partial class PipelineStore
         PhaseRunRow? phase = await ResolveFinishedClassicAnalysisAsync(context, assessmentId, token);
         if (phase == null) return null;
 
-        PinnedManifest manifest = await AnalysisManifestAsync(context, phase.RunId, token);
-        await VerifyReportsDigestAsync(context, phase.RunId, token);
+        AnalysisRunRow run = await context.AnalysisRuns.AsNoTracking()
+            .SingleAsync(x => x.AnalysisRunId == phase.RunId, token);
+        if (run.RuleVersion != phase.RuleVersion || run.ParametersJson != PipelineRunSettings.AnalysisParameters(phase))
+            throw new SnapshotIntegrityException("The analysis run's pinned rule or parameters changed.");
+        SourceSnapshotRow snapshot = await context.SourceSnapshots.AsNoTracking()
+            .SingleAsync(x => x.SnapshotId == run.SnapshotId, token);
 
-        AnalysisReportRowEntry scopeEntry = await context.AnalysisReportRows.AsNoTracking()
-            .SingleOrDefaultAsync(
-                row => row.AnalysisRunId == phase.RunId && row.Kind == ClassicCompatibility.ScopeKind,
-                token) ?? throw new SnapshotIntegrityException("Classic compatibility scope publication is missing.");
-        ClassicCompatibilityScopePayload scopePayload =
-            new VersionedJson(scopeEntry.PayloadJson).DeserializeValue<ClassicCompatibilityScopePayload>() ??
-            throw new SnapshotIntegrityException("Classic compatibility scope publication is missing.");
-
-        SnapshotSeal seal = await ReadSealAsync(context, phase.SnapshotId, token);
-        List<ClassicPageAuditChunkSource> chunks = [];
-        foreach (Guid auditChunkId in scopePayload.AuditChunkObservationIds ?? [])
+        StreamedManifest streamed = await ValidateSnapshotForExportAsync(context, snapshot, token);
+        PinnedManifest manifest = new(streamed, snapshot.SealedAtUtc!.Value);
+        try
         {
-            SourceRecord record = await ReadSelectedObservationAsync(context, seal, auditChunkId, manifest, token);
-            if (CollectionJson.Kind(record) == "AuditChunk")
-                chunks.Add(CollectionJson.Read<ClassicPageAuditChunkSource>(record.Artifact.GetBytes()));
+            if (manifest.Digest != run.ManifestDigest || run.ModuleKey != snapshot.ModuleKey)
+                throw new SnapshotIntegrityException("The analysis run's pinned input differs from its selected snapshot.");
+
+            await VerifyReportsDigestAsync(context, phase.RunId, token);
+            SnapshotSeal seal = await ReadSealAsync(context, phase.SnapshotId, token);
+
+            Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>> ReadMeasurementsForWebAsync(
+                string webKey,
+                ClassicCompatibilityWebPayload webPayload,
+                CancellationToken ct) =>
+                ReadWebMeasurementsCoreAsync(context, phase.SnapshotId, seal, manifest, webKey, webPayload, ct);
+
+            if (snapshot.FormatVersion == SnapshotManifest.LegacyFormatVersion)
+            {
+                AnalysisReportRowEntry legacyEntry = await context.AnalysisReportRows.AsNoTracking()
+                    .SingleOrDefaultAsync(
+                        row => row.AnalysisRunId == phase.RunId && row.Kind == "ClassicCompatibility",
+                        token) ?? throw new SnapshotIntegrityException("Classic publication is missing.");
+                ClassicCompatibilityPayload legacyPayload =
+                    new VersionedJson(legacyEntry.PayloadJson).DeserializeValue<ClassicCompatibilityPayload>() ??
+                    throw new SnapshotIntegrityException("Classic publication is missing.");
+
+                List<ClassicPageAuditChunkSource> legacyChunks = [];
+                string auditPrefix = "AuditChunk:";
+                string auditUpper = NextPrefix(auditPrefix);
+                await foreach (SourceObservationRow obs in context.SourceObservations.AsNoTracking()
+                                   .Where(x => x.SnapshotId == phase.SnapshotId &&
+                                               string.Compare(x.SourceIdentity, auditPrefix) >= 0 &&
+                                               string.Compare(x.SourceIdentity, auditUpper) < 0)
+                                   .OrderBy(x => x.SourceIdentity)
+                                   .AsAsyncEnumerable()
+                                   .WithCancellation(token))
+                {
+                    SourceRecord rec = ValidateAndDetachObservation(seal, obs, manifest);
+                    if (CollectionJson.Kind(rec) == "AuditChunk")
+                        legacyChunks.Add(CollectionJson.Read<ClassicPageAuditChunkSource>(rec.Artifact.GetBytes()));
+                }
+
+                EphemeralAuditIndex? legacyAuditIndex =
+                    !legacyPayload.Scope.Options.SkipUsageInformation && legacyChunks.Any(c => c.Status == "succeeded")
+                        ? await EphemeralAuditIndex.BuildFromStatsAsync(legacyPayload.Audit, token)
+                        : null;
+
+                return new(
+                    context,
+                    assessmentId,
+                    phase.RunId,
+                    phase.SnapshotId,
+                    legacyPayload.Scope,
+                    legacyChunks.ToArray(),
+                    legacyAuditIndex,
+                    manifest,
+                    ReadMeasurementsForWebAsync,
+                    legacyPayload);
+            }
+
+            AnalysisReportRowEntry scopeEntry = await context.AnalysisReportRows.AsNoTracking()
+                .SingleOrDefaultAsync(
+                    row => row.AnalysisRunId == phase.RunId && row.Kind == ClassicCompatibility.ScopeKind,
+                    token) ?? throw new SnapshotIntegrityException("Classic compatibility scope publication is missing.");
+            ClassicCompatibilityScopePayload scopePayload =
+                new VersionedJson(scopeEntry.PayloadJson).DeserializeValue<ClassicCompatibilityScopePayload>() ??
+                throw new SnapshotIntegrityException("Classic compatibility scope publication is missing.");
+
+            List<ClassicPageAuditChunkSource> chunks = [];
+            foreach (Guid auditChunkId in scopePayload.AuditChunkObservationIds ?? [])
+            {
+                SourceRecord record = await ReadSelectedObservationAsync(context, seal, auditChunkId, manifest, token);
+                if (CollectionJson.Kind(record) == "AuditChunk")
+                    chunks.Add(CollectionJson.Read<ClassicPageAuditChunkSource>(record.Artifact.GetBytes()));
+            }
+
+            EphemeralAuditIndex? auditIndex =
+                !scopePayload.Scope.Options.SkipUsageInformation && chunks.Any(c => c.Status == "succeeded")
+                    ? await EphemeralAuditIndex.BuildAsync(context, phase.RunId, token)
+                    : null;
+
+            return new(
+                context,
+                assessmentId,
+                phase.RunId,
+                phase.SnapshotId,
+                scopePayload.Scope,
+                chunks.ToArray(),
+                auditIndex,
+                manifest,
+                ReadMeasurementsForWebAsync);
         }
-
-        EphemeralAuditIndex? auditIndex =
-            !scopePayload.Scope.Options.SkipUsageInformation && chunks.Any(c => c.Status == "succeeded")
-                ? await EphemeralAuditIndex.BuildAsync(context, phase.RunId, token)
-                : null;
-
-        Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>> ReadMeasurementsForWebAsync(
-            string webKey,
-            ClassicCompatibilityWebPayload webPayload,
-            CancellationToken ct) =>
-            ReadWebMeasurementsCoreAsync(context, phase.SnapshotId, seal, manifest, webKey, webPayload, ct);
-
-        return new(
-            context,
-            assessmentId,
-            phase.RunId,
-            phase.SnapshotId,
-            scopePayload.Scope,
-            chunks.ToArray(),
-            auditIndex,
-            ReadMeasurementsForWebAsync);
+        catch
+        {
+            manifest.Dispose();
+            throw;
+        }
     }
 
     private static async Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>> ReadWebMeasurementsCoreAsync(
@@ -412,6 +548,22 @@ internal sealed partial class PipelineStore
         await using ClassicReportStream? stream = await OpenClassicReportStreamAsync(context, assessmentId, token);
         if (stream == null) return null;
 
+        if (stream.LegacyV1Payload is ClassicCompatibilityPayload legacyPayload)
+        {
+            Dictionary<PageIdentity, ClassicPageMeasurements> legacyMeasurements = [];
+            await foreach ((string webKey, ClassicCompatibilityWebPayload web) in stream.StreamWebsAsync(token))
+            {
+                foreach (KeyValuePair<PageIdentity, ClassicPageMeasurements> item in
+                         await stream.ReadMeasurementsForWebAsync(webKey, web, token))
+                    legacyMeasurements[item.Key] = item.Value;
+            }
+
+            return new(assessmentId, stream.AnalysisRunId, stream.SnapshotId, legacyPayload, stream.AuditChunks)
+            {
+                Measurements = legacyMeasurements,
+            };
+        }
+
         AnalysisReportRowEntry scopeEntry = await context.AnalysisReportRows.AsNoTracking()
             .SingleAsync(row => row.AnalysisRunId == stream.AnalysisRunId && row.Kind == ClassicCompatibility.ScopeKind, token);
         ClassicCompatibilityScopePayload scopePayload =
@@ -441,8 +593,7 @@ internal sealed partial class PipelineStore
         await foreach (AnalysisReportRowEntry discoveryEntry in context.AnalysisReportRows.AsNoTracking()
                            .Where(row => row.AnalysisRunId == stream.AnalysisRunId &&
                                          row.Kind == ClassicCompatibility.DiscoveryKind)
-                           .OrderBy(row => row.Ordinal)
-                           .ThenBy(row => row.RowKey)
+                           .OrderBy(row => row.RowKey)
                            .AsAsyncEnumerable()
                            .WithCancellation(token))
         {
@@ -454,8 +605,7 @@ internal sealed partial class PipelineStore
         List<ClassicAuditPageStats> audit = [];
         await foreach (AnalysisReportRowEntry auditEntry in context.AnalysisReportRows.AsNoTracking()
                            .Where(row => row.AnalysisRunId == stream.AnalysisRunId && row.Kind == ClassicCompatibility.AuditKind)
-                           .OrderBy(row => row.Ordinal)
-                           .ThenBy(row => row.RowKey)
+                           .OrderBy(row => row.RowKey)
                            .AsAsyncEnumerable()
                            .WithCancellation(token))
         {

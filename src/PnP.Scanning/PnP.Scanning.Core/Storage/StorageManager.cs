@@ -923,6 +923,7 @@ namespace PnP.Scanning.Core.Storage
             var dbContext = new ScanContext(scanId);
             dbContext.ChangeTracker.AutoDetectChangesEnabled = false;
             dbContext.ChangeTracker.LazyLoadingEnabled = false;
+            dbContext.ChangeTracker.QueryTrackingBehavior = QueryTrackingBehavior.NoTracking;
 
             // Ensure the db was upgraded to the latest model
             await dbContext.Database.MigrateAsync();
@@ -1197,77 +1198,70 @@ namespace PnP.Scanning.Core.Storage
             Log.Information("ComputeAndStoreWebPageRollupsAsync succeeded");
         }
 
-        // T9: build the scan-wide unique web part inventory (mirrors the old scanner's UniqueWebParts.csv,
-        // plus a page count). Streams ordered web parts in O(distinct types) memory and writes after the reader closes.
+        // T9: build the scan-wide unique web part inventory in O(1) RAM by keyset-streaming bounded batches of
+        // distinct WebPartType values and flushing each batch after closing its reader.
         internal static async Task PopulateWebPartUniqueAsync(
             ScanContext dbContext,
             Guid scanId,
             WebPartMappingManager mappingManager)
         {
-            List<ClassicWebPartUnique> uniques = [];
-            string currentType = null;
-            string prevSite = null;
-            string prevWeb = null;
-            string prevPage = null;
-            int distinctPages = 0;
-
-            void FlushType()
+            const int typeBatchSize = 50;
+            string afterType = null;
+            while (true)
             {
-                if (currentType == null) return;
-                uniques.Add(new ClassicWebPartUnique
+                IQueryable<string> typeQuery = dbContext.ClassicPageWebParts.AsNoTracking()
+                    .Where(wp => wp.ScanId == scanId)
+                    .Select(wp => wp.WebPartType);
+                if (afterType != null)
                 {
-                    ScanId = scanId,
-                    WebPartType = currentType,
-                    InMappingFile = mappingManager.InMappingFile(currentType),
-                    PageCount = distinctPages,
-                });
-            }
-
-            await foreach (var wp in dbContext.ClassicPageWebParts.AsNoTracking()
-                               .Where(wp => wp.ScanId == scanId)
-                               .OrderBy(wp => wp.WebPartType)
-                               .ThenBy(wp => wp.SiteUrl)
-                               .ThenBy(wp => wp.WebUrl)
-                               .ThenBy(wp => wp.PageUrl)
-                               .Select(wp => new { wp.WebPartType, wp.SiteUrl, wp.WebUrl, wp.PageUrl })
-                               .AsAsyncEnumerable())
-            {
-                if (currentType != wp.WebPartType)
-                {
-                    FlushType();
-                    currentType = wp.WebPartType;
-                    prevSite = wp.SiteUrl;
-                    prevWeb = wp.WebUrl;
-                    prevPage = wp.PageUrl;
-                    distinctPages = 1;
+                    string cursor = afterType;
+                    typeQuery = typeQuery.Where(t => string.Compare(EF.Functions.Collate(t, "BINARY"), cursor) > 0);
                 }
-                else if (prevSite != wp.SiteUrl || prevWeb != wp.WebUrl || prevPage != wp.PageUrl)
+
+                List<string> types = await typeQuery
+                    .Distinct()
+                    .OrderBy(t => EF.Functions.Collate(t, "BINARY"))
+                    .Take(typeBatchSize)
+                    .ToListAsync();
+                if (types.Count == 0) break;
+
+                foreach (string type in types)
                 {
-                    prevSite = wp.SiteUrl;
-                    prevWeb = wp.WebUrl;
-                    prevPage = wp.PageUrl;
-                    distinctPages++;
+                    string prevSite = null;
+                    string prevWeb = null;
+                    string prevPage = null;
+                    int distinctPages = 0;
+                    await foreach (var wp in dbContext.ClassicPageWebParts.AsNoTracking()
+                                       .Where(w => w.ScanId == scanId && w.WebPartType == type)
+                                       .OrderBy(w => w.SiteUrl)
+                                       .ThenBy(w => w.WebUrl)
+                                       .ThenBy(w => w.PageUrl)
+                                       .Select(w => new { w.SiteUrl, w.WebUrl, w.PageUrl })
+                                       .AsAsyncEnumerable())
+                    {
+                        if (prevSite != wp.SiteUrl || prevWeb != wp.WebUrl || prevPage != wp.PageUrl)
+                        {
+                            prevSite = wp.SiteUrl;
+                            prevWeb = wp.WebUrl;
+                            prevPage = wp.PageUrl;
+                            distinctPages++;
+                        }
+                    }
+
+                    dbContext.ClassicWebPartUniques.Add(new ClassicWebPartUnique
+                    {
+                        ScanId = scanId,
+                        WebPartType = type,
+                        InMappingFile = mappingManager.InMappingFile(type),
+                        PageCount = distinctPages,
+                    });
                 }
-            }
 
-            FlushType();
-
-            int buffered = 0;
-            foreach (ClassicWebPartUnique unique in uniques)
-            {
-                dbContext.ClassicWebPartUniques.Add(unique);
-                if (++buffered >= 200)
-                {
-                    await dbContext.SaveChangesAsync();
-                    dbContext.ChangeTracker.Clear();
-                    buffered = 0;
-                }
-            }
-
-            if (buffered > 0)
-            {
                 await dbContext.SaveChangesAsync();
                 dbContext.ChangeTracker.Clear();
+
+                afterType = types[^1];
+                if (types.Count < typeBatchSize) break;
             }
 
             Log.Information("PopulateWebPartUniqueAsync succeeded");
@@ -1302,52 +1296,59 @@ namespace PnP.Scanning.Core.Storage
 
                 foreach (string siteUrl in siteUrls)
                 {
-                    HashSet<string> publishingWebUrls = new(StringComparer.Ordinal);
-                    int webCount = 0;
-                    int pageCount = 0;
-                    await foreach (var web in dbContext.ClassicWebSummaries.AsNoTracking()
-                                       .Where(w => w.ScanId == scanId && w.SiteUrl == siteUrl &&
-                                                   (w.IsClassicPublishingSite || w.ClassicPublishingPages > 0))
-                                       .Select(w => new { w.WebUrl, w.ClassicPublishingPages })
-                                       .AsAsyncEnumerable())
-                    {
-                        publishingWebUrls.Add(web.WebUrl);
-                        webCount++;
-                        pageCount += web.ClassicPublishingPages;
-                    }
+                    var totals = await dbContext.ClassicWebSummaries.AsNoTracking()
+                        .Where(w => w.ScanId == scanId && w.SiteUrl == siteUrl &&
+                                    (w.IsClassicPublishingSite || w.ClassicPublishingPages > 0))
+                        .GroupBy(_ => 1)
+                        .Select(g => new
+                        {
+                            WebCount = g.Count(),
+                            PageCount = g.Sum(w => w.ClassicPublishingPages),
+                        })
+                        .SingleAsync();
 
-                    SortedSet<string> siteMasters = new(StringComparer.OrdinalIgnoreCase);
-                    SortedSet<string> systemMasters = new(StringComparer.OrdinalIgnoreCase);
-                    await foreach (var ext in dbContext.ClassicExtensibilities.AsNoTracking()
-                                       .Where(e => e.ScanId == scanId && e.SiteUrl == siteUrl)
-                                       .Select(e => new { e.WebUrl, e.MasterPage, e.CustomMasterPage })
-                                       .AsAsyncEnumerable())
-                    {
-                        if (!publishingWebUrls.Contains(ext.WebUrl)) continue;
-                        if (!string.IsNullOrEmpty(ext.CustomMasterPage)) siteMasters.Add(ext.CustomMasterPage);
-                        if (!string.IsNullOrEmpty(ext.MasterPage)) systemMasters.Add(ext.MasterPage);
-                    }
+                    // Join against publishing webs directly in SQLite so we never hold a site's Web URLs in RAM.
+                    IQueryable<ClassicExtensibility> pubExt =
+                        from ext in dbContext.ClassicExtensibilities.AsNoTracking()
+                        join w in dbContext.ClassicWebSummaries.AsNoTracking()
+                            on new { ext.ScanId, ext.SiteUrl, ext.WebUrl } equals new { w.ScanId, w.SiteUrl, w.WebUrl }
+                        where ext.ScanId == scanId && ext.SiteUrl == siteUrl &&
+                              (w.IsClassicPublishingSite || w.ClassicPublishingPages > 0)
+                        select ext;
 
-                    SortedSet<string> layouts = new(StringComparer.OrdinalIgnoreCase);
-                    DateTime? lastUpdate = null;
-                    await foreach (var page in dbContext.ClassicPages.AsNoTracking()
-                                       .Where(p => p.ScanId == scanId && p.SiteUrl == siteUrl &&
-                                                   p.PageType == ClassicPageRules.PublishingPage)
-                                       .Select(p => new { p.Layout, p.ModifiedAt })
-                                       .AsAsyncEnumerable())
-                    {
-                        if (!string.IsNullOrEmpty(page.Layout)) layouts.Add(page.Layout);
-                        if (page.ModifiedAt != DateTime.MinValue && page.ModifiedAt != DateTime.MaxValue &&
-                            (lastUpdate == null || page.ModifiedAt > lastUpdate))
-                            lastUpdate = page.ModifiedAt;
-                    }
+                    SortedSet<string> siteMasters = new(
+                        await pubExt.Where(e => !string.IsNullOrEmpty(e.CustomMasterPage))
+                            .Select(e => e.CustomMasterPage)
+                            .Distinct()
+                            .ToListAsync(),
+                        StringComparer.OrdinalIgnoreCase);
+                    SortedSet<string> systemMasters = new(
+                        await pubExt.Where(e => !string.IsNullOrEmpty(e.MasterPage))
+                            .Select(e => e.MasterPage)
+                            .Distinct()
+                            .ToListAsync(),
+                        StringComparer.OrdinalIgnoreCase);
+
+                    IQueryable<ClassicPage> pubPages = dbContext.ClassicPages.AsNoTracking()
+                        .Where(p => p.ScanId == scanId && p.SiteUrl == siteUrl &&
+                                    p.PageType == ClassicPageRules.PublishingPage);
+                    SortedSet<string> layouts = new(
+                        await pubPages.Where(p => !string.IsNullOrEmpty(p.Layout))
+                            .Select(p => p.Layout)
+                            .Distinct()
+                            .ToListAsync(),
+                        StringComparer.OrdinalIgnoreCase);
+                    DateTime? lastUpdate = await pubPages
+                        .Where(p => p.ModifiedAt != DateTime.MinValue && p.ModifiedAt != DateTime.MaxValue)
+                        .Select(p => (DateTime?)p.ModifiedAt)
+                        .MaxAsync();
 
                     dbContext.ClassicPublishingSiteSummaries.Add(new ClassicPublishingSiteSummary
                     {
                         ScanId = scanId,
                         SiteUrl = siteUrl,
-                        NumberOfWebs = webCount,
-                        NumberOfPages = pageCount,
+                        NumberOfWebs = totals.WebCount,
+                        NumberOfPages = totals.PageCount,
                         UsedSiteMasterPages = siteMasters.Count > 0 ? string.Join(",", siteMasters) : null,
                         UsedSystemMasterPages = systemMasters.Count > 0 ? string.Join(",", systemMasters) : null,
                         UsedPageLayouts = layouts.Count > 0 ? string.Join(",", layouts) : null,

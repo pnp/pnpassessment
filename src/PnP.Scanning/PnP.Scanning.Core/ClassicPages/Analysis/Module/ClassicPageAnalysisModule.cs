@@ -466,7 +466,7 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         }
 
         if (!webCtx.ItemQueries.State.Succeeded && !scope.Options.HomePageOnly)
-            Add("content:query-scope", null, webCtx.ItemQueries.State, "ListItemQueries");
+            Add($"content:query-scope:{webCtx.WebKey}", null, webCtx.ItemQueries.State, "ListItemQueries");
         foreach (ListItemBatch batch in webCtx.ItemBatches)
             if (!batch.State.Succeeded)
                 Add($"content:{batch.ListId:D}:{batch.PageOrdinal}", batch.ListId, batch.State, "ListItemAcquisition");

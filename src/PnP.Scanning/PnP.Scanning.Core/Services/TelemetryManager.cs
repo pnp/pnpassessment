@@ -281,16 +281,203 @@ namespace PnP.Scanning.Core.Services
         /// </summary>
         internal static void BuildClassicMetrics(ScanContext dbContext, Dictionary<string, double> metric)
         {
-            Dictionary<string, int> handlers = new(StringComparer.Ordinal);
-            Dictionary<(Guid SiteCollectionId, Guid FileUniqueId), string> reportedFiles =
-                PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.SelectedFilePageTypes(
-                    dbContext,
-                    handlers);
-            BuildClassicMetrics(dbContext, metric, reportedFiles);
-            if (reportedFiles != null)
+            bool hasNative = dbContext.PhaseRuns.AsNoTracking()
+                .Any(run => run.ModuleKey == PnP.Scanning.Core.ClassicPages.ClassicPageModule.Key);
+            if (!hasNative)
             {
-                AddHandlerMetrics(metric, handlers);
+                BuildClassicMetrics(dbContext, metric, reportedFiles: null);
+                return;
             }
+
+            // Stream one (SiteUrl, WebUrl) group at a time so neither selected SPFiles nor reported Page URLs
+            // ever accumulate across the whole tenant in RAM.
+            Dictionary<string, int> handlers = new(StringComparer.Ordinal);
+            HashSet<string> reportedWebPartTypes = new(StringComparer.Ordinal);
+
+            int pageCount = 0;
+            int wikiPageCount = 0;
+            int webPartPageCount = 0;
+            int aspxPageCount = 0;
+            int publishingPageCount = 0;
+            int blogPageCount = 0;
+            int delveBlogPageCount = 0;
+            int homePageCount = 0;
+            int uncustomizedHomePageCount = 0;
+            int pagesWithWebParts = 0;
+            int mappableWebPartPages = 0;
+            int unmappedWebPartPages = 0;
+            double mappingPercentageSum = 0;
+            int webPartCount = 0;
+
+            void ProcessWeb(
+                string siteUrl,
+                string webUrl,
+                Dictionary<(Guid SiteCollectionId, Guid FileUniqueId), string> webReportedFiles)
+            {
+                HashSet<string> webReportedPages = new(StringComparer.Ordinal);
+                foreach (ClassicPage page in dbContext.ClassicPages.AsNoTracking()
+                             .Where(p => p.SiteUrl == siteUrl && p.WebUrl == webUrl))
+                {
+                    string pageType = ReportedPageType(page, webReportedFiles);
+                    if (pageType == null) continue;
+                    webReportedPages.Add(page.PageUrl);
+                    pageCount++;
+
+                    switch (pageType)
+                    {
+                        case ClassicPageRules.WikiPage:
+                            wikiPageCount++;
+                            break;
+                        case ClassicPageRules.WebPartPage:
+                            webPartPageCount++;
+                            break;
+                        case ClassicPageRules.ASPXPage:
+                            aspxPageCount++;
+                            break;
+                        case ClassicPageRules.PublishingPage:
+                            publishingPageCount++;
+                            break;
+                        case ClassicPageRules.BlogPage:
+                            blogPageCount++;
+                            break;
+                        case ClassicPageRules.DelveBlogPage:
+                            delveBlogPageCount++;
+                            break;
+                    }
+
+                    if (page.HomePage == true) homePageCount++;
+                    if (page.UncustomizedHomePage) uncustomizedHomePageCount++;
+                    if (page.WebPartCount > 0)
+                    {
+                        pagesWithWebParts++;
+                        mappingPercentageSum += page.MappingPercentage;
+                        if (page.MappingPercentage >= 100) mappableWebPartPages++;
+                        else unmappedWebPartPages++;
+                    }
+                }
+
+                if (webReportedPages.Count > 0)
+                {
+                    foreach (var wp in dbContext.ClassicPageWebParts.AsNoTracking()
+                                 .Where(w => w.SiteUrl == siteUrl && w.WebUrl == webUrl)
+                                 .Select(w => new { w.PageUrl, w.WebPartType }))
+                    {
+                        if (!webReportedPages.Contains(wp.PageUrl)) continue;
+                        reportedWebPartTypes.Add(wp.WebPartType);
+                        webPartCount++;
+                    }
+                }
+            }
+
+            // Keyset-iterate distinct (SiteUrl, WebUrl) pairs from SPFiles UNION ClassicPages in O(1) RAM.
+            System.Data.Common.DbConnection conn = dbContext.Database.GetDbConnection();
+            bool opened = conn.State != System.Data.ConnectionState.Open;
+            if (opened) conn.Open();
+            try
+            {
+                string lastSite = null;
+                string lastWeb = null;
+                while (true)
+                {
+                    List<(string SiteUrl, string WebUrl)> webBatch = new(128);
+                    using (System.Data.Common.DbCommand cmd = conn.CreateCommand())
+                    {
+                        if (lastSite == null)
+                        {
+                            cmd.CommandText =
+                                """
+                                SELECT SiteUrl, WebUrl FROM (
+                                    SELECT DISTINCT SiteUrl, WebUrl FROM SPFiles WHERE SiteUrl IS NOT NULL AND WebUrl IS NOT NULL
+                                    UNION
+                                    SELECT DISTINCT SiteUrl, WebUrl FROM ClassicPages WHERE SiteUrl IS NOT NULL AND WebUrl IS NOT NULL
+                                )
+                                ORDER BY SiteUrl, WebUrl
+                                LIMIT 128;
+                                """;
+                        }
+                        else
+                        {
+                            cmd.CommandText =
+                                """
+                                SELECT SiteUrl, WebUrl FROM (
+                                    SELECT DISTINCT SiteUrl, WebUrl FROM SPFiles WHERE SiteUrl IS NOT NULL AND WebUrl IS NOT NULL
+                                    UNION
+                                    SELECT DISTINCT SiteUrl, WebUrl FROM ClassicPages WHERE SiteUrl IS NOT NULL AND WebUrl IS NOT NULL
+                                )
+                                WHERE (SiteUrl > $s) OR (SiteUrl = $s AND WebUrl > $w)
+                                ORDER BY SiteUrl, WebUrl
+                                LIMIT 128;
+                                """;
+                            var ps = cmd.CreateParameter();
+                            ps.ParameterName = "$s";
+                            ps.Value = lastSite;
+                            cmd.Parameters.Add(ps);
+                            var pw = cmd.CreateParameter();
+                            pw.ParameterName = "$w";
+                            pw.Value = lastWeb;
+                            cmd.Parameters.Add(pw);
+                        }
+
+                        using System.Data.Common.DbDataReader reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                            webBatch.Add((reader.GetString(0), reader.GetString(1)));
+                    }
+
+                    if (webBatch.Count == 0) break;
+                    foreach ((string siteUrl, string webUrl) in webBatch)
+                    {
+                        Dictionary<(Guid SiteCollectionId, Guid FileUniqueId), string> webReportedFiles =
+                            PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.SelectedFilePageTypes(
+                                dbContext.SPFiles.AsNoTracking().Where(f => f.SiteUrl == siteUrl && f.WebUrl == webUrl),
+                                handlers);
+                        ProcessWeb(siteUrl, webUrl, webReportedFiles);
+                    }
+
+                    (lastSite, lastWeb) = webBatch[^1];
+                    if (webBatch.Count < 128) break;
+                }
+
+                // Include any SPFiles whose SiteUrl/WebUrl was null (only contributes to handler counts).
+                _ = PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.SelectedFilePageTypes(
+                    dbContext.SPFiles.AsNoTracking().Where(f => f.SiteUrl == null || f.WebUrl == null),
+                    handlers);
+            }
+            finally
+            {
+                if (opened) conn.Close();
+            }
+
+            int uniqueWebPartTypeCount = 0;
+            int mappableWebPartTypeCount = 0;
+            int unmappedWebPartTypeCount = 0;
+            foreach (ClassicWebPartUnique unique in dbContext.ClassicWebPartUniques.AsNoTracking())
+            {
+                if (!reportedWebPartTypes.Contains(unique.WebPartType)) continue;
+                uniqueWebPartTypeCount++;
+                if (unique.InMappingFile) mappableWebPartTypeCount++;
+                else unmappedWebPartTypeCount++;
+            }
+
+            metric.Add("ClassicPageCount", pageCount);
+            metric.Add("ClassicPageWikiCount", wikiPageCount);
+            metric.Add("ClassicPageWebPartPageCount", webPartPageCount);
+            metric.Add("ClassicPageASPXCount", aspxPageCount);
+            metric.Add("ClassicPagePublishingCount", publishingPageCount);
+            metric.Add("ClassicPageBlogCount", blogPageCount);
+            metric.Add("ClassicPageDelveBlogCount", delveBlogPageCount);
+            metric.Add("ClassicPageHomePageCount", homePageCount);
+            metric.Add("ClassicPageUncustomizedHomePageCount", uncustomizedHomePageCount);
+            metric.Add("ClassicPagePagesWithWebPartsCount", pagesWithWebParts);
+            metric.Add("ClassicPageMappableWebPartPagesCount", mappableWebPartPages);
+            metric.Add("ClassicPageUnmappedWebPartPagesCount", unmappedWebPartPages);
+            metric.Add(
+                "ClassicPageAvgMappingPercentage",
+                pagesWithWebParts > 0 ? mappingPercentageSum / pagesWithWebParts : 0);
+            metric.Add("ClassicPageWebPartCount", webPartCount);
+            metric.Add("ClassicPageUniqueWebPartTypeCount", uniqueWebPartTypeCount);
+            metric.Add("ClassicPageMappableWebPartTypeCount", mappableWebPartTypeCount);
+            metric.Add("ClassicPageUnmappedWebPartTypeCount", unmappedWebPartTypeCount);
+            AddHandlerMetrics(metric, handlers);
         }
 
         /// <summary>

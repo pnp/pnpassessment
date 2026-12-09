@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using CsvHelper;
 using CsvHelper.Configuration;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using PnP.Scanning.Core.ClassicPages.Analysis.Audit;
 using PnP.Scanning.Core.ClassicPages.Contracts.Page;
@@ -35,8 +36,20 @@ internal static class ClassicReportCsvProjection
         CsvConfiguration configuration,
         CancellationToken token = default)
     {
-        await ExportAspxAsync(context, assessmentId, directory, configuration, token);
+        // Validate the native publication (if any) BEFORE opening or overwriting any output CSV files.
         await using ClassicReportStream? stream = await PipelineStore.OpenClassicReportStreamAsync(context, assessmentId, token);
+        await ExportWithOpenedStreamAsync(context, assessmentId, stream, directory, configuration, token);
+    }
+
+    internal static async Task ExportWithOpenedStreamAsync(
+        ScanContext context,
+        Guid assessmentId,
+        ClassicReportStream? stream,
+        string directory,
+        CsvConfiguration configuration,
+        CancellationToken token = default)
+    {
+        await ExportAspxAsync(context, assessmentId, directory, configuration, token);
         if (stream == null)
         {
             long count = 0;
@@ -103,10 +116,7 @@ internal static class ClassicReportCsvProjection
         string? skipReason = usageStatus == null ? null : UsageSkipReason(stream.AuditChunks, usageStatus);
         string effectiveUsageStatus = usageStatus ?? "skipped";
 
-        Dictionary<string, bool> mappings = await context.ClassicWebPartUniques.AsNoTracking()
-            .Where(part => part.ScanId == assessment)
-            .ToDictionaryAsync(part => part.WebPartType, part => part.InMappingFile, token);
-        Dictionary<string, int> webPartPageCounts = new(StringComparer.Ordinal);
+        using EphemeralWebPartCounter webPartCounter = new();
 
         await using StreamWriter pagesWriter = new(Path.Combine(directory, PagesCsv), false, new UTF8Encoding(false));
         using CsvWriter pagesCsv = new(pagesWriter, configuration);
@@ -170,23 +180,54 @@ internal static class ClassicReportCsvProjection
         long omittedPageCount = 0;
 
         string? currentSiteUrl = null;
-        List<ClassicWebSummary> siteWebs = [];
+        ClassicCompatibility.SiteSummaryAccumulator siteAccumulator = new();
         int sitePublishingPages = 0;
         SortedSet<string> sitePublishingLayouts = new(StringComparer.Ordinal);
         DateTime? siteLastPublishingUpdate = null;
-        HashSet<string> emittedPublishingSites = new(StringComparer.Ordinal);
+
+        // Ordered merge cursor over ClassicPublishingSiteSummaries avoids holding an O(sites) emitted set in RAM.
+        await using IAsyncEnumerator<ClassicPublishingSiteSummary> extraPubCursor = context.ClassicPublishingSiteSummaries
+            .AsNoTracking()
+            .Where(site => site.ScanId == assessment)
+            .OrderBy(site => site.SiteUrl)
+            .AsAsyncEnumerable()
+            .GetAsyncEnumerator(token);
+        bool hasExtraPub = await extraPubCursor.MoveNextAsync();
+
+        async Task EmitExtraPublishingBeforeAsync(string? upToSiteUrlExclusive)
+        {
+            while (hasExtraPub &&
+                   (upToSiteUrlExclusive == null ||
+                    string.CompareOrdinal(extraPubCursor.Current.SiteUrl, upToSiteUrlExclusive) < 0))
+            {
+                ClassicPublishingSiteSummary extraPub = extraPubCursor.Current;
+                extraPub.NumberOfPages = 0;
+                extraPub.NumberOfWebs = 0;
+                extraPub.UsedPageLayouts = string.Empty;
+                extraPub.LastPageUpdateDate = null;
+                publishingCsv.WriteRecord(extraPub);
+                await publishingCsv.NextRecordAsync();
+                hasExtraPub = await extraPubCursor.MoveNextAsync();
+            }
+        }
 
         async Task FlushSiteAsync()
         {
             if (currentSiteUrl == null) return;
-            if (siteWebs.Count > 0)
+            if (siteAccumulator.WebCount > 0)
             {
-                sitesCsv.WriteRecord(ClassicCompatibility.BuildSite(assessment, currentSiteUrl, siteWebs));
+                sitesCsv.WriteRecord(siteAccumulator.Build(assessment, currentSiteUrl));
                 await sitesCsv.NextRecordAsync();
             }
 
-            ClassicPublishingSiteSummary? existingPub = await context.ClassicPublishingSiteSummaries.AsNoTracking()
-                .SingleOrDefaultAsync(site => site.ScanId == assessment && site.SiteUrl == currentSiteUrl, token);
+            await EmitExtraPublishingBeforeAsync(currentSiteUrl);
+            ClassicPublishingSiteSummary? existingPub = null;
+            if (hasExtraPub && string.Equals(extraPubCursor.Current.SiteUrl, currentSiteUrl, StringComparison.Ordinal))
+            {
+                existingPub = extraPubCursor.Current;
+                hasExtraPub = await extraPubCursor.MoveNextAsync();
+            }
+
             if (existingPub != null || sitePublishingPages > 0)
             {
                 ClassicPublishingSiteSummary pub = existingPub ?? new ClassicPublishingSiteSummary
@@ -195,15 +236,14 @@ internal static class ClassicReportCsvProjection
                     SiteUrl = currentSiteUrl,
                 };
                 pub.NumberOfPages = sitePublishingPages;
-                pub.NumberOfWebs = siteWebs.Count(web => web.IsClassicPublishingSite || web.ClassicPublishingPages > 0);
+                pub.NumberOfWebs = siteAccumulator.PublishingWebCount;
                 pub.UsedPageLayouts = string.Join(',', sitePublishingLayouts);
                 pub.LastPageUpdateDate = sitePublishingPages == 0 ? null : siteLastPublishingUpdate;
                 publishingCsv.WriteRecord(pub);
                 await publishingCsv.NextRecordAsync();
-                emittedPublishingSites.Add(currentSiteUrl);
             }
 
-            siteWebs.Clear();
+            siteAccumulator.Reset();
             sitePublishingPages = 0;
             sitePublishingLayouts.Clear();
             siteLastPublishingUpdate = null;
@@ -296,7 +336,7 @@ internal static class ClassicReportCsvProjection
                 }
 
                 foreach (KeyValuePair<string, HashSet<string>> pair in webPartPagesInWeb)
-                    webPartPageCounts[pair.Key] = webPartPageCounts.GetValueOrDefault(pair.Key) + pair.Value.Count;
+                    webPartCounter.Add(pair.Key, pair.Value.Count);
 
                 ClassicWebSummary? webSummary = await context.ClassicWebSummaries.AsNoTracking()
                     .SingleOrDefaultAsync(
@@ -334,27 +374,14 @@ internal static class ClassicReportCsvProjection
                         .OrderBy(code => code, StringComparer.Ordinal));
                     websCsv.WriteRecord(webSummary);
                     await websCsv.NextRecordAsync();
-                    siteWebs.Add(webSummary);
+                    siteAccumulator.Add(webSummary);
                 }
             }
 
             await FlushSiteAsync();
 
-            // Retain any ClassicPublishingSiteSummary rows whose site had no webs in the streamed publication.
-            await foreach (ClassicPublishingSiteSummary extraPub in context.ClassicPublishingSiteSummaries.AsNoTracking()
-                               .Where(site => site.ScanId == assessment)
-                               .OrderBy(site => site.SiteUrl)
-                               .AsAsyncEnumerable()
-                               .WithCancellation(token))
-            {
-                if (emittedPublishingSites.Contains(extraPub.SiteUrl)) continue;
-                extraPub.NumberOfPages = 0;
-                extraPub.NumberOfWebs = 0;
-                extraPub.UsedPageLayouts = string.Empty;
-                extraPub.LastPageUpdateDate = null;
-                publishingCsv.WriteRecord(extraPub);
-                await publishingCsv.NextRecordAsync();
-            }
+            // Emit any remaining ClassicPublishingSiteSummary rows whose site had no webs in the streamed publication.
+            await EmitExtraPublishingBeforeAsync(null);
         }
         finally
         {
@@ -362,23 +389,32 @@ internal static class ClassicReportCsvProjection
             if (usageWriter != null) await usageWriter.DisposeAsync();
         }
 
-        await WriteRowsAsync(
-            directory,
-            "classicwebpartunique.csv",
-            webPartPageCounts.OrderBy(pair => pair.Key, StringComparer.Ordinal)
-                .Select(pair => new ClassicWebPartUnique
+        await using (StreamWriter uniqueWriter = new(
+                         Path.Combine(directory, "classicwebpartunique.csv"),
+                         false,
+                         new UTF8Encoding(false)))
+        using (CsvWriter uniqueCsv = new(uniqueWriter, configuration))
+        {
+            uniqueCsv.WriteHeader<ClassicWebPartUnique>();
+            await uniqueCsv.NextRecordAsync();
+            foreach ((string webPartType, int pageCount) in webPartCounter.ReadOrdered())
+            {
+                bool? mapped = await context.ClassicWebPartUniques.AsNoTracking()
+                    .Where(part => part.ScanId == assessment && part.WebPartType == webPartType)
+                    .Select(part => (bool?)part.InMappingFile)
+                    .SingleOrDefaultAsync(token);
+                if (!mapped.HasValue)
+                    throw new SnapshotIntegrityException("Selected web-part type has no committed mapping summary.");
+                uniqueCsv.WriteRecord(new ClassicWebPartUnique
                 {
                     ScanId = assessment,
-                    WebPartType = pair.Key,
-                    InMappingFile =
-                        mappings.TryGetValue(pair.Key, out bool mapped)
-                            ? mapped
-                            : throw new SnapshotIntegrityException(
-                                "Selected web-part type has no committed mapping summary."),
-                    PageCount = pair.Value,
-                }),
-            configuration,
-            token);
+                    WebPartType = webPartType,
+                    InMappingFile = mapped.Value,
+                    PageCount = pageCount,
+                });
+                await uniqueCsv.NextRecordAsync();
+            }
+        }
 
         await WriteSummaryAsync(
             directory,
@@ -997,6 +1033,95 @@ internal static class ClassicReportCsvProjection
         long OmittedPageCount,
         string? UsageQueryStatus,
         string? UsageSkipReason);
+
+    /// <summary>
+    /// File-backed ephemeral SQLite counter for distinct web-part types during CSV export so export memory stays O(1)
+    /// even when a tenant has thousands of distinct custom web-part types.
+    /// </summary>
+    private sealed class EphemeralWebPartCounter : IDisposable
+    {
+        private readonly string path;
+        private readonly SqliteConnection connection;
+        private readonly SqliteCommand upsert;
+        private readonly SqliteParameter pType;
+        private readonly SqliteParameter pCount;
+
+        internal EphemeralWebPartCounter()
+        {
+            path = Path.Combine(Path.GetTempPath(), $"pnp-wp-cnt-{Guid.NewGuid():N}.db");
+            connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = path,
+                Pooling = false,
+            }.ToString());
+            connection.Open();
+            try
+            {
+                using SqliteCommand setup = connection.CreateCommand();
+                setup.CommandText =
+                    """
+                    PRAGMA journal_mode = OFF;
+                    PRAGMA synchronous = OFF;
+                    PRAGMA cache_size = -2000;
+                    CREATE TABLE WebPartCounts (
+                        WebPartType TEXT PRIMARY KEY,
+                        PageCount INTEGER NOT NULL
+                    ) WITHOUT ROWID;
+                    """;
+                setup.ExecuteNonQuery();
+
+                upsert = connection.CreateCommand();
+                upsert.CommandText =
+                    """
+                    INSERT INTO WebPartCounts (WebPartType, PageCount) VALUES ($t, $c)
+                    ON CONFLICT(WebPartType) DO UPDATE SET PageCount = PageCount + excluded.PageCount;
+                    """;
+                pType = upsert.Parameters.Add("$t", SqliteType.Text);
+                pCount = upsert.Parameters.Add("$c", SqliteType.Integer);
+            }
+            catch
+            {
+                connection.Dispose();
+                TryDelete(path);
+                throw;
+            }
+        }
+
+        internal void Add(string webPartType, int pageCount)
+        {
+            pType.Value = webPartType;
+            pCount.Value = pageCount;
+            upsert.ExecuteNonQuery();
+        }
+
+        internal IEnumerable<(string WebPartType, int PageCount)> ReadOrdered()
+        {
+            using SqliteCommand query = connection.CreateCommand();
+            query.CommandText = "SELECT WebPartType, PageCount FROM WebPartCounts ORDER BY WebPartType;";
+            using SqliteDataReader reader = query.ExecuteReader();
+            while (reader.Read())
+                yield return (reader.GetString(0), reader.GetInt32(1));
+        }
+
+        public void Dispose()
+        {
+            try { upsert.Dispose(); } catch { }
+            try { connection.Dispose(); } catch { }
+            TryDelete(path);
+        }
+
+        private static void TryDelete(string file)
+        {
+            try
+            {
+                if (File.Exists(file)) File.Delete(file);
+            }
+            catch
+            {
+                // Best-effort cleanup of temp scratch file.
+            }
+        }
+    }
 
     /// <summary>Counts every raw SQL ASPX row actually written, including blocked, allowed and unknown NoExecute observations.</summary>
     private sealed record AspxExportSummary(

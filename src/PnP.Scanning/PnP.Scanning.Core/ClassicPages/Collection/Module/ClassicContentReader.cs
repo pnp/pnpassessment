@@ -124,6 +124,12 @@ internal sealed class ClassicContentReader(CollectionContext context, Collection
             },
         };
 
+    private PnPContextOptions LightweightContextOptions =>
+        new()
+        {
+            Properties = new Dictionary<string, object> { ["PipelineAssessmentId"] = context.AssessmentId },
+        };
+
     /// <summary>
     /// Creates an authenticated SDK context for the selected site and Web with collection cancellation.
     /// </summary>
@@ -133,6 +139,14 @@ internal sealed class ClassicContentReader(CollectionContext context, Collection
             auth,
             token,
             ContextOptions);
+
+    /// <summary>Opens an authenticated context without preloading all Web lists/features when the target list ID is already known.</summary>
+    private Task<PnPContext> OpenLightweightAsync(string site, string web, CancellationToken token) =>
+        services.ContextFactory.CreateAsync(
+            new Uri(site.TrimEnd('/') + (web == "/" ? "" : web)),
+            auth,
+            token,
+            LightweightContextOptions);
 
     /// <summary>
     /// Creates an owned CSOM context and linked transport without owning the shared SDK client.
@@ -162,9 +176,11 @@ internal sealed class ClassicContentReader(CollectionContext context, Collection
     /// </summary>
     internal sealed class WebSession(PnPContext pnp, CsomLease csom, CancellationToken token) : IDisposable
     {
+        private FilePageSourceReader.WebListIndex? listIndex;
         internal PnPContext Pnp { get; } = pnp;
         internal CsomLease Csom { get; } = csom;
         internal CancellationToken Token { get; } = token;
+        internal FilePageSourceReader.WebListIndex ListIndex => listIndex ??= new FilePageSourceReader.WebListIndex(Pnp);
 
         /// <summary>
         /// Disposes the CSOM context before the SDK context whose transport it borrows.
@@ -506,7 +522,8 @@ internal sealed class ClassicContentReader(CollectionContext context, Collection
             web,
             page,
             skipUsers,
-            token);
+            token,
+            session.ListIndex);
         string? layoutUrl = SnapshotPageLayout.GetPublishingPageLayoutUrl(input.Fields);
         if (!input.MetadataState.Succeeded || layoutUrl == null) return input;
         ClassicPublishingLayoutSource? layout = await layoutReader.ReadAsync(
@@ -543,7 +560,7 @@ internal sealed class ClassicContentReader(CollectionContext context, Collection
         bool skipUsers,
         CancellationToken token)
     {
-        using PnPContext? pnp = await OpenAsync(web.SiteUrl, web.WebUrl, token);
+        using PnPContext? pnp = await OpenLightweightAsync(web.SiteUrl, web.WebUrl, token);
         return await ListItemContentReader.ReadBatchAsync(pnp, web, list, paging, skipUsers, token);
     }
 

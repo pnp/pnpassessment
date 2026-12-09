@@ -21,13 +21,11 @@ internal sealed class AnalysisExecutor
         int threads,
         CancellationToken cancellationToken)
     {
-        SnapshotInfo? snapshot = await reader.OpenAsync(cancellationToken);
         if (module is IAnalysisSnapshotPreparation preparation)
             await preparation.PrepareAsync(reader, cancellationToken);
-        IReadOnlySet<Guid>? completed = await writer.GetCompletedObservationIdsAsync(cancellationToken);
-        HashSet<Guid> knownObservations = snapshot.ObservationIds.ToHashSet();
-        if (completed.Any(id => !knownObservations.Contains(id)))
-            throw new SnapshotIntegrityException("Committed results reference a record outside the selected snapshot.");
+        else
+            _ = await reader.OpenAsync(cancellationToken);
+        await writer.ValidateCommittedMembershipAsync(reader, cancellationToken);
 
         ActionBlock<Guid>? workers = new ActionBlock<Guid>(
             async id =>
@@ -48,11 +46,10 @@ internal sealed class AnalysisExecutor
 
         try
         {
-            // Stream in SourceIdentity order so per-Web observations execute contiguously and hit the bounded Web cache.
-            await foreach (ObservationHeader header in reader.StreamHeadersAsync(cancellationToken))
+            // Stream pending observations in SourceIdentity order via SQLite anti-join so RAM stays O(1) even on resume.
+            await foreach (Guid id in writer.StreamPendingObservationIdsAsync(reader, cancellationToken))
             {
-                if (completed.Contains(header.ObservationId)) continue;
-                if (!await workers.SendAsync(header.ObservationId, cancellationToken))
+                if (!await workers.SendAsync(id, cancellationToken))
                     break;
             }
         }
@@ -62,7 +59,7 @@ internal sealed class AnalysisExecutor
             await workers.Completion;
         }
 
-        // Detect changes even to already committed records before settling the run as Finished.
-        await reader.OpenAsync(cancellationToken);
+        // Detect changes even to already committed records before settling the run as Finished (without rebuilding a second fingerprint store).
+        await reader.VerifyIntegrityAsync(cancellationToken);
     }
 }

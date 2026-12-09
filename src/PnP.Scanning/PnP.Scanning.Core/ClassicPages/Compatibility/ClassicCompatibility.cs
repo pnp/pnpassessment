@@ -134,7 +134,7 @@ internal static class ClassicCompatibility
             discovery.Select(DiscoveryEvidenceMapper.ToLegacy).ToArray(),
             files.Select(ToSPFile).ToArray(),
             components);
-        return new(WebKind, webKey, ordinal, VersionedJson.From(payload));
+        return new(WebKind, $"{ordinal:D8}|{webKey}", ordinal, VersionedJson.From(payload));
     }
 
     /// <summary>Creates the scope-and-coverage report row without exposing Storage types to analysis modules.</summary>
@@ -294,6 +294,160 @@ internal static class ClassicCompatibility
     }
 
     /// <summary>
+    /// Running O(1)-RAM accumulator producing the exact same <see cref="ClassicSiteSummary"/> totals as
+    /// <see cref="BuildSite"/> without retaining a list of all Web summaries for a site.
+    /// </summary>
+    internal sealed class SiteSummaryAccumulator
+    {
+        private readonly List<string> subWebTemplatesOrder = [];
+        private readonly HashSet<string> subWebTemplatesSeen = new(StringComparer.Ordinal);
+        private readonly SortedSet<string> remediationCodes = new(StringComparer.Ordinal);
+        private string? rootWebTemplate;
+        private int webCount;
+        private int subWebCount;
+        private int subWebDepth;
+        private DateTime? lastItemUserModifiedDate;
+        private int classicLists;
+        private int modernLists;
+        private int classicPages;
+        private int modernPages;
+        private int classicWikiPages;
+        private int classicAspxPages;
+        private int classicBlogPages;
+        private int classicWebPartPages;
+        private int classicPublishingPages;
+        private int pagesWithWebParts;
+        private int mappableWebPartPages;
+        private int unmappedWebPartPages;
+        private int uncustomizedHomePages;
+        private double weightedMappingSum;
+        private int classicWorkflows;
+        private int classicInfoPathForms;
+        private int classicExtensibilities;
+        private int sharePointAddIns;
+        private int azureAcsPrincipals;
+        private int publishingWebCount;
+
+        internal int WebCount => webCount;
+        internal int PublishingWebCount => publishingWebCount;
+
+        internal void Add(ClassicWebSummary web)
+        {
+            webCount++;
+            if (web.IsClassicPublishingSite || web.ClassicPublishingPages > 0)
+                publishingWebCount++;
+
+            if (web.WebUrl == "/")
+            {
+                rootWebTemplate ??= web.Template;
+            }
+            else
+            {
+                subWebCount++;
+                int depth = web.WebUrl.Count(c => c == '/');
+                if (depth > subWebDepth) subWebDepth = depth;
+                string tpl = web.Template ?? "";
+                if (subWebTemplatesSeen.Add(tpl))
+                    subWebTemplatesOrder.Add(tpl);
+            }
+
+            if (lastItemUserModifiedDate == null || web.LastItemUserModifiedDate > lastItemUserModifiedDate.Value)
+                lastItemUserModifiedDate = web.LastItemUserModifiedDate;
+
+            classicLists += web.ClassicLists;
+            modernLists += web.ModernLists;
+            classicPages += web.ClassicPages;
+            modernPages += web.ModernPages;
+            classicWikiPages += web.ClassicWikiPages;
+            classicAspxPages += web.ClassicASPXPages;
+            classicBlogPages += web.ClassicBlogPages;
+            classicWebPartPages += web.ClassicWebPartPages;
+            classicPublishingPages += web.ClassicPublishingPages;
+            pagesWithWebParts += web.PagesWithWebParts;
+            mappableWebPartPages += web.MappableWebPartPages;
+            unmappedWebPartPages += web.UnmappedWebPartPages;
+            uncustomizedHomePages += web.UncustomizedHomePages;
+            weightedMappingSum += web.AvgMappingPercentage * web.PagesWithWebParts;
+            classicWorkflows += web.ClassicWorkflows;
+            classicInfoPathForms += web.ClassicInfoPathForms;
+            classicExtensibilities += web.ClassicExtensibilities;
+            sharePointAddIns += web.SharePointAddIns;
+            azureAcsPrincipals += web.AzureACSPrincipals;
+
+            if (!string.IsNullOrEmpty(web.AggregatedRemediationCodes))
+            {
+                foreach (string code in web.AggregatedRemediationCodes.Split(','))
+                    if (!string.IsNullOrEmpty(code))
+                        remediationCodes.Add(code);
+            }
+        }
+
+        internal ClassicSiteSummary Build(Guid assessment, string siteUrl) =>
+            new()
+            {
+                ScanId = assessment,
+                SiteUrl = siteUrl,
+                RootWebTemplate = rootWebTemplate,
+                SubWebTemplates = string.Join(',', subWebTemplatesOrder),
+                SubWebCount = subWebCount,
+                SubWebDepth = subWebDepth,
+                LastItemUserModifiedDate = lastItemUserModifiedDate ?? default,
+                ClassicLists = classicLists,
+                ModernLists = modernLists,
+                ClassicPages = classicPages,
+                ModernPages = modernPages,
+                ClassicWikiPages = classicWikiPages,
+                ClassicASPXPages = classicAspxPages,
+                ClassicBlogPages = classicBlogPages,
+                ClassicWebPartPages = classicWebPartPages,
+                ClassicPublishingPages = classicPublishingPages,
+                PagesWithWebParts = pagesWithWebParts,
+                MappableWebPartPages = mappableWebPartPages,
+                UnmappedWebPartPages = unmappedWebPartPages,
+                UncustomizedHomePages = uncustomizedHomePages,
+                AvgMappingPercentage = pagesWithWebParts == 0 ? 0 : weightedMappingSum / pagesWithWebParts,
+                ClassicWorkflows = classicWorkflows,
+                ClassicInfoPathForms = classicInfoPathForms,
+                ClassicExtensibilities = classicExtensibilities,
+                SharePointAddIns = sharePointAddIns,
+                AzureACSPrincipals = azureAcsPrincipals,
+                AggregatedRemediationCodes = string.Join(',', remediationCodes),
+            };
+
+        internal void Reset()
+        {
+            subWebTemplatesOrder.Clear();
+            subWebTemplatesSeen.Clear();
+            remediationCodes.Clear();
+            rootWebTemplate = null;
+            webCount = 0;
+            subWebCount = 0;
+            subWebDepth = 0;
+            lastItemUserModifiedDate = null;
+            classicLists = 0;
+            modernLists = 0;
+            classicPages = 0;
+            modernPages = 0;
+            classicWikiPages = 0;
+            classicAspxPages = 0;
+            classicBlogPages = 0;
+            classicWebPartPages = 0;
+            classicPublishingPages = 0;
+            pagesWithWebParts = 0;
+            mappableWebPartPages = 0;
+            unmappedWebPartPages = 0;
+            uncustomizedHomePages = 0;
+            weightedMappingSum = 0;
+            classicWorkflows = 0;
+            classicInfoPathForms = 0;
+            classicExtensibilities = 0;
+            sharePointAddIns = 0;
+            azureAcsPrincipals = 0;
+            publishingWebCount = 0;
+        }
+    }
+
+    /// <summary>
     /// Aggregates existing Web summaries into the established per-site counts and weighted readiness totals.
     /// </summary>
     internal static ClassicSiteSummary BuildSite(
@@ -301,44 +455,8 @@ internal static class ClassicCompatibility
         string siteUrl,
         IReadOnlyCollection<ClassicWebSummary> webs)
     {
-        ClassicWebSummary? root = webs.FirstOrDefault(x => x.WebUrl == "/");
-        ClassicWebSummary[] sub = webs.Where(x => x.WebUrl != "/").ToArray();
-        int weighted = webs.Sum(x => x.PagesWithWebParts);
-        return new()
-        {
-            ScanId = assessment,
-            SiteUrl = siteUrl,
-            RootWebTemplate = root?.Template,
-            SubWebTemplates = string.Join(',', sub.Select(x => x.Template).Distinct()),
-            SubWebCount = sub.Length,
-            SubWebDepth = sub.Length == 0 ? 0 : sub.Max(x => x.WebUrl.Count(c => c == '/')),
-            LastItemUserModifiedDate = webs.Max(x => x.LastItemUserModifiedDate),
-            ClassicLists = webs.Sum(x => x.ClassicLists),
-            ModernLists = webs.Sum(x => x.ModernLists),
-            ClassicPages = webs.Sum(x => x.ClassicPages),
-            ModernPages = webs.Sum(x => x.ModernPages),
-            ClassicWikiPages = webs.Sum(x => x.ClassicWikiPages),
-            ClassicASPXPages = webs.Sum(x => x.ClassicASPXPages),
-            ClassicBlogPages = webs.Sum(x => x.ClassicBlogPages),
-            ClassicWebPartPages = webs.Sum(x => x.ClassicWebPartPages),
-            ClassicPublishingPages = webs.Sum(x => x.ClassicPublishingPages),
-            PagesWithWebParts = weighted,
-            MappableWebPartPages = webs.Sum(x => x.MappableWebPartPages),
-            UnmappedWebPartPages = webs.Sum(x => x.UnmappedWebPartPages),
-            UncustomizedHomePages = webs.Sum(x => x.UncustomizedHomePages),
-            AvgMappingPercentage =
-                weighted == 0 ? 0 : webs.Sum(x => x.AvgMappingPercentage * x.PagesWithWebParts) / weighted,
-            ClassicWorkflows = webs.Sum(x => x.ClassicWorkflows),
-            ClassicInfoPathForms = webs.Sum(x => x.ClassicInfoPathForms),
-            ClassicExtensibilities = webs.Sum(x => x.ClassicExtensibilities),
-            SharePointAddIns = webs.Sum(x => x.SharePointAddIns),
-            AzureACSPrincipals = webs.Sum(x => x.AzureACSPrincipals),
-            AggregatedRemediationCodes = string.Join(
-                ',',
-                webs.SelectMany(x => (x.AggregatedRemediationCodes ?? "").Split(','))
-                    .Where(x => !string.IsNullOrEmpty(x))
-                    .Distinct()
-                    .OrderBy(x => x, StringComparer.Ordinal)),
-        };
+        SiteSummaryAccumulator acc = new();
+        foreach (ClassicWebSummary web in webs) acc.Add(web);
+        return acc.Build(assessment, siteUrl);
     }
 }

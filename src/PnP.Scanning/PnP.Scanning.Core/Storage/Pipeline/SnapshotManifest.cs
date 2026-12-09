@@ -1,8 +1,10 @@
 #nullable enable
 using System.Buffers.Binary;
+using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
 
@@ -11,10 +13,190 @@ namespace PnP.Scanning.Core.Storage.Pipeline;
 /// <summary>Compact 128-bit fingerprint of one observation's canonical manifest fields.</summary>
 internal readonly record struct MemberFingerprint(ulong Hi, ulong Lo);
 
+/// <summary>
+/// File-backed ephemeral SQLite lookup of sealed observation fingerprints so verification memory stays O(1)
+/// even for snapshots containing millions of observations.
+/// </summary>
+internal sealed class EphemeralFingerprintStore : IDisposable
+{
+    private readonly string path;
+    private readonly SqliteConnection connection;
+    private readonly SqliteCommand lookupCommand;
+    private readonly SqliteParameter lookupIdParam;
+    private readonly object sync = new();
+    private bool disposed;
+
+    private EphemeralFingerprintStore(string path, SqliteConnection connection)
+    {
+        this.path = path;
+        this.connection = connection;
+        lookupCommand = connection.CreateCommand();
+        lookupCommand.CommandText = "SELECT Hi, Lo FROM Fingerprints WHERE ObservationId = $id;";
+        lookupIdParam = lookupCommand.Parameters.Add("$id", SqliteType.Blob);
+    }
+
+    internal static Builder CreateBuilder()
+    {
+        string tempPath = Path.Combine(Path.GetTempPath(), $"pnp-fp-{Guid.NewGuid():N}.db");
+        SqliteConnection conn = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = tempPath,
+            Pooling = false,
+        }.ToString());
+        conn.Open();
+        try
+        {
+            using SqliteCommand setup = conn.CreateCommand();
+            setup.CommandText =
+                """
+                PRAGMA journal_mode = OFF;
+                PRAGMA synchronous = OFF;
+                PRAGMA cache_size = -2000;
+                CREATE TABLE Fingerprints (
+                    ObservationId BLOB PRIMARY KEY,
+                    Hi INTEGER NOT NULL,
+                    Lo INTEGER NOT NULL
+                ) WITHOUT ROWID;
+                """;
+            setup.ExecuteNonQuery();
+            return new Builder(tempPath, conn);
+        }
+        catch
+        {
+            conn.Dispose();
+            DeleteQuietly(tempPath);
+            throw;
+        }
+    }
+
+    internal bool Contains(Guid observationId) => TryGet(observationId, out _);
+
+    internal bool TryGet(Guid observationId, out MemberFingerprint fingerprint)
+    {
+        lock (sync)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(EphemeralFingerprintStore));
+            lookupIdParam.Value = observationId.ToByteArray();
+            using SqliteDataReader reader = lookupCommand.ExecuteReader();
+            if (!reader.Read())
+            {
+                fingerprint = default;
+                return false;
+            }
+
+            fingerprint = new((ulong)reader.GetInt64(0), (ulong)reader.GetInt64(1));
+            return true;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (sync)
+        {
+            if (disposed) return;
+            disposed = true;
+            try { lookupCommand.Dispose(); } catch { }
+            try { connection.Dispose(); } catch { }
+            DeleteQuietly(path);
+        }
+
+        GC.SuppressFinalize(this);
+    }
+
+    ~EphemeralFingerprintStore()
+    {
+        try { lookupCommand.Dispose(); } catch { }
+        try { connection.Dispose(); } catch { }
+        DeleteQuietly(path);
+    }
+
+    private static void DeleteQuietly(string filePath)
+    {
+        try
+        {
+            if (File.Exists(filePath)) File.Delete(filePath);
+        }
+        catch
+        {
+            // Best-effort cleanup of temp scratch file.
+        }
+    }
+
+    internal sealed class Builder : IDisposable
+    {
+        private const int CommitBatchSize = 5000;
+        private readonly string path;
+        private readonly SqliteConnection connection;
+        private readonly SqliteCommand insertCommand;
+        private readonly SqliteParameter pId;
+        private readonly SqliteParameter pHi;
+        private readonly SqliteParameter pLo;
+        private SqliteTransaction? transaction;
+        private int inBatch;
+        private bool built;
+
+        internal Builder(string path, SqliteConnection connection)
+        {
+            this.path = path;
+            this.connection = connection;
+            transaction = connection.BeginTransaction();
+            insertCommand = connection.CreateCommand();
+            insertCommand.Transaction = transaction;
+            insertCommand.CommandText =
+                "INSERT OR IGNORE INTO Fingerprints (ObservationId, Hi, Lo) VALUES ($id, $hi, $lo);";
+            pId = insertCommand.Parameters.Add("$id", SqliteType.Blob);
+            pHi = insertCommand.Parameters.Add("$hi", SqliteType.Integer);
+            pLo = insertCommand.Parameters.Add("$lo", SqliteType.Integer);
+        }
+
+        internal bool TryAdd(Guid observationId, MemberFingerprint fp)
+        {
+            pId.Value = observationId.ToByteArray();
+            pHi.Value = unchecked((long)fp.Hi);
+            pLo.Value = unchecked((long)fp.Lo);
+            bool inserted = insertCommand.ExecuteNonQuery() > 0;
+            if (++inBatch >= CommitBatchSize)
+            {
+                transaction!.Commit();
+                transaction.Dispose();
+                transaction = connection.BeginTransaction();
+                insertCommand.Transaction = transaction;
+                inBatch = 0;
+            }
+
+            return inserted;
+        }
+
+        internal EphemeralFingerprintStore Complete()
+        {
+            if (transaction != null)
+            {
+                transaction.Commit();
+                transaction.Dispose();
+                transaction = null;
+            }
+
+            insertCommand.Dispose();
+            built = true;
+            return new EphemeralFingerprintStore(path, connection);
+        }
+
+        public void Dispose()
+        {
+            if (built) return;
+            try { transaction?.Dispose(); } catch { }
+            try { insertCommand.Dispose(); } catch { }
+            try { connection.Dispose(); } catch { }
+            DeleteQuietly(path);
+        }
+    }
+}
+
 internal sealed record ManifestMember(Guid ObservationId, string SourceIdentity, string? SourceRevision,
     AcquisitionStatus AcquisitionStatus, string MetadataJson, string? AcquisitionError, long? Length, string? Sha256);
 
-/// <summary>O(1)-serialized snapshot manifest summary computed by streaming observations in ObservationId order.</summary>
+/// <summary>O(1)-RAM snapshot manifest summary computed by streaming observations in indexed SourceIdentity order.</summary>
 internal sealed record StreamedManifest(
     int FormatVersion,
     Guid AssessmentId,
@@ -26,17 +208,19 @@ internal sealed record StreamedManifest(
     string ManifestJson,
     string MemberIdsJson,
     string ManifestDigest,
-    IReadOnlyList<Guid> ObservationIds,
-    Dictionary<Guid, MemberFingerprint> Fingerprints)
+    EphemeralFingerprintStore? Fingerprints) : IDisposable
 {
-    internal SnapshotInfo Info() => new(
+    internal SnapshotInfo Info(Func<IReadOnlyList<Guid>> loadObservationIds) => new(
         AssessmentId,
         SnapshotId,
         ModuleKey,
         InputVersion,
         new VersionedJson(ScopeJson),
         ManifestDigest,
-        ObservationIds);
+        MemberCount,
+        loadObservationIds);
+
+    public void Dispose() => Fingerprints?.Dispose();
 }
 
 internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Guid SnapshotId,
@@ -69,16 +253,37 @@ internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Gu
             throw new SnapshotIntegrityException($"Invalid source identity for {observation.ObservationId}.");
         ValidatePayload(observation.MetadataJson);
         ValidateContent(observation);
+        return ComputeMemberFingerprintFromMetadata(
+            observation.ObservationId,
+            observation.SourceIdentity,
+            observation.SourceRevision,
+            observation.AcquisitionStatus,
+            observation.MetadataJson,
+            observation.AcquisitionError,
+            observation.Length,
+            observation.Sha256);
+    }
+
+    internal static MemberFingerprint ComputeMemberFingerprintFromMetadata(
+        Guid observationId,
+        string sourceIdentity,
+        string? sourceRevision,
+        AcquisitionStatus acquisitionStatus,
+        string metadataJson,
+        string? acquisitionError,
+        long? length,
+        string? sha256)
+    {
         byte[] encoded = JsonSerializer.SerializeToUtf8Bytes(
             new ManifestMember(
-                observation.ObservationId,
-                observation.SourceIdentity,
-                observation.SourceRevision,
-                observation.AcquisitionStatus,
-                observation.MetadataJson,
-                observation.AcquisitionError,
-                observation.Length,
-                observation.Sha256));
+                observationId,
+                sourceIdentity,
+                sourceRevision,
+                acquisitionStatus,
+                metadataJson,
+                acquisitionError,
+                length,
+                sha256));
         Span<byte> hash = stackalloc byte[32];
         SHA256.HashData(encoded, hash);
         return new(BinaryPrimitives.ReadUInt64LittleEndian(hash[..8]),
@@ -86,32 +291,36 @@ internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Gu
     }
 
     /// <summary>
-    /// Streams observations ordered by ObservationId, validates every BLOB and metadata row without retaining BLOBs
-    /// or building monolithic JSON strings, and returns compact O(1) manifest summaries.
+    /// Streams observations in indexed SourceIdentity order, validates every BLOB and metadata row in O(1) RAM
+    /// without retaining BLOBs or tenant-wide ID lists, and optionally populates an ephemeral SQLite fingerprint store.
     /// </summary>
     internal static async Task<StreamedManifest> StreamAsync(
         SourceSnapshotRow snapshot,
-        IAsyncEnumerable<SourceObservationRow> orderedObservations,
+        IAsyncEnumerable<SourceObservationRow> identityOrderedObservations,
         bool collectFingerprints,
         CancellationToken token)
     {
         ValidateHeader(snapshot);
         using IncrementalHash membersHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         using IncrementalHash idsHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        List<Guid> ids = [];
-        Dictionary<Guid, MemberFingerprint> fingerprints = [];
+        using EphemeralFingerprintStore.Builder? fpBuilder =
+            collectFingerprints ? EphemeralFingerprintStore.CreateBuilder() : null;
         byte[] guidBytes = new byte[16];
         byte[] fpBytes = new byte[16];
-        Guid? previousId = null;
+        string? previousIdentity = null;
         int count = 0;
 
-        await foreach (SourceObservationRow observation in orderedObservations.WithCancellation(token))
+        await foreach (SourceObservationRow observation in identityOrderedObservations.WithCancellation(token))
         {
             if (observation.SnapshotId != snapshot.SnapshotId || observation.ObservationId == Guid.Empty)
                 throw new SnapshotIntegrityException($"Invalid source identity for {observation.ObservationId}.");
-            if (previousId.HasValue && observation.ObservationId == previousId.Value)
-                throw new SnapshotIntegrityException($"Duplicate source observation ID {observation.ObservationId}.");
-            previousId = observation.ObservationId;
+            // SQLite orders IX_SourceObservations_SnapshotId_SourceIdentity by UTF-8 bytes (which differs from .NET
+            // UTF-16 String.CompareOrdinal for supplementary planes like U+1F600 vs U+F900); check only exact equality.
+            if (previousIdentity != null &&
+                string.Equals(previousIdentity, observation.SourceIdentity, StringComparison.Ordinal))
+                throw new SnapshotIntegrityException(
+                    $"Duplicate source observation identity '{observation.SourceIdentity}'.");
+            previousIdentity = observation.SourceIdentity;
 
             MemberFingerprint fp = ComputeMemberFingerprint(observation);
             // Release BLOB immediately after digest validation.
@@ -123,8 +332,8 @@ internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Gu
             BinaryPrimitives.WriteUInt64LittleEndian(fpBytes.AsSpan(8, 8), fp.Lo);
             membersHash.AppendData(fpBytes);
 
-            ids.Add(observation.ObservationId);
-            if (collectFingerprints) fingerprints.Add(observation.ObservationId, fp);
+            if (fpBuilder != null && !fpBuilder.TryAdd(observation.ObservationId, fp))
+                throw new SnapshotIntegrityException($"Duplicate source observation ID {observation.ObservationId}.");
             count++;
         }
 
@@ -155,14 +364,100 @@ internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Gu
             manifestJson,
             memberIdsJson,
             manifestDigest,
-            ids,
-            fingerprints);
+            fpBuilder?.Complete());
+    }
+
+    /// <summary>
+    /// Validates a sealed legacy format version 1 snapshot for read-only report export by verifying its v1 manifest
+    /// digest and streaming observations in indexed SourceIdentity order without sorting BLOBs in SQLite temp disk.
+    /// </summary>
+    internal static async Task<StreamedManifest> ValidateLegacyV1ForExportAsync(
+        SourceSnapshotRow snapshot,
+        IAsyncEnumerable<SourceObservationRow> identityOrderedObservations,
+        CancellationToken token)
+    {
+        if (snapshot.FormatVersion != LegacyFormatVersion || !snapshot.IsSealed || snapshot.SealedAtUtc == null ||
+            snapshot.ManifestJson == null || snapshot.MemberIdsJson == null || snapshot.ManifestDigest == null)
+            throw new SnapshotIntegrityException("Legacy format v1 export requires a sealed v1 snapshot.");
+        if (Digest(snapshot.ManifestJson) != snapshot.ManifestDigest)
+            throw new SnapshotIntegrityException("Snapshot manifest SHA-256 mismatch.");
+
+        SnapshotManifest legacy = JsonSerializer.Deserialize<SnapshotManifest>(snapshot.ManifestJson) ??
+                                  throw new SnapshotIntegrityException("Legacy v1 snapshot manifest is invalid.");
+        if (legacy.FormatVersion != LegacyFormatVersion || legacy.AssessmentId != snapshot.AssessmentId ||
+            legacy.SnapshotId != snapshot.SnapshotId || legacy.ModuleKey != snapshot.ModuleKey ||
+            legacy.InputVersion != snapshot.InputVersion || legacy.ScopeJson != snapshot.ScopeJson ||
+            legacy.MemberIds() != snapshot.MemberIdsJson)
+            throw new SnapshotIntegrityException("Snapshot membership or source evidence differs from its sealed manifest.");
+        ValidatePayload(snapshot.ScopeJson);
+
+        EphemeralFingerprintStore expectedStore;
+        using (EphemeralFingerprintStore.Builder builder = EphemeralFingerprintStore.CreateBuilder())
+        {
+            foreach (ManifestMember member in legacy.Members)
+            {
+                MemberFingerprint fp = ComputeMemberFingerprintFromMetadata(
+                    member.ObservationId,
+                    member.SourceIdentity,
+                    member.SourceRevision,
+                    member.AcquisitionStatus,
+                    member.MetadataJson,
+                    member.AcquisitionError,
+                    member.Length,
+                    member.Sha256);
+                if (!builder.TryAdd(member.ObservationId, fp))
+                    throw new SnapshotIntegrityException($"Duplicate source observation ID {member.ObservationId}.");
+            }
+
+            expectedStore = builder.Complete();
+        }
+
+        try
+        {
+            int observed = 0;
+            await foreach (SourceObservationRow observation in identityOrderedObservations.WithCancellation(token))
+            {
+                if (observation.SnapshotId != snapshot.SnapshotId)
+                    throw new SnapshotIntegrityException($"Invalid source identity for {observation.ObservationId}.");
+                MemberFingerprint actual = ComputeMemberFingerprint(observation);
+                observation.RawBytes = null;
+                if (!expectedStore.TryGet(observation.ObservationId, out MemberFingerprint expected) || actual != expected)
+                    throw new SnapshotIntegrityException(
+                        "Snapshot membership or source evidence differs from its sealed manifest.");
+                observed++;
+            }
+
+            if (observed != legacy.Members.Count)
+                throw new SnapshotIntegrityException(
+                    "Snapshot membership or source evidence differs from its sealed manifest.");
+
+            return new(
+                snapshot.FormatVersion,
+                snapshot.AssessmentId,
+                snapshot.SnapshotId,
+                snapshot.ModuleKey,
+                snapshot.InputVersion,
+                snapshot.ScopeJson,
+                observed,
+                snapshot.ManifestJson,
+                snapshot.MemberIdsJson,
+                snapshot.ManifestDigest,
+                expectedStore);
+        }
+        catch
+        {
+            expectedStore.Dispose();
+            throw;
+        }
     }
 
     internal static SnapshotManifest Build(SourceSnapshotRow snapshot,
         IEnumerable<SourceObservationRow> observations, bool contentVerified = false)
     {
-        ValidateHeader(snapshot);
+        if (snapshot.FormatVersion != LegacyFormatVersion)
+            ValidateHeader(snapshot);
+        else
+            ValidatePayload(snapshot.ScopeJson);
         var members = new List<ManifestMember>();
         var ids = new HashSet<Guid>();
         var identities = new HashSet<string>(StringComparer.Ordinal);

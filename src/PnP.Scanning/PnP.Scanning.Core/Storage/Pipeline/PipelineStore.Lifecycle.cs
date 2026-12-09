@@ -19,8 +19,11 @@ internal sealed partial class PipelineStore
     internal async Task<SnapshotInfo> OpenSnapshotAsync(
         Guid assessmentId,
         Guid snapshotId,
-        CancellationToken token = default) =>
-        (await OpenManifestAsync(assessmentId, snapshotId, token)).Info();
+        CancellationToken token = default)
+    {
+        using StreamedManifest manifest = await OpenManifestAsync(assessmentId, snapshotId, token, collectFingerprints: false);
+        return manifest.Info(() => LoadObservationIds(assessmentId, snapshotId));
+    }
 
     /// <summary>
     /// Applies existing migrations once per store before accessing assessment data.

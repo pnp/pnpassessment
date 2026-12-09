@@ -56,8 +56,25 @@ internal sealed record SourceRecord(
 
 internal sealed class SnapshotInfo
 {
+    private readonly Lazy<IReadOnlyList<Guid>> observationIds;
+
     internal SnapshotInfo(Guid assessmentId, Guid snapshotId, string moduleKey, string inputVersion,
         VersionedJson scope, string manifestDigest, IEnumerable<Guid> observationIds)
+    {
+        Guid[] ids = observationIds.ToArray();
+        AssessmentId = assessmentId;
+        SnapshotId = snapshotId;
+        ModuleKey = moduleKey;
+        InputVersion = inputVersion;
+        Scope = scope;
+        ManifestDigest = manifestDigest;
+        MemberCount = ids.Length;
+        IReadOnlyList<Guid> materialized = new ReadOnlyCollection<Guid>(ids);
+        this.observationIds = new Lazy<IReadOnlyList<Guid>>(() => materialized);
+    }
+
+    internal SnapshotInfo(Guid assessmentId, Guid snapshotId, string moduleKey, string inputVersion,
+        VersionedJson scope, string manifestDigest, int memberCount, Func<IReadOnlyList<Guid>> loadObservationIds)
     {
         AssessmentId = assessmentId;
         SnapshotId = snapshotId;
@@ -65,7 +82,8 @@ internal sealed class SnapshotInfo
         InputVersion = inputVersion;
         Scope = scope;
         ManifestDigest = manifestDigest;
-        ObservationIds = new ReadOnlyCollection<Guid>(observationIds.ToArray());
+        MemberCount = memberCount;
+        observationIds = new Lazy<IReadOnlyList<Guid>>(loadObservationIds);
     }
 
     public Guid AssessmentId { get; }
@@ -74,7 +92,8 @@ internal sealed class SnapshotInfo
     public string InputVersion { get; }
     public VersionedJson Scope { get; }
     public string ManifestDigest { get; }
-    public IReadOnlyList<Guid> ObservationIds { get; }
+    public int MemberCount { get; }
+    public IReadOnlyList<Guid> ObservationIds => observationIds.Value;
 }
 
 /// <summary>Metadata-only observation locator for bounded streaming checks without loading BLOBs.</summary>
@@ -104,6 +123,9 @@ internal interface ISnapshotReader
 
     /// <summary>Streams metadata-only headers for every observation in the sealed snapshot without loading BLOBs.</summary>
     IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(CancellationToken cancellationToken);
+
+    /// <summary>Re-verifies full snapshot integrity against the pinned digest without allocating a second fingerprint store.</summary>
+    Task VerifyIntegrityAsync(CancellationToken cancellationToken) => OpenAsync(cancellationToken);
 }
 
 internal sealed class SnapshotIntegrityException : IOException

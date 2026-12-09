@@ -49,11 +49,12 @@ namespace PnP.Scanning.Core.Services
             if (!string.IsNullOrEmpty(start.SitesList))
             {
                 Log.Information("Building list of site collections: using sites list");
+                HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
                 foreach (string site in LoadSitesFromList(start.SitesList, new char[] { ',' }))
                 {
                     string siteToAdd = site.ToLowerInvariant().TrimEnd('/');
 
-                    if (!list.Contains(siteToAdd))
+                    if (seen.Add(siteToAdd))
                     {
                         list.Add(siteToAdd);
                     }
@@ -68,12 +69,13 @@ namespace PnP.Scanning.Core.Services
             else if (!string.IsNullOrEmpty(start.SitesFile))
             {
                 Log.Information("Building list of site collections: using sites file");
+                HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
                 foreach (string[] row in LoadSitesFromCsv(start.SitesFile, new char[] { ',' }))
                 {
                     string siteToAdd = row[0].ToLowerInvariant().TrimEnd('/');
                     if (!string.IsNullOrEmpty(siteToAdd))
                     {
-                        if (!list.Contains(siteToAdd))
+                        if (seen.Add(siteToAdd))
                         {
                             list.Add(siteToAdd);
                         }

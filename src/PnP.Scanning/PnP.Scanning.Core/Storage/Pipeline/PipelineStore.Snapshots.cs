@@ -23,10 +23,25 @@ internal sealed partial class PipelineStore
             assessmentId,
             async db =>
             {
-                SourceSnapshotRow? snapshot = await db.SourceSnapshots.SingleAsync(
-                    x => x.SnapshotId == snapshotId,
-                    token);
-                SnapshotManifest.ValidateHeader(snapshot);
+                var snapshot = await db.SourceSnapshots.AsNoTracking()
+                    .Where(x => x.SnapshotId == snapshotId)
+                    .Select(x => new
+                    {
+                        x.SnapshotId,
+                        x.AssessmentId,
+                        x.ModuleKey,
+                        x.InputVersion,
+                        x.FormatVersion,
+                        x.IsSealed,
+                    })
+                    .SingleAsync(token);
+                if (snapshot.FormatVersion == SnapshotManifest.LegacyFormatVersion)
+                    throw new NotSupportedException(
+                        "Snapshot format version 1 is from an earlier tool version and is incompatible with streaming format version 2; re-collect the assessment to create a format v2 snapshot.");
+                if (snapshot.FormatVersion != SnapshotManifest.CurrentFormatVersion ||
+                    snapshot.AssessmentId == Guid.Empty || snapshot.SnapshotId == Guid.Empty ||
+                    string.IsNullOrWhiteSpace(snapshot.ModuleKey) || string.IsNullOrWhiteSpace(snapshot.InputVersion))
+                    throw new SnapshotIntegrityException("Invalid snapshot identity or unsupported format version.");
                 PhaseRunRow? run = await db.PhaseRuns.SingleAsync(x => x.RunId == runId, token);
                 if (snapshot.IsSealed || run.SnapshotId != snapshotId || run.Kind != PhaseKind.Collection ||
                     run.Status != ScanStatus.Running)
@@ -109,10 +124,14 @@ internal sealed partial class PipelineStore
                 PhaseRunRow? run = await db.PhaseRuns.SingleAsync(x => x.RunId == runId, token);
                 if (run.Kind != PhaseKind.Collection || run.SnapshotId != snapshotId)
                     throw new InvalidOperationException("Only the bound collection can seal this snapshot.");
-                if (snapshot.IsSealed) return (await ValidateSnapshotAsync(db, snapshot, token)).Info();
+                if (snapshot.IsSealed)
+                {
+                    using StreamedManifest sealedManifest = await ValidateSnapshotAsync(db, snapshot, token, collectFingerprints: false);
+                    return sealedManifest.Info(() => LoadObservationIds(assessmentId, snapshotId));
+                }
                 if (run.Status != ScanStatus.Running)
                     throw new InvalidOperationException("Only a running collection can seal its snapshot.");
-                StreamedManifest manifest = await StreamManifestAsync(db, snapshot, collectFingerprints: false, token);
+                using StreamedManifest manifest = await StreamManifestAsync(db, snapshot, collectFingerprints: false, token);
                 if (run.CompletedRecords != manifest.MemberCount ||
                     (run.TotalRecords > 0 && run.TotalRecords != manifest.MemberCount))
                     throw new SnapshotIntegrityException(
@@ -137,15 +156,26 @@ internal sealed partial class PipelineStore
                     parent.CheckpointJson = run.CheckpointJson;
                 }
 
-                return manifest.Info();
+                return manifest.Info(() => LoadObservationIds(assessmentId, snapshotId));
             },
             token);
+
+    private IReadOnlyList<Guid> LoadObservationIds(Guid assessmentId, Guid snapshotId)
+    {
+        using ScanContext db = CreateContext(assessmentId, readOnly: true);
+        return db.SourceObservations.AsNoTracking()
+            .Where(x => x.SnapshotId == snapshotId)
+            .OrderBy(x => x.SourceIdentity)
+            .Select(x => x.ObservationId)
+            .ToArray();
+    }
 
     private async Task<StreamedManifest> OpenManifestAsync(
         Guid assessmentId,
         Guid snapshotId,
-        CancellationToken token) =>
-        (await OpenSealedAsync(assessmentId, snapshotId, token)).Manifest;
+        CancellationToken token,
+        bool collectFingerprints = false) =>
+        (await OpenSealedAsync(assessmentId, snapshotId, token, collectFingerprints)).Manifest;
 
     /// <summary>
     /// Validates the whole sealed snapshot and returns its manifest together with the time it was sealed.
@@ -153,7 +183,8 @@ internal sealed partial class PipelineStore
     private async Task<(StreamedManifest Manifest, DateTime SealedAtUtc)> OpenSealedAsync(
         Guid assessmentId,
         Guid snapshotId,
-        CancellationToken token)
+        CancellationToken token,
+        bool collectFingerprints = true)
     {
         using var db = CreateContext(assessmentId, readOnly: true);
         await using var transaction = await db.Database.BeginTransactionAsync(token);
@@ -161,14 +192,13 @@ internal sealed partial class PipelineStore
             await db.SourceSnapshots.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.SnapshotId == snapshotId && x.AssessmentId == assessmentId, token) ??
             throw new KeyNotFoundException("The selected source snapshot does not exist.");
-        var manifest = await ValidateSnapshotAsync(db, snapshot, token);
+        var manifest = await ValidateSnapshotAsync(db, snapshot, token, collectFingerprints);
         return (manifest, snapshot.SealedAtUtc!.Value);
     }
 
     /// <summary>
-    /// Reads the seal state and identity columns of a snapshot. The manifest text stays in the database, so the cost
-    /// of this read is independent of the number of observations in the snapshot. Every selected column is stored
-    /// ahead of the manifest text in the row.
+    /// Reads the seal state and identity columns of a snapshot (all stored ahead of ManifestJson, with bounded ScopeJson)
+    /// so per-observation verification stays O(1) bytes regardless of observation or site count.
     /// </summary>
     private static async Task<SnapshotSeal> ReadSealAsync(ScanContext db, Guid snapshotId, CancellationToken token)
     {
@@ -234,7 +264,9 @@ internal sealed partial class PipelineStore
         SourceObservationRow observation,
         PinnedManifest pinned)
     {
-        if (!pinned.Fingerprints.TryGetValue(observation.ObservationId, out MemberFingerprint expected))
+        EphemeralFingerprintStore fingerprints = pinned.Fingerprints ??
+            throw new SnapshotIntegrityException("Pinned snapshot fingerprints are unavailable.");
+        if (!fingerprints.TryGet(observation.ObservationId, out MemberFingerprint expected))
             throw new SnapshotIntegrityException("The requested observation is not a member of the selected snapshot.");
         if (observation.SnapshotId != seal.SnapshotId ||
             SnapshotManifest.ComputeMemberFingerprint(observation) != expected)
@@ -263,7 +295,9 @@ internal sealed partial class PipelineStore
         CancellationToken token)
     {
         ValidateSeal(seal, pinned);
-        if (!pinned.Fingerprints.ContainsKey(observationId))
+        EphemeralFingerprintStore fingerprints = pinned.Fingerprints ??
+            throw new SnapshotIntegrityException("Pinned snapshot fingerprints are unavailable.");
+        if (!fingerprints.Contains(observationId))
             throw new SnapshotIntegrityException("The requested observation is not a member of the selected snapshot.");
         var observation =
             await db.SourceObservations.AsNoTracking()
@@ -281,8 +315,23 @@ internal sealed partial class PipelineStore
             snapshot,
             db.SourceObservations.AsNoTracking()
                 .Where(x => x.SnapshotId == snapshot.SnapshotId)
-                .OrderBy(x => x.ObservationId)
+                .OrderBy(x => x.SourceIdentity)
                 .AsAsyncEnumerable(),
             collectFingerprints,
             token);
+
+    /// <summary>Validates a sealed v1 or v2 snapshot for read-only report export without sorting BLOBs in SQLite temp disk.</summary>
+    private static Task<StreamedManifest> ValidateSnapshotForExportAsync(
+        ScanContext db,
+        SourceSnapshotRow snapshot,
+        CancellationToken token) =>
+        snapshot.FormatVersion == SnapshotManifest.LegacyFormatVersion
+            ? SnapshotManifest.ValidateLegacyV1ForExportAsync(
+                snapshot,
+                db.SourceObservations.AsNoTracking()
+                    .Where(x => x.SnapshotId == snapshot.SnapshotId)
+                    .OrderBy(x => x.SourceIdentity)
+                    .AsAsyncEnumerable(),
+                token)
+            : ValidateSnapshotAsync(db, snapshot, token, collectFingerprints: true);
 }

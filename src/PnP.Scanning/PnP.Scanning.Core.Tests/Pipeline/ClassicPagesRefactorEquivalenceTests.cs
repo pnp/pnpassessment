@@ -44,7 +44,7 @@ public sealed class ClassicPagesRefactorEquivalenceTests
         Assert.Equal(2, snapshot.Reports.Count);
         AnalysisReportRow webReport = Assert.Single(snapshot.Reports, r => r.Kind == "ClassicCompatibilityWeb");
         AnalysisReportRow scopeReport = Assert.Single(snapshot.Reports, r => r.Kind == "ClassicCompatibilityScope");
-        Assert.Equal(CollectionJson.WebKey(Site, "/"), webReport.Key);
+        Assert.Equal("00000000|" + CollectionJson.WebKey(Site, "/"), webReport.Key);
         Assert.Equal(0, webReport.Ordinal);
         Assert.Equal("assessment", scopeReport.Key);
         Assert.Equal(0, scopeReport.Ordinal);
@@ -59,10 +59,10 @@ public sealed class ClassicPagesRefactorEquivalenceTests
         string publicationDigest = AnalysisReportDigest.Compute(snapshot.Reports);
         Assert.Equal(resultHash, Hash(Encoding.UTF8.GetBytes(VersionedJson.From(replay.Results).Json)));
         Assert.Equal(publicationDigest, AnalysisReportDigest.Compute(replay.Reports));
-        // Golden hashes for v2 streaming format (per-Web ClassicCompatibilityWeb + ClassicCompatibilityScope with parsed AspxEvidenceJson).
+        // Golden hashes for v2 streaming format (ordinal-prefixed ClassicCompatibilityWeb + ClassicCompatibilityScope with parsed AspxEvidenceJson).
         Assert.True(
             resultHash == "391150ab95a6215cb9bf9ad64dab42ee3bd0860053dcdb958fa9745c52383fb2" &&
-            publicationDigest == "18b2ad07a2a69a272d555857a95e8ed34320c9d4258aa8efdef9b538e7a66c41",
+            publicationDigest == "3f25c6ebd779e923147e79bdae5b480f692a23f7e48beb534cc89535541c599b",
             $"Results={resultHash}; Publication={publicationDigest}");
         JsonElement[] pages = webReport.Payload.Value.GetProperty("Pages").EnumerateArray().ToArray();
         Assert.Equal(4, pages.Length);

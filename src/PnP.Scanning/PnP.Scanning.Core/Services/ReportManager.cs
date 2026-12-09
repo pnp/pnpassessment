@@ -210,227 +210,193 @@ namespace PnP.Scanning.Core.Services
                     throw new Exception($"Assessment {scanId} was not Finished or Paused, can't export the data");
                 }
 
-                using (var writer = new StreamWriter(Path.Join(exportPath, ScansCsv)))
+                // Write the entire export set to a staging directory and publish only after all files succeed,
+                // preventing half-overwritten destination folders or stale optional CSVs (e.g. classicpageauditusage.csv).
+                string stagingPath = Path.Combine(exportPath, ".staging-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(stagingPath);
+                try
                 {
-                    using (var csv = new CsvWriter(writer, config))
+                    using (var writer = new StreamWriter(Path.Join(stagingPath, ScansCsv)))
                     {
-                        await csv.WriteRecordsAsync(dbContext.Scans.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                        using (var csv = new CsvWriter(writer, config))
+                        {
+                            await csv.WriteRecordsAsync(dbContext.Scans.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                        }
                     }
-                }
 
-                using (var writer = new StreamWriter(Path.Join(exportPath, PropertiesCsv)))
-                {
-                    using (var csv = new CsvWriter(writer, config))
-                    {
-                        await csv.WriteRecordsAsync(
-                            dbContext.Properties.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                    }
-                }
-
-                using (var writer = new StreamWriter(Path.Join(exportPath, HistoryCsv)))
-                {
-                    using (var csv = new CsvWriter(writer, config))
-                    {
-                        await csv.WriteRecordsAsync(
-                            dbContext.History.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                    }
-                }
-
-                using (var writer = new StreamWriter(Path.Join(exportPath, SitecollectionsCsv)))
-                {
-                    using (var csv = new CsvWriter(writer, config))
-                    {
-                        await csv.WriteRecordsAsync(
-                            dbContext.SiteCollections.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                    }
-                }
-
-                using (var writer = new StreamWriter(Path.Join(exportPath, WebsCsv)))
-                {
-                    using (var csv = new CsvWriter(writer, config))
-                    {
-                        await csv.WriteRecordsAsync(dbContext.Webs.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                    }
-                }
-
-                #region Scanner specific export
-
-                // PER SCAN COMPONENT: define export for the scan specific tables
-
-                //if (scan.CLIMode == Mode.Syntex.ToString())
-                //{
-                //    using (var writer = new StreamWriter(Path.Join(exportPath, SyntexListsCsv)))
-                //    {
-                //        using (var csv = new CsvWriter(writer, config))
-                //        {
-                //            await csv.WriteRecordsAsync(dbContext.SyntexLists.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                //        }
-                //    }
-
-                //    using (var writer = new StreamWriter(Path.Join(exportPath, SyntexContentTypesCsv)))
-                //    {
-                //        using (var csv = new CsvWriter(writer, config))
-                //        {
-                //            await csv.WriteRecordsAsync(dbContext.SyntexContentTypes.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                //        }
-                //    }
-
-                //    using (var writer = new StreamWriter(Path.Join(exportPath, SyntexContentTypeFieldsCsv)))
-                //    {
-                //        using (var csv = new CsvWriter(writer, config))
-                //        {
-                //            await csv.WriteRecordsAsync(dbContext.SyntexContentTypeFields.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                //        }
-                //    }
-
-                //    using (var writer = new StreamWriter(Path.Join(exportPath, SyntexContentTypeOverviewCsv)))
-                //    {
-                //        using (var csv = new CsvWriter(writer, config))
-                //        {
-                //            await csv.WriteRecordsAsync(dbContext.SyntexContentTypeOverview.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                //        }
-                //    }
-
-                //    using (var writer = new StreamWriter(Path.Join(exportPath, SyntexFieldsCsv)))
-                //    {
-                //        using (var csv = new CsvWriter(writer, config))
-                //        {
-                //            await csv.WriteRecordsAsync(dbContext.SyntexFields.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                //        }
-                //    }
-
-                //    using (var writer = new StreamWriter(Path.Join(exportPath, SyntexModelUsageCsv)))
-                //    {
-                //        using (var csv = new CsvWriter(writer, config))
-                //        {
-                //            await csv.WriteRecordsAsync(dbContext.SyntexModelUsage.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                //        }
-                //    }
-
-                //    using (var writer = new StreamWriter(Path.Join(exportPath, SyntexFileTypesCsv)))
-                //    {
-                //        using (var csv = new CsvWriter(writer, config))
-                //        {
-                //            await csv.WriteRecordsAsync(dbContext.SyntexFileTypes.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                //        }
-                //    }
-
-                //    using (var writer = new StreamWriter(Path.Join(exportPath, SyntexTermSetsCsv)))
-                //    {
-                //        using (var csv = new CsvWriter(writer, config))
-                //        {
-                //            await csv.WriteRecordsAsync(dbContext.SyntexTermSets.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                //        }
-                //    }
-                //}
-
-                if (scan.CLIMode == Mode.Workflow.ToString())
-                {
-                    using (var writer = new StreamWriter(Path.Join(exportPath, WorkflowsCsv)))
+                    using (var writer = new StreamWriter(Path.Join(stagingPath, PropertiesCsv)))
                     {
                         using (var csv = new CsvWriter(writer, config))
                         {
                             await csv.WriteRecordsAsync(
-                                dbContext.Workflows.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                                dbContext.Properties.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
                         }
                     }
-                }
 
-                if (scan.CLIMode == Mode.Classic.ToString())
-                {
-                    await ExportClassicReportDataAsync(dbContext, scanId, exportPath, config);
-                }
-
-                if (scan.CLIMode == Mode.InfoPath.ToString())
-                {
-                    using (var writer = new StreamWriter(Path.Join(exportPath, ClassicInfoPathCsv)))
+                    using (var writer = new StreamWriter(Path.Join(stagingPath, HistoryCsv)))
                     {
                         using (var csv = new CsvWriter(writer, config))
                         {
                             await csv.WriteRecordsAsync(
-                                dbContext.ClassicInfoPath.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                                dbContext.History.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
                         }
                     }
-                }
 
-                if (scan.CLIMode == Mode.AddInsACS.ToString())
-                {
-                    using (var writer = new StreamWriter(Path.Join(exportPath, ClassicAddInsCsv)))
+                    using (var writer = new StreamWriter(Path.Join(stagingPath, SitecollectionsCsv)))
                     {
                         using (var csv = new CsvWriter(writer, config))
                         {
                             await csv.WriteRecordsAsync(
-                                dbContext.ClassicAddIns.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                                dbContext.SiteCollections.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
                         }
                     }
 
-                    using (var writer = new StreamWriter(Path.Join(exportPath, ClassicACSPrincipalsCsv)))
+                    using (var writer = new StreamWriter(Path.Join(stagingPath, WebsCsv)))
                     {
                         using (var csv = new CsvWriter(writer, config))
                         {
-                            await csv.WriteRecordsAsync(
-                                dbContext.ClassicACSPrincipals.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            await csv.WriteRecordsAsync(dbContext.Webs.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
                         }
                     }
 
-                    using (var writer = new StreamWriter(Path.Join(exportPath, ClassicACSPrincipalSitesCsv)))
+                    #region Scanner specific export
+
+                    if (scan.CLIMode == Mode.Workflow.ToString())
                     {
-                        using (var csv = new CsvWriter(writer, config))
+                        using (var writer = new StreamWriter(Path.Join(stagingPath, WorkflowsCsv)))
                         {
-                            await csv.WriteRecordsAsync(
-                                dbContext.ClassicACSPrincipalSites.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            using (var csv = new CsvWriter(writer, config))
+                            {
+                                await csv.WriteRecordsAsync(
+                                    dbContext.Workflows.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            }
                         }
                     }
 
-                    using (var writer = new StreamWriter(
-                               Path.Join(exportPath, ClassicACSPrincipalSiteScopedPermissionsCsv)))
+                    if (scan.CLIMode == Mode.Classic.ToString())
                     {
-                        using (var csv = new CsvWriter(writer, config))
+                        await ExportClassicReportDataAsync(dbContext, scanId, stagingPath, config);
+                    }
+
+                    if (scan.CLIMode == Mode.InfoPath.ToString())
+                    {
+                        using (var writer = new StreamWriter(Path.Join(stagingPath, ClassicInfoPathCsv)))
                         {
-                            await csv.WriteRecordsAsync(
-                                dbContext.ClassicACSPrincipalSiteScopedPermissions.Where(p => p.ScanId == scanId)
-                                    .AsAsyncEnumerable());
+                            using (var csv = new CsvWriter(writer, config))
+                            {
+                                await csv.WriteRecordsAsync(
+                                    dbContext.ClassicInfoPath.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            }
                         }
                     }
 
-                    using (var writer = new StreamWriter(
-                               Path.Join(exportPath, ClassicACSPrincipalTenantScopedPermissionsCsv)))
+                    if (scan.CLIMode == Mode.AddInsACS.ToString())
                     {
-                        using (var csv = new CsvWriter(writer, config))
+                        using (var writer = new StreamWriter(Path.Join(stagingPath, ClassicAddInsCsv)))
                         {
-                            await csv.WriteRecordsAsync(
-                                dbContext.ClassicACSPrincipalTenantScopedPermissions.Where(p => p.ScanId == scanId)
-                                    .AsAsyncEnumerable());
+                            using (var csv = new CsvWriter(writer, config))
+                            {
+                                await csv.WriteRecordsAsync(
+                                    dbContext.ClassicAddIns.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            }
                         }
-                    }
-                }
 
-                if (scan.CLIMode == Mode.Alerts.ToString())
-                {
-                    using (var writer = new StreamWriter(Path.Join(exportPath, AlertsCsv)))
-                    {
-                        using (var csv = new CsvWriter(writer, config))
+                        using (var writer = new StreamWriter(Path.Join(stagingPath, ClassicACSPrincipalsCsv)))
                         {
-                            await csv.WriteRecordsAsync(
-                                dbContext.Alerts.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            using (var csv = new CsvWriter(writer, config))
+                            {
+                                await csv.WriteRecordsAsync(
+                                    dbContext.ClassicACSPrincipals.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            }
+                        }
+
+                        using (var writer = new StreamWriter(Path.Join(stagingPath, ClassicACSPrincipalSitesCsv)))
+                        {
+                            using (var csv = new CsvWriter(writer, config))
+                            {
+                                await csv.WriteRecordsAsync(
+                                    dbContext.ClassicACSPrincipalSites.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            }
+                        }
+
+                        using (var writer = new StreamWriter(
+                                   Path.Join(stagingPath, ClassicACSPrincipalSiteScopedPermissionsCsv)))
+                        {
+                            using (var csv = new CsvWriter(writer, config))
+                            {
+                                await csv.WriteRecordsAsync(
+                                    dbContext.ClassicACSPrincipalSiteScopedPermissions.AsNoTracking()
+                                        .Where(p => p.ScanId == scanId)
+                                        .AsAsyncEnumerable());
+                            }
+                        }
+
+                        using (var writer = new StreamWriter(
+                                   Path.Join(stagingPath, ClassicACSPrincipalTenantScopedPermissionsCsv)))
+                        {
+                            using (var csv = new CsvWriter(writer, config))
+                            {
+                                await csv.WriteRecordsAsync(
+                                    dbContext.ClassicACSPrincipalTenantScopedPermissions.AsNoTracking()
+                                        .Where(p => p.ScanId == scanId)
+                                        .AsAsyncEnumerable());
+                            }
                         }
                     }
-                }
+
+                    if (scan.CLIMode == Mode.Alerts.ToString())
+                    {
+                        using (var writer = new StreamWriter(Path.Join(stagingPath, AlertsCsv)))
+                        {
+                            using (var csv = new CsvWriter(writer, config))
+                            {
+                                await csv.WriteRecordsAsync(
+                                    dbContext.Alerts.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            }
+                        }
+                    }
 
 #if DEBUG
-                if (scan.CLIMode == Mode.Test.ToString())
-                {
-                    using (var writer = new StreamWriter(Path.Join(exportPath, TestDelaysCsv)))
+                    if (scan.CLIMode == Mode.Test.ToString())
                     {
-                        using (var csv = new CsvWriter(writer, config))
+                        using (var writer = new StreamWriter(Path.Join(stagingPath, TestDelaysCsv)))
                         {
-                            await csv.WriteRecordsAsync(dbContext.TestDelays.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            using (var csv = new CsvWriter(writer, config))
+                            {
+                                await csv.WriteRecordsAsync(dbContext.TestDelays.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            }
                         }
                     }
-                }
 #endif
 
-                #endregion
+                    #endregion
+
+                    bool wroteUsageCsv = File.Exists(Path.Join(stagingPath, ClassicPageAuditUsageCsv));
+                    foreach (string stagedFile in Directory.EnumerateFiles(stagingPath))
+                    {
+                        string destFile = Path.Join(exportPath, Path.GetFileName(stagedFile));
+                        File.Move(stagedFile, destFile, overwrite: true);
+                    }
+
+                    if (scan.CLIMode == Mode.Classic.ToString() && !wroteUsageCsv)
+                    {
+                        string staleUsage = Path.Join(exportPath, ClassicPageAuditUsageCsv);
+                        if (File.Exists(staleUsage))
+                            File.Delete(staleUsage);
+                    }
+                }
+                finally
+                {
+                    try
+                    {
+                        if (Directory.Exists(stagingPath))
+                            Directory.Delete(stagingPath, recursive: true);
+                    }
+                    catch
+                    {
+                        // Best-effort cleanup of staging directory.
+                    }
+                }
             }
 
             return exportPath;
@@ -454,36 +420,62 @@ namespace PnP.Scanning.Core.Services
         /// </summary>
         internal static async Task<IncompleteListings> CountIncompleteListingsAsync(ScanContext dbContext, Guid scanId)
         {
-            List<IncompleteListingRules.OpenRow> open = await dbContext.ClassicPageDiscoveries.AsNoTracking()
-                .Where(row => row.ScanId == scanId && (row.RowType == "Scope" || row.RowType == "Gap") &&
-                              row.DiscoveryStatus != "Complete" && row.DiscoveryStatus != "Empty" &&
-                              row.DiscoveryStatus != "PolicyExcluded")
-                .Select(row => new IncompleteListingRules.OpenRow(
-                    row.SiteUrl,
-                    row.WebUrl,
-                    row.RecordKey,
-                    row.ParentScopeKey,
-                    row.ScopeType,
-                    row.ObservationMethod,
-                    row.EvidenceJson))
-                .ToListAsync();
-            HashSet<(string SiteUrl, string WebUrl, string ParentScopeKey)> secondListingCompleted = new();
-            if (open.Count > 0)
+            // Stream incomplete discovery rows ordered by (SiteUrl, WebUrl) using IX_ClassicPageDiscoveries_ScanId_SiteUrl_WebUrl
+            // so memory stays O(1 Web) instead of buffering all EvidenceJson across the entire tenant.
+            int locations = 0;
+            string currentSite = null;
+            string currentWeb = null;
+            List<IncompleteListingRules.OpenRow> webOpen = [];
+
+            async Task FlushWebAsync()
             {
-                var completed = await dbContext.ClassicPageDiscoveries.AsNoTracking()
-                    .Where(row => row.ScanId == scanId && row.RowType == "Scope" &&
-                                  row.ObservationMethod == IncompleteListingRules.SecondFileListing &&
-                                  row.ParentScopeKey != null &&
-                                  (row.DiscoveryStatus == "Complete" || row.DiscoveryStatus == "Empty"))
-                    .Select(row => new { row.SiteUrl, row.WebUrl, row.ParentScopeKey })
-                    .ToListAsync();
-                foreach (var row in completed)
+                if (webOpen.Count == 0) return;
+                HashSet<(string SiteUrl, string WebUrl, string ParentScopeKey)> secondListingCompleted = new();
+                string site = currentSite;
+                string web = currentWeb;
+                await foreach (string parentKey in dbContext.ClassicPageDiscoveries.AsNoTracking()
+                                   .Where(row => row.ScanId == scanId &&
+                                                 row.SiteUrl == site &&
+                                                 row.WebUrl == web &&
+                                                 row.RowType == "Scope" &&
+                                                 row.ObservationMethod == IncompleteListingRules.SecondFileListing &&
+                                                 row.ParentScopeKey != null &&
+                                                 (row.DiscoveryStatus == "Complete" || row.DiscoveryStatus == "Empty"))
+                                   .Select(row => row.ParentScopeKey)
+                                   .AsAsyncEnumerable())
                 {
-                    secondListingCompleted.Add((row.SiteUrl, row.WebUrl, row.ParentScopeKey));
+                    secondListingCompleted.Add((site, web, parentKey));
                 }
+
+                locations += IncompleteListingRules.CountLocations(webOpen, secondListingCompleted);
+                webOpen.Clear();
             }
 
-            int locations = IncompleteListingRules.CountLocations(open, secondListingCompleted);
+            await foreach (IncompleteListingRules.OpenRow row in dbContext.ClassicPageDiscoveries.AsNoTracking()
+                               .Where(row => row.ScanId == scanId && (row.RowType == "Scope" || row.RowType == "Gap") &&
+                                             row.DiscoveryStatus != "Complete" && row.DiscoveryStatus != "Empty" &&
+                                             row.DiscoveryStatus != "PolicyExcluded")
+                               .OrderBy(row => row.SiteUrl)
+                               .ThenBy(row => row.WebUrl)
+                               .Select(row => new IncompleteListingRules.OpenRow(
+                                   row.SiteUrl,
+                                   row.WebUrl,
+                                   row.RecordKey,
+                                   row.ParentScopeKey,
+                                   row.ScopeType,
+                                   row.ObservationMethod,
+                                   row.EvidenceJson))
+                               .AsAsyncEnumerable())
+            {
+                if (webOpen.Count > 0 && (row.SiteUrl != currentSite || row.WebUrl != currentWeb))
+                    await FlushWebAsync();
+                currentSite = row.SiteUrl;
+                currentWeb = row.WebUrl;
+                webOpen.Add(row);
+            }
+
+            await FlushWebAsync();
+
             int throttled = await dbContext.ClassicPageDiscoveries.AsNoTracking()
                 .CountAsync(row => row.ScanId == scanId && row.RowType == "Pagination" &&
                                    row.ErrorCodes != null && row.ErrorCodes.Contains("json_throttle_"));
@@ -521,24 +513,47 @@ namespace PnP.Scanning.Core.Services
             string exportPath,
             CsvConfiguration config)
         {
+            // Validate any native publication BEFORE opening or overwriting output CSV files so a failing export
+            // never leaves a half-overwritten export directory, and avoid tracking/pre-writing tables the native
+            // streaming projection replaces.
+            await using PnP.Scanning.Core.Storage.Pipeline.ClassicReportStream nativeStream =
+                await PnP.Scanning.Core.Storage.Pipeline.PipelineStore.OpenClassicReportStreamAsync(
+                    dbContext,
+                    scanId,
+                    default);
+
             // Physical inventory, scope coverage, references, pagination, gaps and the final verdict
-            // share the assessment-owned discovery.csv report.
+            // share the assessment-owned discovery.csv report. Stream per distinct RowType in PK_ClassicPageDiscoveries
+            // (ScanId, RecordKey) order so SQLite never spills EvidenceJson payloads into a temp B-tree sort.
             using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, "discovery.csv")))
             using (CsvWriter csv = new CsvWriter(writer, config))
             {
-                await csv.WriteRecordsAsync(
-                    dbContext.ClassicPageDiscoveries.AsNoTracking()
-                        .Where(row => row.ScanId == scanId)
-                        .OrderBy(row => row.RowType)
-                        .ThenBy(row => row.RecordKey)
-                        .AsAsyncEnumerable());
+                csv.WriteHeader<ClassicPageDiscovery>();
+                await csv.NextRecordAsync();
+                List<string> rowTypes = await dbContext.ClassicPageDiscoveries.AsNoTracking()
+                    .Where(row => row.ScanId == scanId)
+                    .Select(row => row.RowType)
+                    .Distinct()
+                    .ToListAsync();
+                rowTypes.Sort(StringComparer.Ordinal);
+                foreach (string rowType in rowTypes)
+                {
+                    await foreach (ClassicPageDiscovery row in dbContext.ClassicPageDiscoveries.AsNoTracking()
+                                       .Where(r => r.ScanId == scanId && r.RowType == rowType)
+                                       .OrderBy(r => r.RecordKey)
+                                       .AsAsyncEnumerable())
+                    {
+                        csv.WriteRecord(row);
+                        await csv.NextRecordAsync();
+                    }
+                }
             }
 
             using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, WorkflowsCsv)))
             {
                 using (CsvWriter csv = new CsvWriter(writer, config))
                 {
-                    await csv.WriteRecordsAsync(dbContext.Workflows.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                    await csv.WriteRecordsAsync(dbContext.Workflows.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
                 }
             }
 
@@ -547,7 +562,7 @@ namespace PnP.Scanning.Core.Services
                 using (CsvWriter csv = new CsvWriter(writer, config))
                 {
                     await csv.WriteRecordsAsync(
-                        dbContext.ClassicExtensibilities.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                        dbContext.ClassicExtensibilities.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
                 }
             }
 
@@ -556,7 +571,7 @@ namespace PnP.Scanning.Core.Services
                 using (CsvWriter csv = new CsvWriter(writer, config))
                 {
                     await csv.WriteRecordsAsync(
-                        dbContext.ClassicInfoPath.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                        dbContext.ClassicInfoPath.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
                 }
             }
 
@@ -565,25 +580,7 @@ namespace PnP.Scanning.Core.Services
                 using (CsvWriter csv = new CsvWriter(writer, config))
                 {
                     await csv.WriteRecordsAsync(
-                        dbContext.ClassicLists.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                }
-            }
-
-            using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicPageWebPartsCsv)))
-            {
-                using (CsvWriter csv = new CsvWriter(writer, config))
-                {
-                    await csv.WriteRecordsAsync(
-                        dbContext.ClassicPageWebParts.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                }
-            }
-
-            using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicWebPartUniqueCsv)))
-            {
-                using (CsvWriter csv = new CsvWriter(writer, config))
-                {
-                    await csv.WriteRecordsAsync(
-                        dbContext.ClassicWebPartUniques.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                        dbContext.ClassicLists.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
                 }
             }
 
@@ -592,55 +589,77 @@ namespace PnP.Scanning.Core.Services
                 using (CsvWriter csv = new CsvWriter(writer, config))
                 {
                     await csv.WriteRecordsAsync(
-                        dbContext.ClassicUserCustomActions.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                        dbContext.ClassicUserCustomActions.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
                 }
             }
 
-            using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicSiteSummariesCsv)))
+            if (nativeStream == null)
             {
-                using (CsvWriter csv = new CsvWriter(writer, config))
-                {
-                    await csv.WriteRecordsAsync(
-                        dbContext.ClassicSiteSummaries.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                }
-            }
-
-            using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicWebSummariesCsv)))
-            {
-                using (CsvWriter csv = new CsvWriter(writer, config))
-                {
-                    await csv.WriteRecordsAsync(
-                        dbContext.ClassicWebSummaries.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                }
-            }
-
-            using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicPublishingSiteSummariesCsv)))
-            {
-                using (CsvWriter csv = new CsvWriter(writer, config))
-                {
-                    await csv.WriteRecordsAsync(
-                        dbContext.ClassicPublishingSiteSummaries.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
-                }
-            }
-
-            // Only generate the file when audit log collection actually ran (--skipusageinformation
-            // produces zero rows; in that case no file is created).
-            if (await dbContext.ClassicPageAuditUsages.AnyAsync(p => p.ScanId == scanId))
-            {
-                using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicPageAuditUsageCsv)))
+                using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicPageWebPartsCsv)))
                 {
                     using (CsvWriter csv = new CsvWriter(writer, config))
                     {
-                        csv.Context.RegisterClassMap<ClassicPageAuditUsageMap>();
                         await csv.WriteRecordsAsync(
-                            dbContext.ClassicPageAuditUsages.Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                            dbContext.ClassicPageWebParts.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                    }
+                }
+
+                using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicWebPartUniqueCsv)))
+                {
+                    using (CsvWriter csv = new CsvWriter(writer, config))
+                    {
+                        await csv.WriteRecordsAsync(
+                            dbContext.ClassicWebPartUniques.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                    }
+                }
+
+                using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicSiteSummariesCsv)))
+                {
+                    using (CsvWriter csv = new CsvWriter(writer, config))
+                    {
+                        await csv.WriteRecordsAsync(
+                            dbContext.ClassicSiteSummaries.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                    }
+                }
+
+                using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicWebSummariesCsv)))
+                {
+                    using (CsvWriter csv = new CsvWriter(writer, config))
+                    {
+                        await csv.WriteRecordsAsync(
+                            dbContext.ClassicWebSummaries.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                    }
+                }
+
+                using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicPublishingSiteSummariesCsv)))
+                {
+                    using (CsvWriter csv = new CsvWriter(writer, config))
+                    {
+                        await csv.WriteRecordsAsync(
+                            dbContext.ClassicPublishingSiteSummaries.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                    }
+                }
+
+                // Only generate the file when audit log collection actually ran (--skipusageinformation
+                // produces zero rows; in that case no file is created).
+                if (await dbContext.ClassicPageAuditUsages.AsNoTracking().AnyAsync(p => p.ScanId == scanId))
+                {
+                    using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, ClassicPageAuditUsageCsv)))
+                    {
+                        using (CsvWriter csv = new CsvWriter(writer, config))
+                        {
+                            csv.Context.RegisterClassMap<ClassicPageAuditUsageMap>();
+                            await csv.WriteRecordsAsync(
+                                dbContext.ClassicPageAuditUsages.AsNoTracking().Where(p => p.ScanId == scanId).AsAsyncEnumerable());
+                        }
                     }
                 }
             }
 
-            await PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.ExportAsync(
+            await PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.ExportWithOpenedStreamAsync(
                 dbContext,
                 scanId,
+                nativeStream,
                 exportPath,
                 config);
         }

@@ -1165,9 +1165,10 @@ public sealed class ClassicScalabilityRegressionTests
         {
             ClassicCompatibilityWebPayload payload =
                 new VersionedJson(webEntry.PayloadJson).DeserializeValue<ClassicCompatibilityWebPayload>()!;
+            string webKey = CollectionJson.WebKey(payload.Web.SiteUrl, payload.Web.WebUrl);
             Assert.All(payload.Discovery, d => Assert.Equal("Page", d.RowType));
             Assert.Equal(
-                expectedPageKeysByWeb[webEntry.RowKey].OrderBy(k => k, StringComparer.Ordinal),
+                expectedPageKeysByWeb[webKey].OrderBy(k => k, StringComparer.Ordinal),
                 payload.Discovery.Select(d => d.RecordKey).OrderBy(k => k, StringComparer.Ordinal));
         }
 
@@ -1225,6 +1226,653 @@ public sealed class ClassicScalabilityRegressionTests
             .ToHashSet(StringComparer.Ordinal);
         foreach (DiscoveryEvidence expected in expectedAll)
             Assert.Contains(expected.RecordKey, sourceKeys);
+    }
+
+    [Fact]
+    public async Task Sqlite_payload_scans_use_indexes_with_zero_temp_btree_sorts()
+    {
+        using StoreCase data = new("classic-query-plan-no-temp-sort");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        await CommitAsync(data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId),
+            assessmentId, "CollectionScope", "assessment", new { ok = true });
+
+        using ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true);
+        System.Data.Common.DbConnection conn = db.Database.GetDbConnection();
+        await conn.OpenAsync();
+
+        async Task<string> ExplainAsync(string sql)
+        {
+            using System.Data.Common.DbCommand cmd = conn.CreateCommand();
+            cmd.CommandText = "EXPLAIN QUERY PLAN " + sql;
+            List<string> details = [];
+            using System.Data.Common.DbDataReader reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+                details.Add(reader.GetString(3));
+            return string.Join(" | ", details);
+        }
+
+        string snapshotPlan = await ExplainAsync(
+            "SELECT ObservationId, RawBytes FROM SourceObservations WHERE SnapshotId = '00000000-0000-0000-0000-000000000001' ORDER BY SourceIdentity");
+        string webReportPlan = await ExplainAsync(
+            "SELECT RowKey, PayloadJson FROM AnalysisReportRows WHERE AnalysisRunId = '00000000-0000-0000-0000-000000000001' AND Kind = 'ClassicCompatibilityWeb' ORDER BY RowKey");
+        string digestPlan = await ExplainAsync(
+            "SELECT Kind, RowKey, Ordinal, PayloadJson FROM AnalysisReportRows WHERE AnalysisRunId = '00000000-0000-0000-0000-000000000001' ORDER BY Kind, RowKey");
+        string discoveryExportPlan = await ExplainAsync(
+            "SELECT RecordKey, EvidenceJson FROM ClassicPageDiscoveries WHERE ScanId = '00000000-0000-0000-0000-000000000001' AND RowType = 'Scope' ORDER BY RecordKey");
+
+        Assert.DoesNotContain("TEMP B-TREE", snapshotPlan, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("TEMP B-TREE", webReportPlan, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("TEMP B-TREE", digestPlan, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("TEMP B-TREE", discoveryExportPlan, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ReportManager_export_uses_no_tracking_validates_before_writing_and_exports_cleanly()
+    {
+        using StoreCase data = new("classic-report-manager-notracking");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/exportcheck";
+        Guid siteId = Guid.NewGuid();
+        Guid webId = Guid.NewGuid();
+        string webKey = CollectionJson.WebKey(siteUrl, "/");
+
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment",
+            new ClassicCollectionScope(
+                [siteUrl],
+                [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "STS#0")], SourceReadState.Complete)],
+                true,
+                new ClassicCollectionOptions(false, true, true, false, 14, ""),
+                DateTime.UnixEpoch,
+                DateTime.UnixEpoch,
+                []));
+        await CommitAsync(writer, assessmentId, "WebFacts", webKey,
+            new WebFacts(siteUrl, "/", "STS#0", siteId, webId, DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+                SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                SourceReadState.Complete));
+        await CommitAsync(writer, assessmentId, "FileInventory", webKey, new WebFileInventory(siteUrl, "/", [], []));
+        await CommitAsync(writer, assessmentId, "ListItemQueries", webKey,
+            new WebListItemQueries(siteUrl, "/", [], SourceReadState.Complete));
+        await writer.SealAsync(default);
+
+        Guid analysisRunId = await StartClassicAnalysisAsync(data.Store, assessmentId, snapshotId);
+        string exportDir = Path.Combine(data.DirectoryPath, "export-out");
+        Directory.CreateDirectory(exportDir);
+        string sentinelCsv = Path.Combine(exportDir, "discovery.csv");
+        await File.WriteAllTextAsync(sentinelCsv, "SENTINEL");
+
+        // Incomplete analysis must fail BEFORE touching existing CSVs in exportDir.
+        using (ScanContext checkIncomplete = data.Store.CreateContext(assessmentId, readOnly: true))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ReportManager.ExportClassicReportDataAsync(
+                    checkIncomplete,
+                    assessmentId,
+                    exportDir,
+                    new CsvConfiguration(CultureInfo.InvariantCulture)));
+        }
+        Assert.Equal("SENTINEL", await File.ReadAllTextAsync(sentinelCsv));
+
+        ClassicPageAnalysisModule module = new();
+        await new AnalysisExecutor().ExecuteAsync(
+            module,
+            data.Store.SnapshotReader(assessmentId, snapshotId),
+            data.Store.ResultWriter(assessmentId, analysisRunId),
+            VersionedJson.Empty,
+            threads: 2,
+            default);
+        await module.FinalizeAsync(
+            data.Store.SnapshotReader(assessmentId, snapshotId),
+            data.Store.ResultReader(assessmentId, analysisRunId),
+            data.Store.ReportWriter(assessmentId, analysisRunId),
+            VersionedJson.Empty,
+            default);
+        await data.Store.FinishAnalysisAsync(assessmentId, analysisRunId);
+        await data.Store.MaterializeClassicAsync(assessmentId, analysisRunId, default);
+
+        using (ScanContext exportDb = data.Store.CreateContext(assessmentId, readOnly: true))
+        {
+            await ReportManager.ExportClassicReportDataAsync(
+                exportDb,
+                assessmentId,
+                exportDir,
+                new CsvConfiguration(CultureInfo.InvariantCulture));
+            // Production export must leave zero entities tracked in EF Core's ChangeTracker.
+            Assert.Empty(exportDb.ChangeTracker.Entries());
+        }
+
+        Assert.True(File.Exists(Path.Combine(exportDir, "aspx.csv")));
+        Assert.True(File.Exists(Path.Combine(exportDir, "classicpages.csv")));
+        Assert.True(File.Exists(Path.Combine(exportDir, "classicpagewebparts.csv")));
+        Assert.True(File.Exists(Path.Combine(exportDir, "classicwebsummaries.csv")));
+        Assert.True(File.Exists(Path.Combine(exportDir, "classicsitesummaries.csv")));
+        Assert.True(File.Exists(Path.Combine(exportDir, "classicpagessummary.json")));
+    }
+
+    [Fact]
+    public async Task Finished_legacy_v1_assessment_exports_read_only_while_v1_mutation_and_analysis_stay_rejected()
+    {
+        using StoreCase data = new("classic-v1-readonly-export");
+        Guid assessmentId = Guid.NewGuid();
+        Guid snapshotId = Guid.NewGuid();
+        Guid analysisRunId = Guid.NewGuid();
+        string siteUrl = "https://contoso.sharepoint.com/sites/legacyv1";
+        Guid siteId = Guid.NewGuid();
+        Guid webId = Guid.NewGuid();
+        string webKey = CollectionJson.WebKey(siteUrl, "/");
+
+        ClassicCollectionScope scope = new(
+            [siteUrl],
+            [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "STS#0")], SourceReadState.Complete)],
+            true,
+            new ClassicCollectionOptions(false, true, true, true, 14, ""),
+            DateTime.UnixEpoch,
+            DateTime.UnixEpoch,
+            []);
+        WebFacts web = new(siteUrl, "/", "STS#0", siteId, webId, DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+            SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+            SourceReadState.Complete);
+
+        // Seed a finished v1 (1.17.0-shape) snapshot + single-row ClassicCompatibility publication.
+        Directory.CreateDirectory(Path.GetDirectoryName(data.Store.DatabasePath(assessmentId))!);
+        using (ScanContext db = data.Store.CreateContext(assessmentId))
+        {
+            await db.Database.MigrateAsync();
+            byte[] scopeBytes = Encoding.UTF8.GetBytes(VersionedJson.From(scope).Json);
+            SourceObservationRow obs = new()
+            {
+                ObservationId = Guid.NewGuid(),
+                SnapshotId = snapshotId,
+                SourceIdentity = "CollectionScope:assessment",
+                AcquisitionStatus = AcquisitionStatus.Complete,
+                MetadataJson = VersionedJson.From(new { kind = "CollectionScope", key = "assessment" }).Json,
+                RawBytes = scopeBytes,
+                Length = scopeBytes.LongLength,
+                Sha256 = SnapshotManifest.Digest(scopeBytes),
+            };
+            SourceSnapshotRow snapshot = new()
+            {
+                AssessmentId = assessmentId,
+                SnapshotId = snapshotId,
+                ModuleKey = ClassicPageModule.Key,
+                InputVersion = ClassicContentContract.InputVersion,
+                FormatVersion = SnapshotManifest.LegacyFormatVersion,
+                ScopeJson = VersionedJson.From(new { scope = "v1" }).Json,
+                CreatedAtUtc = DateTime.UtcNow,
+                IsSealed = true,
+                SealedAtUtc = DateTime.UtcNow,
+            };
+            SnapshotManifest v1Manifest = SnapshotManifest.Build(snapshot, [obs], contentVerified: true);
+            snapshot.ManifestJson = v1Manifest.Serialize();
+            snapshot.MemberIdsJson = v1Manifest.MemberIds();
+            snapshot.ManifestDigest = SnapshotManifest.Digest(snapshot.ManifestJson);
+
+            // Include a real historical assessment-level summary:coverage row with null SiteUrl/WebUrl (as emitted by 1.17.0).
+            ClassicPageDiscovery assessmentCoverage = new()
+            {
+                ScanId = assessmentId,
+                SiteUrl = null!,
+                WebUrl = null!,
+                RecordKey = "summary:coverage",
+                RowType = "Summary",
+                DiscoveryStatus = "Complete",
+            };
+            ClassicCompatibilityPayload legacyPayload = new([], [], [assessmentCoverage], [], [web], scope, [], []);
+            AnalysisReportRow legacyRow = new("ClassicCompatibility", "assessment", 0, VersionedJson.From(legacyPayload));
+            string reportDigest = AnalysisReportDigest.Compute([legacyRow]);
+
+            db.Scans.Add(new Core.Storage.Scan { ScanId = assessmentId, CLIMode = "Classic", Status = ScanStatus.Finished });
+            db.SourceSnapshots.Add(snapshot);
+            db.SourceObservations.Add(obs);
+            db.PhaseRuns.Add(new PhaseRunRow
+            {
+                RunId = analysisRunId,
+                AssessmentId = assessmentId,
+                SnapshotId = snapshotId,
+                ModuleKey = ClassicPageModule.Key,
+                InputVersion = ClassicContentContract.InputVersion,
+                Kind = PhaseKind.Analysis,
+                CurrentPhase = PhaseKind.Analysis,
+                Status = ScanStatus.Finished,
+                RuleVersion = ClassicPageModule.RuleVersion,
+                ParametersJson = new PipelineRunSettings(4, VersionedJson.Empty.Json, VersionedJson.Empty.Json).Serialize(),
+                CompletedRecords = 1,
+                TotalRecords = 1,
+                CreatedAtUtc = DateTime.UtcNow,
+            });
+            db.AnalysisRuns.Add(new AnalysisRunRow
+            {
+                AnalysisRunId = analysisRunId,
+                SnapshotId = snapshotId,
+                ModuleKey = ClassicPageModule.Key,
+                RuleVersion = ClassicPageModule.RuleVersion,
+                ParametersJson = VersionedJson.Empty.Json,
+                ManifestDigest = snapshot.ManifestDigest,
+                ReportDigest = reportDigest,
+                ReportPublishedAtUtc = DateTime.UtcNow,
+                CreatedAtUtc = DateTime.UtcNow,
+            });
+            db.AnalysisReportRows.Add(new AnalysisReportRowEntry
+            {
+                AnalysisRunId = analysisRunId,
+                Kind = legacyRow.Kind,
+                RowKey = legacyRow.Key,
+                Ordinal = legacyRow.Ordinal,
+                PayloadJson = legacyRow.Payload.Json,
+            });
+            db.ClassicWebSummaries.Add(ClassicCompatibility.BuildWeb(assessmentId, web, [], [], null));
+            await db.SaveChangesAsync();
+        }
+
+        // 1. Production EnsureClassicReportReadyAsync + CSV export of already-finished v1 assessment succeeds read-only.
+        await data.Store.EnsureClassicReportReadyAsync(assessmentId, analysisRunId, default);
+        string exportDir = Path.Combine(data.DirectoryPath, "v1-export");
+        Directory.CreateDirectory(exportDir);
+        using (ScanContext readDb = data.Store.CreateContext(assessmentId, readOnly: true))
+        {
+            await ReportManager.ExportClassicReportDataAsync(
+                readDb,
+                assessmentId,
+                exportDir,
+                new CsvConfiguration(CultureInfo.InvariantCulture));
+        }
+
+        Assert.True(File.Exists(Path.Combine(exportDir, "aspx.csv")));
+        Assert.True(File.Exists(Path.Combine(exportDir, "classicpages.csv")));
+        Assert.True(File.Exists(Path.Combine(exportDir, "classicwebsummaries.csv")));
+        Assert.True(File.Exists(Path.Combine(exportDir, "classicsitesummaries.csv")));
+        Assert.True(File.Exists(Path.Combine(exportDir, "classicpagessummary.json")));
+
+        // 2. Opening or creating new analysis on the v1 snapshot still throws NotSupportedException.
+        await Assert.ThrowsAsync<NotSupportedException>(() => data.Store.OpenSnapshotAsync(assessmentId, snapshotId));
+        await Assert.ThrowsAsync<NotSupportedException>(() => data.Store.CreateAnalysisAsync(new PhaseRunRow
+        {
+            RunId = Guid.NewGuid(),
+            AssessmentId = assessmentId,
+            SnapshotId = snapshotId,
+            ModuleKey = ClassicPageModule.Key,
+            InputVersion = ClassicContentContract.InputVersion,
+            Kind = PhaseKind.Analysis,
+            CurrentPhase = PhaseKind.Analysis,
+            Status = ScanStatus.Queued,
+            RuleVersion = ClassicPageModule.RuleVersion,
+            ParametersJson = new PipelineRunSettings(4, VersionedJson.Empty.Json, VersionedJson.Empty.Json).Serialize(),
+            CreatedAtUtc = DateTime.UtcNow,
+        }));
+    }
+
+    [Fact]
+    public async Task AnalysisExecutor_resume_streams_pending_observations_via_sqlite_antijoin_and_rejects_foreign_results()
+    {
+        const int totalObservations = 1100;
+        const int preCommitted = 600;
+        using StoreCase data = new("classic-antijoin-resume");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+        for (int i = 0; i < totalObservations; i++)
+            await CommitAsync(writer, assessmentId, "Synthetic", $"item:{i:D5}", new { index = i });
+        SnapshotInfo sealedInfo = await writer.SealAsync(default);
+        Assert.Equal(totalObservations, sealedInfo.MemberCount);
+
+        Guid analysisRunId = await StartClassicAnalysisAsync(data.Store, assessmentId, snapshotId);
+        IAnalysisResultWriter resultWriter = data.Store.ResultWriter(assessmentId, analysisRunId);
+        IReadOnlyList<Guid> allIds = sealedInfo.ObservationIds;
+        for (int i = 0; i < preCommitted; i++)
+        {
+            await resultWriter.WriteAsync(
+                new AnalysisResult(allIds[i], AnalysisOutcome.Analyzed, "precommitted", VersionedJson.From(new { i })),
+                default);
+        }
+
+        int newlyAnalyzed = 0;
+        SyntheticCountingModule module = new(() => Interlocked.Increment(ref newlyAnalyzed));
+        await new AnalysisExecutor().ExecuteAsync(
+            module,
+            data.Store.SnapshotReader(assessmentId, snapshotId),
+            data.Store.ResultWriter(assessmentId, analysisRunId),
+            VersionedJson.Empty,
+            threads: 2,
+            default);
+
+        Assert.Equal(totalObservations - preCommitted, newlyAnalyzed);
+        using (ScanContext check = data.Store.CreateContext(assessmentId, readOnly: true))
+            Assert.Equal(totalObservations, await check.AnalysisResults.CountAsync(r => r.AnalysisRunId == analysisRunId));
+
+        // Corrupting AnalysisResults with a foreign observation ID must be rejected by O(1) SQLite anti-join validation.
+        using (ScanContext corrupt = data.Store.CreateContext(assessmentId))
+        {
+            await corrupt.Database.OpenConnectionAsync();
+            await corrupt.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys = OFF;");
+            corrupt.AnalysisResults.Add(new AnalysisResultRow
+            {
+                AnalysisRunId = analysisRunId,
+                ObservationId = Guid.NewGuid(),
+                SnapshotId = snapshotId,
+                Outcome = AnalysisOutcome.Analyzed,
+                Reason = "foreign",
+                PayloadJson = VersionedJson.Empty.Json,
+                CommittedAtUtc = DateTime.UtcNow,
+            });
+            await corrupt.SaveChangesAsync();
+            await corrupt.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys = ON;");
+        }
+
+        await Assert.ThrowsAsync<SnapshotIntegrityException>(() =>
+            data.Store.ResultWriter(assessmentId, analysisRunId)
+                .ValidateCommittedMembershipAsync(data.Store.SnapshotReader(assessmentId, snapshotId), default));
+    }
+
+    private sealed class SyntheticCountingModule(Action onAnalyze) : IAnalysisModule
+    {
+        public string ModuleKey => ClassicPageModule.Key;
+        public string RuleVersion => ClassicPageModule.RuleVersion;
+
+        public Task<AnalysisResult> AnalyzeAsync(
+            SourceRecord source,
+            VersionedJson parameters,
+            CancellationToken cancellationToken)
+        {
+            onAnalyze();
+            return Task.FromResult(new AnalysisResult(source.ObservationId, AnalysisOutcome.Analyzed, "ok", VersionedJson.Empty));
+        }
+    }
+
+    [Fact]
+    public async Task Cross_web_duplicate_file_identity_fails_fast_during_validation_before_materialization()
+    {
+        using StoreCase data = new("classic-cross-web-file-conflict");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/conflict";
+        Guid siteId = Guid.NewGuid();
+        Guid rootWebId = Guid.NewGuid();
+        Guid subWebId = Guid.NewGuid();
+        Guid duplicateFileId = Guid.NewGuid();
+        string rootKey = CollectionJson.WebKey(siteUrl, "/");
+        string subKey = CollectionJson.WebKey(siteUrl, "/sub");
+
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment",
+            new ClassicCollectionScope(
+                [siteUrl],
+                [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "STS#0"), new WebScope(siteUrl, "/sub", "STS#0")], SourceReadState.Complete)],
+                true,
+                new ClassicCollectionOptions(false, true, true, true, 14, ""),
+                DateTime.UnixEpoch,
+                DateTime.UnixEpoch,
+                []));
+        await CommitAsync(writer, assessmentId, "WebFacts", rootKey,
+            new WebFacts(siteUrl, "/", "STS#0", siteId, rootWebId, DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+                SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                SourceReadState.Complete));
+        await CommitAsync(writer, assessmentId, "WebFacts", subKey,
+            new WebFacts(siteUrl, "/sub", "STS#0", siteId, subWebId, DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+                SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                SourceReadState.Complete));
+
+        PhysicalFileFacts MakeFile(string webUrl, Guid webId, Guid listId, int itemId) => new()
+        {
+            ScanId = assessmentId,
+            SiteCollectionId = siteId,
+            WebId = webId,
+            FileUniqueId = duplicateFileId,
+            ListId = listId,
+            ListItemId = itemId,
+            SiteUrl = siteUrl,
+            WebUrl = webUrl,
+            FileName = "Shared.aspx",
+            ServerRelativeUrl = $"/sites/conflict{(webUrl == "/" ? "" : webUrl)}/SitePages/Shared.aspx",
+            FileReadState = "Complete",
+            ItemMetadataReadState = "NotRequested",
+            NoExecuteReadState = "NotRequested",
+            CoverageState = "Observed",
+            FirstObservedAtUtc = DateTime.UnixEpoch,
+            ObservedAtUtc = DateTime.UnixEpoch,
+        };
+
+        await CommitAsync(writer, assessmentId, "FileInventory", rootKey,
+            new WebFileInventory(siteUrl, "/", [], [MakeFile("/", rootWebId, Guid.NewGuid(), 1)]));
+        await CommitAsync(writer, assessmentId, "FileInventory", subKey,
+            new WebFileInventory(siteUrl, "/sub", [], [MakeFile("/sub", subWebId, Guid.NewGuid(), 2)]));
+        await CommitAsync(writer, assessmentId, "ListItemQueries", rootKey,
+            new WebListItemQueries(siteUrl, "/", [], SourceReadState.Complete));
+        await CommitAsync(writer, assessmentId, "ListItemQueries", subKey,
+            new WebListItemQueries(siteUrl, "/sub", [], SourceReadState.Complete));
+        await writer.SealAsync(default);
+
+        ClassicWebStreaming.ObservationSource source =
+            ClassicWebStreaming.ObservationSource.FromSnapshot(data.Store.SnapshotReader(assessmentId, snapshotId));
+        await Assert.ThrowsAsync<SnapshotIntegrityException>(() =>
+            ClassicWebStreaming.ValidateAsync(source, assessmentId, default));
+    }
+
+    [Fact]
+    public void ResolveUniqueAuditAuthority_handles_thousands_of_sites_and_rejects_ambiguous_or_non_https()
+    {
+        string[] fiveThousandSites = Enumerable.Range(0, 5000)
+            .Select(i => $"https://contoso.sharepoint.com/sites/site_{i:D5}")
+            .ToArray();
+        Assert.Equal("https://contoso.sharepoint.com", PipelineStore.ResolveUniqueAuditAuthority(fiveThousandSites));
+
+        Assert.Throws<SnapshotIntegrityException>(() =>
+            PipelineStore.ResolveUniqueAuditAuthority([
+                "https://contoso.sharepoint.com/sites/a",
+                "https://fabrikam.sharepoint.com/sites/b",
+            ]));
+        Assert.Throws<SnapshotIntegrityException>(() =>
+            PipelineStore.ResolveUniqueAuditAuthority(["http://contoso.sharepoint.com/sites/a"]));
+        Assert.Throws<SnapshotIntegrityException>(() =>
+            PipelineStore.ResolveUniqueAuditAuthority(["https://contoso.sharepoint.com:8443/sites/a"]));
+        Assert.Throws<SnapshotIntegrityException>(() =>
+            PipelineStore.ResolveUniqueAuditAuthority(["https://user@contoso.sharepoint.com/sites/a"]));
+        Assert.Throws<SnapshotIntegrityException>(() =>
+            PipelineStore.ResolveUniqueAuditAuthority([]));
+    }
+
+    [Fact]
+    public async Task Unicode_supplementary_plane_identities_seal_and_open_cleanly()
+    {
+        using StoreCase data = new("classic-unicode-utf8-seal");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        // In UTF-8 (SQLite index order) U+F900 < U+1F600, whereas in UTF-16 (String.CompareOrdinal) U+1F600 < U+F900.
+        await CommitAsync(writer, assessmentId, "Synthetic", "path/\uF900", new { k = "bmp-high" });
+        await CommitAsync(writer, assessmentId, "Synthetic", "path/\U0001F600", new { k = "supplementary" });
+
+        SnapshotInfo sealedInfo = await writer.SealAsync(default);
+        Assert.Equal(2, sealedInfo.MemberCount);
+        SnapshotInfo reopened = await data.Store.OpenSnapshotAsync(assessmentId, snapshotId);
+        Assert.Equal(sealedInfo.ManifestDigest, reopened.ManifestDigest);
+    }
+
+    [Fact]
+    public async Task Missing_aspx_source_receipt_for_available_file_fails_validation()
+    {
+        using StoreCase data = new("classic-missing-aspx-source");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/missingaspx";
+        Guid siteId = Guid.NewGuid();
+        Guid webId = Guid.NewGuid();
+        Guid fileId = Guid.NewGuid();
+        string webKey = CollectionJson.WebKey(siteUrl, "/");
+
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment",
+            new ClassicCollectionScope(
+                [siteUrl],
+                [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "STS#0")], SourceReadState.Complete)],
+                true,
+                new ClassicCollectionOptions(false, true, true, true, 14, ""),
+                DateTime.UnixEpoch,
+                DateTime.UnixEpoch,
+                []));
+        await CommitAsync(writer, assessmentId, "WebFacts", webKey,
+            new WebFacts(siteUrl, "/", "STS#0", siteId, webId, DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+                SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                SourceReadState.Complete));
+
+        // File claims SourceReadState == "Available" with stripped OriginalBytes, but no AspxSource receipt is committed.
+        PhysicalFileFacts orphanAspx = new()
+        {
+            ScanId = assessmentId,
+            SiteCollectionId = siteId,
+            WebId = webId,
+            FileUniqueId = fileId,
+            SiteUrl = siteUrl,
+            WebUrl = "/",
+            FileName = "Orphan.aspx",
+            ServerRelativeUrl = "/sites/missingaspx/SitePages/Orphan.aspx",
+            FileReadState = "Complete",
+            ItemMetadataReadState = "NotRequested",
+            NoExecuteReadState = "NotRequested",
+            CoverageState = "Observed",
+            FirstObservedAtUtc = DateTime.UnixEpoch,
+            ObservedAtUtc = DateTime.UnixEpoch,
+            AspxEvidenceJson = JsonSerializer.Serialize(new AspxPageEvidence(
+                "Available",
+                null,
+                null,
+                "PendingAnalysis",
+                null,
+                null,
+                101,
+                false,
+                false,
+                false,
+                "Complete",
+                DateTime.UnixEpoch,
+                null)),
+        };
+
+        await CommitAsync(writer, assessmentId, "FileInventory", webKey,
+            new WebFileInventory(siteUrl, "/", [], [orphanAspx]));
+        await CommitAsync(writer, assessmentId, "ListItemQueries", webKey,
+            new WebListItemQueries(siteUrl, "/", [], SourceReadState.Complete));
+        await writer.SealAsync(default);
+
+        ClassicWebStreaming.ObservationSource source =
+            ClassicWebStreaming.ObservationSource.FromSnapshot(data.Store.SnapshotReader(assessmentId, snapshotId));
+        await Assert.ThrowsAsync<SnapshotIntegrityException>(() =>
+            ClassicWebStreaming.ValidateAsync(source, assessmentId, default));
+    }
+
+    [Fact]
+    public async Task Two_denied_webs_materialize_without_query_scope_record_key_collision_and_reuse_materialized_tables()
+    {
+        using StoreCase data = new("classic-two-denied-webs");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/deniedwebs";
+        Guid siteId = Guid.NewGuid();
+        string rootKey = CollectionJson.WebKey(siteUrl, "/");
+        string subKey = CollectionJson.WebKey(siteUrl, "/sub");
+
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment",
+            new ClassicCollectionScope(
+                [siteUrl],
+                [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "STS#0"), new WebScope(siteUrl, "/sub", "STS#0")], SourceReadState.Complete)],
+                true,
+                new ClassicCollectionOptions(false, true, true, false, 14, ""),
+                DateTime.UnixEpoch,
+                DateTime.UnixEpoch,
+                []));
+        foreach ((string webUrl, string webKey) in new[] { ("/", rootKey), ("/sub", subKey) })
+        {
+            await CommitAsync(writer, assessmentId, "WebFacts", webKey,
+                new WebFacts(siteUrl, webUrl, "STS#0", siteId, Guid.NewGuid(), DateTime.UnixEpoch, [], [], "SitePages/Home.aspx",
+                    SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                    SourceReadState.Complete));
+            await CommitAsync(writer, assessmentId, "FileInventory", webKey,
+                new WebFileInventory(siteUrl, webUrl, [], []));
+            await CommitAsync(writer, assessmentId, "ListItemQueries", webKey,
+                new WebListItemQueries(siteUrl, webUrl, [], new SourceReadState("Denied", "403 Forbidden")));
+        }
+
+        await writer.SealAsync(default);
+        Guid analysisRunId = await StartClassicAnalysisAsync(data.Store, assessmentId, snapshotId);
+        ClassicPageAnalysisModule module = new();
+        await new AnalysisExecutor().ExecuteAsync(
+            module,
+            data.Store.SnapshotReader(assessmentId, snapshotId),
+            data.Store.ResultWriter(assessmentId, analysisRunId),
+            VersionedJson.Empty,
+            threads: 2,
+            default);
+        await module.FinalizeAsync(
+            data.Store.SnapshotReader(assessmentId, snapshotId),
+            data.Store.ResultReader(assessmentId, analysisRunId),
+            data.Store.ReportWriter(assessmentId, analysisRunId),
+            VersionedJson.Empty,
+            default);
+        await data.Store.FinishAnalysisAsync(assessmentId, analysisRunId);
+
+        // Both denied Webs must materialize cleanly without colliding on RecordKey.
+        await data.Store.MaterializeClassicAsync(assessmentId, analysisRunId, default);
+        using (ScanContext check = data.Store.CreateContext(assessmentId, readOnly: true))
+        {
+            ClassicPageDiscovery[] gaps = await check.ClassicPageDiscoveries.AsNoTracking()
+                .Where(d => d.RecordKey.StartsWith("content:query-scope:"))
+                .ToArrayAsync();
+            Assert.Equal(2, gaps.Length);
+        }
+
+        // Calling EnsureClassicReportReadyAsync on an already-materialized v2 run stays read-only (no rewrite).
+        string dbPath = data.Store.DatabasePath(assessmentId);
+        DateTime writeTimeBefore = File.GetLastWriteTimeUtc(dbPath);
+        await data.Store.EnsureClassicReportReadyAsync(assessmentId, analysisRunId, default);
+        Assert.Equal(writeTimeBefore, File.GetLastWriteTimeUtc(dbPath));
+    }
+
+    [Fact]
+    public async Task Cross_web_duplicate_posts_item_fails_fast_during_validation()
+    {
+        using StoreCase data = new("classic-cross-web-posts-conflict");
+        (Guid assessmentId, Guid snapshotId, Guid collectionId) = await CreateClassicSnapshotAsync(data.Store);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/postsconflict";
+        Guid siteId = Guid.NewGuid();
+        Guid sharedListId = Guid.NewGuid();
+        string rootKey = CollectionJson.WebKey(siteUrl, "/");
+        string subKey = CollectionJson.WebKey(siteUrl, "/sub");
+
+        await CommitAsync(writer, assessmentId, "CollectionScope", "assessment",
+            new ClassicCollectionScope(
+                [siteUrl],
+                [new SiteCollectionScope(siteUrl, [new WebScope(siteUrl, "/", "BLOG#0"), new WebScope(siteUrl, "/sub", "BLOG#0")], SourceReadState.Complete)],
+                true,
+                new ClassicCollectionOptions(false, true, true, true, 14, ""),
+                DateTime.UnixEpoch,
+                DateTime.UnixEpoch,
+                []));
+
+        foreach ((string webUrl, string webKey, string title) in new[] { ("/", rootKey, "Root Post"), ("/sub", subKey, "Sub Post") })
+        {
+            await CommitAsync(writer, assessmentId, "WebFacts", webKey,
+                new WebFacts(siteUrl, webUrl, "BLOG#0", siteId, Guid.NewGuid(), DateTime.UnixEpoch, [], [], "default.aspx",
+                    SourceReadState.Complete, false, SourceReadState.Complete, null, 1033, null, SourceReadState.NotAttempted,
+                    SourceReadState.Complete));
+            await CommitAsync(writer, assessmentId, "FileInventory", webKey,
+                new WebFileInventory(siteUrl, webUrl, [], []));
+            ListItemQueryScope query = new(sharedListId, "Posts", $"/sites/postsconflict{(webUrl == "/" ? "" : webUrl)}/Lists/Posts",
+                ListItemQueryKind.Posts, 301, $"/sites/postsconflict{(webUrl == "/" ? "" : webUrl)}/Lists/Posts/Post.aspx");
+            await CommitAsync(writer, assessmentId, "ListItemQueries", webKey,
+                new WebListItemQueries(siteUrl, webUrl, [query], SourceReadState.Complete));
+            ListItemBatch batch = new(siteUrl, webUrl, sharedListId, "Posts", query.ListUrl,
+                [new ListItemFacts(42, new() { ["ID"] = SourceField.Of("Int32", 42), ["Title"] = SourceField.Of("String", title) })],
+                null, SourceReadState.Complete, ListItemQueryKind.Posts, 301, query.DisplayFormUrl);
+            await CommitAsync(writer, assessmentId, "ListItems", $"{webKey}|{sharedListId:D}|0", batch);
+        }
+
+        await writer.SealAsync(default);
+        ClassicWebStreaming.ObservationSource source =
+            ClassicWebStreaming.ObservationSource.FromSnapshot(data.Store.SnapshotReader(assessmentId, snapshotId));
+        await Assert.ThrowsAsync<SnapshotIntegrityException>(() =>
+            ClassicWebStreaming.ValidateAsync(source, assessmentId, default));
     }
 
     private static async Task<(Guid AssessmentId, Guid SnapshotId, Guid CollectionId)> CreateClassicSnapshotAsync(

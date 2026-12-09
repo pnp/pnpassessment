@@ -18,6 +18,57 @@ namespace PnP.Scanning.Core.Storage.Pipeline;
 /// </summary>
 internal sealed partial class PipelineStore
 {
+    private const string MaterializedRunIdProperty = "ClassicMaterializedRunId";
+    private const string MaterializedReportDigestProperty = "ClassicMaterializedReportDigest";
+
+    /// <summary>
+    /// Validates a finished Classic assessment for report export: reuses already-materialized v2 projections and
+    /// read-only finished v1 projections without rewriting compatibility tables, materializing v2 only when needed.
+    /// </summary>
+    internal async Task EnsureClassicReportReadyAsync(Guid assessmentId, Guid runId, CancellationToken token)
+    {
+        using (ScanContext db = CreateContext(assessmentId, readOnly: true))
+        {
+            AnalysisRunRow run = await db.AnalysisRuns.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.AnalysisRunId == runId, token)
+                ?? throw new InvalidOperationException("The selected assessment has no completed analysis run.");
+            SourceSnapshotRow snapshot = await db.SourceSnapshots.AsNoTracking()
+                .SingleAsync(x => x.SnapshotId == run.SnapshotId, token);
+
+            if (snapshot.FormatVersion == SnapshotManifest.LegacyFormatVersion)
+            {
+                await using ClassicReportStream? stream =
+                    await OpenClassicReportStreamAsync(db, assessmentId, token);
+                if (stream == null)
+                    throw new InvalidOperationException("The selected assessment has no completed analysis run.");
+                return;
+            }
+
+            Dictionary<string, string> markers = await db.Properties.AsNoTracking()
+                .Where(p => p.ScanId == assessmentId &&
+                            (p.Name == MaterializedRunIdProperty || p.Name == MaterializedReportDigestProperty))
+                .ToDictionaryAsync(p => p.Name, p => p.Value, StringComparer.Ordinal, token);
+
+            bool alreadyMaterialized =
+                run.ReportDigest != null &&
+                markers.TryGetValue(MaterializedRunIdProperty, out string? savedRunId) &&
+                string.Equals(savedRunId, runId.ToString("D"), StringComparison.OrdinalIgnoreCase) &&
+                markers.TryGetValue(MaterializedReportDigestProperty, out string? savedDigest) &&
+                string.Equals(savedDigest, run.ReportDigest, StringComparison.Ordinal);
+
+            if (alreadyMaterialized)
+            {
+                await using ClassicReportStream? stream =
+                    await OpenClassicReportStreamAsync(db, assessmentId, token);
+                if (stream == null)
+                    throw new InvalidOperationException("The selected assessment has no completed analysis run.");
+                return;
+            }
+        }
+
+        await MaterializeClassicAsync(assessmentId, runId, token);
+    }
+
     /// <summary>
     /// Atomically validates and materializes immutable per-Web compatibility output into existing assessment report
     /// tables in bounded O(1 Web) memory with batched EF Core change-tracker clears.
@@ -27,11 +78,13 @@ internal sealed partial class PipelineStore
             assessment,
             async db =>
             {
-                PinnedManifest manifest = await AnalysisManifestAsync(db, runId, token);
+                using PinnedManifest manifest = await AnalysisManifestAsync(db, runId, token);
                 PhaseRunRow phase = await db.PhaseRuns.AsNoTracking().SingleAsync(x => x.RunId == runId, token);
                 if (phase.Status != ScanStatus.Finished || phase.ModuleKey != "classicpage")
                     throw new InvalidOperationException("Classic reporting requires a completed analysis.");
                 await VerifyReportsDigestAsync(db, runId, token);
+                string reportDigest = (await db.AnalysisRuns.AsNoTracking()
+                    .SingleAsync(x => x.AnalysisRunId == runId, token)).ReportDigest!;
 
                 AnalysisReportRowEntry scopeEntry = await db.AnalysisReportRows.AsNoTracking()
                     .SingleOrDefaultAsync(
@@ -224,9 +277,9 @@ internal sealed partial class PipelineStore
                 await StorageManager.PopulateWebPartUniqueAsync(db, assessment, ClassicCompatibility.MappingManager);
                 await StorageManager.PopulatePublishingSiteSummaryAsync(db, assessment);
 
-                // Stream ClassicWebSummaries ordered by SiteUrl to build ClassicSiteSummaries in O(1 site) RAM.
+                // Stream ClassicWebSummaries ordered by SiteUrl into a running scalar accumulator (O(1) RAM even for sites with thousands of subwebs).
                 string? currentSiteUrl = null;
-                List<ClassicWebSummary> siteWebs = [];
+                ClassicCompatibility.SiteSummaryAccumulator siteAccumulator = new();
                 int bufferedSites = 0;
                 await foreach (ClassicWebSummary webSummary in db.ClassicWebSummaries.AsNoTracking()
                                    .Where(x => x.ScanId == assessment)
@@ -236,11 +289,8 @@ internal sealed partial class PipelineStore
                 {
                     if (currentSiteUrl != null && currentSiteUrl != webSummary.SiteUrl)
                     {
-                        db.ClassicSiteSummaries.Add(ClassicCompatibility.BuildSite(
-                            assessment,
-                            currentSiteUrl,
-                            siteWebs));
-                        siteWebs.Clear();
+                        db.ClassicSiteSummaries.Add(siteAccumulator.Build(assessment, currentSiteUrl));
+                        siteAccumulator.Reset();
                         if (++bufferedSites >= 200)
                         {
                             await db.SaveChangesAsync(token);
@@ -250,15 +300,12 @@ internal sealed partial class PipelineStore
                     }
 
                     currentSiteUrl = webSummary.SiteUrl;
-                    siteWebs.Add(webSummary);
+                    siteAccumulator.Add(webSummary);
                 }
 
-                if (currentSiteUrl != null && siteWebs.Count > 0)
+                if (currentSiteUrl != null && siteAccumulator.WebCount > 0)
                 {
-                    db.ClassicSiteSummaries.Add(ClassicCompatibility.BuildSite(
-                        assessment,
-                        currentSiteUrl,
-                        siteWebs));
+                    db.ClassicSiteSummaries.Add(siteAccumulator.Build(assessment, currentSiteUrl));
                     bufferedSites++;
                 }
 
@@ -271,6 +318,26 @@ internal sealed partial class PipelineStore
                 Scan scan = await db.Scans.SingleAsync(x => x.ScanId == assessment, token);
                 scan.CLIMode = Services.Mode.Classic.ToString();
                 scan.PreScanStatus = scan.PostScanStatus = SiteWebStatus.Finished;
+
+                // Record the exact materialized run + report digest so repeated report exports reuse tables read-only.
+                await db.Properties
+                    .Where(p => p.ScanId == assessment &&
+                                (p.Name == MaterializedRunIdProperty || p.Name == MaterializedReportDigestProperty))
+                    .ExecuteDeleteAsync(token);
+                db.Properties.Add(new Property
+                {
+                    ScanId = assessment,
+                    Name = MaterializedRunIdProperty,
+                    Type = "System.String",
+                    Value = runId.ToString("D"),
+                });
+                db.Properties.Add(new Property
+                {
+                    ScanId = assessment,
+                    Name = MaterializedReportDigestProperty,
+                    Type = "System.String",
+                    Value = reportDigest,
+                });
                 return true;
             },
             token);
@@ -350,10 +417,11 @@ internal sealed partial class PipelineStore
             DbParameter pUserKey = AddParam(insertUser, "$k");
             DbParameter pUserHash = AddParam(insertUser, "$u");
 
+            Lazy<string> uniqueAuthority = new(() => ResolveUniqueAuditAuthority(scope.SiteCollectionUrls));
+
             await foreach (AnalysisReportRowEntry auditEntry in db.AnalysisReportRows.AsNoTracking()
                                .Where(x => x.AnalysisRunId == runId && x.Kind == ClassicCompatibility.AuditKind)
-                               .OrderBy(x => x.Ordinal)
-                               .ThenBy(x => x.RowKey)
+                               .OrderBy(x => x.RowKey)
                                .AsAsyncEnumerable()
                                .WithCancellation(token))
             {
@@ -361,7 +429,7 @@ internal sealed partial class PipelineStore
                     new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
                 foreach (ClassicAuditPageStats stat in chunkStats)
                 {
-                    string locator = AuditCompatibilityLocator(stat.PageUrl, scope.SiteCollectionUrls);
+                    string locator = AuditCompatibilityLocator(stat.PageUrl, uniqueAuthority);
                     string? ownerSite = ResolveOwnerSite(locator, siteLookup);
                     if (ownerSite == null) continue;
                     string locatorKey = ClassicPageAuditAnalysis.LocatorKey(locator);
@@ -548,26 +616,41 @@ internal sealed partial class PipelineStore
     }
 
     /// <summary>
+    /// Resolves the sole declared HTTPS authority across the assessment's site collection URLs once in O(S)
+    /// so per-locator relative audit attribution stays O(1) instead of re-parsing every site URL per locator.
+    /// </summary>
+    internal static string ResolveUniqueAuditAuthority(string[] sites)
+    {
+        string? authority = null;
+        foreach (string site in sites)
+        {
+            Uri uri = new(site);
+            if (uri.Scheme != "https" || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo))
+                throw new SnapshotIntegrityException("Audit attribution requires a declared HTTPS authority.");
+            string current = uri.GetLeftPart(UriPartial.Authority);
+            if (authority == null)
+                authority = current;
+            else if (!string.Equals(authority, current, StringComparison.OrdinalIgnoreCase))
+                throw new SnapshotIntegrityException("A server-relative audit locator has no unique declared authority.");
+        }
+
+        return authority ??
+               throw new SnapshotIntegrityException("A server-relative audit locator has no unique declared authority.");
+    }
+
+    /// <summary>
     /// Attributes server-relative audit addresses only to the uniquely declared HTTPS authority.
     /// Raw publication keys remain unchanged; query-addressed items are never folded into their renderer path.
     /// </summary>
-    internal static string AuditCompatibilityLocator(string locator, string[] sites)
+    internal static string AuditCompatibilityLocator(string locator, string[] sites) =>
+        AuditCompatibilityLocator(locator, new Lazy<string>(() => ResolveUniqueAuditAuthority(sites)));
+
+    private static string AuditCompatibilityLocator(string locator, Lazy<string> uniqueAuthority)
     {
         if (!locator.StartsWith('/')) return locator;
         if (locator.StartsWith("//", StringComparison.Ordinal))
             throw new SnapshotIntegrityException("A scheme-relative audit locator has no verified owner.");
-        string[] authorities = sites.Select(site =>
-            {
-                Uri uri = new(site);
-                if (uri.Scheme != "https" || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo))
-                    throw new SnapshotIntegrityException("Audit attribution requires a declared HTTPS authority.");
-                return uri.GetLeftPart(UriPartial.Authority);
-            })
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        if (authorities.Length != 1)
-            throw new SnapshotIntegrityException("A server-relative audit locator has no unique declared authority.");
-        return authorities[0] + locator;
+        return uniqueAuthority.Value + locator;
     }
 
     /// <summary>
