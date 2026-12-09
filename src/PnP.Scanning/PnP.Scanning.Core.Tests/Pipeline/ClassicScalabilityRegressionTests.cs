@@ -2181,15 +2181,36 @@ public sealed class ClassicScalabilityRegressionTests
         Assert.Equal("NEW_Z_3", await File.ReadAllTextAsync(zDest));
         Assert.False(File.Exists(staleUsage));
         Assert.Empty(Directory.GetDirectories(destDir, ".backup-*"));
-        Assert.False(File.Exists(Path.Combine(destDir, ".pnp-assessment-publish.lock")));
 
-        // 5. Stale lock left by a crashed/exited PID on this host is safely recovered without manual intervention.
-        string staleLock = Path.Combine(destDir, ".pnp-assessment-publish.lock");
-        await File.WriteAllTextAsync(staleLock, $"99999999|1|{Environment.MachineName}");
-        await File.WriteAllTextAsync(Path.Combine(stageDir, "a.csv"), "NEW_A_4");
-        ReportManager.PublishStagedDirectory(stageDir, destDir, removeStaleUsageCsv: false);
-        Assert.Equal("NEW_A_4", await File.ReadAllTextAsync(aDest));
-        Assert.False(File.Exists(staleLock));
+        // 5. Concurrent publications targeting the same directory serialize cleanly without interleaving.
+        string stageA = Path.Combine(data.DirectoryPath, "stage-a");
+        string stageB = Path.Combine(data.DirectoryPath, "stage-b");
+        Directory.CreateDirectory(stageA);
+        Directory.CreateDirectory(stageB);
+        await File.WriteAllTextAsync(Path.Combine(stageA, "a.csv"), "CONCURRENT_A");
+        await File.WriteAllTextAsync(Path.Combine(stageB, "a.csv"), "CONCURRENT_B");
+        int inCriticalSection = 0;
+        int maxConcurrent = 0;
+        void SerializedMove(string src, string dst)
+        {
+            int active = Interlocked.Increment(ref inCriticalSection);
+            try
+            {
+                int prev;
+                do { prev = maxConcurrent; } while (active > prev && Interlocked.CompareExchange(ref maxConcurrent, active, prev) != prev);
+                Thread.Sleep(20);
+                File.Move(src, dst, overwrite: true);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref inCriticalSection);
+            }
+        }
+
+        await Task.WhenAll(
+            Task.Run(() => ReportManager.PublishStagedDirectory(stageA, destDir, false, moveFile: SerializedMove)),
+            Task.Run(() => ReportManager.PublishStagedDirectory(stageB, destDir, false, moveFile: SerializedMove)));
+        Assert.Equal(1, maxConcurrent);
     }
 
     [Fact]
