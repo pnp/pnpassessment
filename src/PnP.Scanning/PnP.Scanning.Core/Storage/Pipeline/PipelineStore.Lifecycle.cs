@@ -171,7 +171,16 @@ internal sealed partial class PipelineStore
                                 Value = property.GetProperty("Value").GetString(),
                             });
                 if (collectionOptionsJson != null)
-                    WriteCollectionOptionsSidecar(assessment.ScanId, root.RunId, collectionOptionsJson);
+                {
+                    db.Properties.Add(
+                        new Property
+                        {
+                            ScanId = assessment.ScanId,
+                            Name = CollectionOptionsProperty(root.RunId),
+                            Type = "System.String",
+                            Value = collectionOptionsJson,
+                        });
+                }
 
                 db.SourceSnapshots.Add(snapshot);
                 db.PhaseRuns.Add(root);
@@ -181,32 +190,17 @@ internal sealed partial class PipelineStore
             token,
             create: true);
 
-    private string CollectionOptionsPath(Guid assessmentId, Guid rootRunId) =>
-        Path.Combine(Path.GetDirectoryName(DatabasePath(assessmentId))!, $"collection-options-{rootRunId:N}.json");
+    private static string CollectionOptionsProperty(Guid rootRunId) => $"PipelineCollectionOptions:{rootRunId:D}";
 
-    private void WriteCollectionOptionsSidecar(Guid assessmentId, Guid rootRunId, string json)
+    /// <summary>Reads saved collection options stored transactionally off PhaseRuns (excluded from telemetry and properties.csv).</summary>
+    internal async Task<string?> ReadCollectionOptionsAsync(Guid assessmentId, Guid rootRunId, CancellationToken token)
     {
-        string path = CollectionOptionsPath(assessmentId, rootRunId);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string tmp = path + ".tmp-" + Guid.NewGuid().ToString("N");
-        try
-        {
-            File.WriteAllText(tmp, json, new System.Text.UTF8Encoding(false));
-            File.Move(tmp, path, overwrite: true);
-        }
-        finally
-        {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-        }
-    }
-
-    /// <summary>Reads saved collection options stored privately off PhaseRuns and off the telemetry-exported Properties table.</summary>
-    internal Task<string?> ReadCollectionOptionsAsync(Guid assessmentId, Guid rootRunId, CancellationToken token)
-    {
-        string path = CollectionOptionsPath(assessmentId, rootRunId);
-        return File.Exists(path)
-            ? File.ReadAllTextAsync(path, token).ContinueWith<string?>(t => t.Result, token)
-            : Task.FromResult<string?>(null);
+        string propName = CollectionOptionsProperty(rootRunId);
+        using ScanContext db = CreateContext(assessmentId, readOnly: true);
+        return await db.Properties.AsNoTracking()
+            .Where(x => x.ScanId == assessmentId && x.Name == propName)
+            .Select(x => x.Value)
+            .SingleOrDefaultAsync(token);
     }
 
     /// <summary>
@@ -307,15 +301,28 @@ internal sealed partial class PipelineStore
                 SnapshotManifest.ValidateHeader(snapshot);
                 List<PhaseRunRow>? runs = await db.PhaseRuns.Where(x => x.RunId == rootId || x.ParentRunId == rootId)
                     .ToListAsync(token);
-                // Migrate any legacy inline CollectionOptionsJson from prior builds off PhaseRuns rows so resumed
-                // progress updates stay O(1) bytes.
+                // Migrate any legacy inline CollectionOptionsJson from prior builds transactionally into Properties
+                // (excluded from telemetry and properties.csv) so resumed PhaseRuns progress updates stay O(1) bytes.
+                string propName = CollectionOptionsProperty(rootId);
+                bool hasProperty = await db.Properties.AsNoTracking()
+                    .AnyAsync(p => p.ScanId == assessmentId && p.Name == propName, token);
                 foreach (PhaseRunRow run in runs)
                 {
                     PipelineRunSettings settings = PipelineRunSettings.Read(run);
                     if (settings.CollectionOptionsJson != null)
                     {
-                        if (!File.Exists(CollectionOptionsPath(assessmentId, rootId)))
-                            WriteCollectionOptionsSidecar(assessmentId, rootId, settings.CollectionOptionsJson);
+                        if (!hasProperty)
+                        {
+                            db.Properties.Add(new Property
+                            {
+                                ScanId = assessmentId,
+                                Name = propName,
+                                Type = "System.String",
+                                Value = settings.CollectionOptionsJson,
+                            });
+                            hasProperty = true;
+                        }
+
                         run.ParametersJson = (settings with { CollectionOptionsJson = null }).Serialize();
                     }
                 }

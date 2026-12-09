@@ -2135,45 +2135,43 @@ public sealed class ClassicScalabilityRegressionTests
         Assert.True(File.Exists(Path.Combine(backupDir, firstBackedUpName!)));
         Directory.Delete(backupDir, recursive: true);
 
-        // 3. Publish failure when deleting a newly published file fails during rollback -> reported as incomplete!
+        // 3. Deterministic new-file delete failure: stage one new file + pre-existing stale usage CSV, fail on the
+        // subsequent stale-usage move (guaranteed after brandnew.csv is published), then fail rollback deletion of brandnew.csv.
         string newOnlyStage = Path.Combine(data.DirectoryPath, "stage-new");
         Directory.CreateDirectory(newOnlyStage);
         await File.WriteAllTextAsync(Path.Combine(newOnlyStage, "brandnew.csv"), "NEW_ONLY");
-        await File.WriteAllTextAsync(Path.Combine(newOnlyStage, "a.csv"), "NEW_A_FAIL");
-        string? firstNewPublished = null;
-        int stageMoves3 = 0;
+        string staleUsageFail = Path.Combine(destDir, "classicpageauditusage.csv");
+        await File.WriteAllTextAsync(staleUsageFail, "STALE_USAGE");
+        bool deleteAttempted = false;
         IOException deleteRollbackError = Assert.Throws<IOException>(() =>
             ReportManager.PublishStagedDirectory(
                 newOnlyStage,
                 destDir,
-                removeStaleUsageCsv: false,
+                removeStaleUsageCsv: true,
                 moveFile: (src, dst) =>
                 {
-                    if (src.StartsWith(newOnlyStage, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (++stageMoves3 == 2)
-                            throw new IOException("Simulated publish failure on 2nd file");
-                        if (Path.GetFileName(dst) == "brandnew.csv")
-                            firstNewPublished = dst;
-                    }
+                    if (string.Equals(src, staleUsageFail, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Simulated failure removing stale usage CSV");
                     File.Move(src, dst, overwrite: true);
                 },
                 deleteFile: path =>
                 {
-                    if (firstNewPublished != null && string.Equals(path, firstNewPublished, StringComparison.OrdinalIgnoreCase))
+                    if (Path.GetFileName(path) == "brandnew.csv")
+                    {
+                        deleteAttempted = true;
                         throw new IOException("Simulated locked newly created file");
+                    }
                     File.Delete(path);
                 }));
-        if (firstNewPublished != null)
-        {
-            Assert.Contains("brandnew.csv", deleteRollbackError.Message);
-            Assert.NotNull(deleteRollbackError.InnerException);
-            File.Delete(firstNewPublished);
-        }
-        foreach (string leftover in Directory.GetDirectories(destDir, ".backup-*"))
-            Directory.Delete(leftover, recursive: true);
+        Assert.True(deleteAttempted);
+        Assert.Contains("brandnew.csv", deleteRollbackError.Message);
+        Assert.Contains(".backup-", deleteRollbackError.Message);
+        Assert.NotNull(deleteRollbackError.InnerException);
+        string preservedBackup = Assert.Single(Directory.GetDirectories(destDir, ".backup-*"));
+        Directory.Delete(preservedBackup, recursive: true);
+        File.Delete(Path.Combine(destDir, "brandnew.csv"));
 
-        // 4. Clean publish succeeds, removes stale usage CSV, and leaves no .backup-* or .publish.lock behind.
+        // 4. Clean publish succeeds, removes stale usage CSV, and leaves no .backup-* or lock file behind.
         await File.WriteAllTextAsync(Path.Combine(stageDir, "a.csv"), "NEW_A_3");
         await File.WriteAllTextAsync(Path.Combine(stageDir, "z.csv"), "NEW_Z_3");
         string staleUsage = Path.Combine(destDir, "classicpageauditusage.csv");
@@ -2183,7 +2181,7 @@ public sealed class ClassicScalabilityRegressionTests
         Assert.Equal("NEW_Z_3", await File.ReadAllTextAsync(zDest));
         Assert.False(File.Exists(staleUsage));
         Assert.Empty(Directory.GetDirectories(destDir, ".backup-*"));
-        Assert.False(File.Exists(Path.Combine(destDir, ".publish.lock")));
+        Assert.False(File.Exists(Path.Combine(destDir, ".pnp-assessment-publish.lock")));
     }
 
     [Fact]
