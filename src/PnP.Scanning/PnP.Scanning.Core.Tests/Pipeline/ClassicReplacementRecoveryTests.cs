@@ -84,7 +84,8 @@ public sealed class ClassicReplacementRecoveryTests
             InterceptionResult result,
             CancellationToken cancellationToken = default)
         {
-            if (!failed && eventData.Context is ScanContext db && db.ClassicPages.Local.Any())
+            if (!failed && eventData.Context is ScanContext db &&
+                db.Scans.Local.Any(scan => scan.PostScanStatus == SiteWebStatus.Finished))
             {
                 failed = true;
                 throw new IOException("Synthetic compatibility commit failure");

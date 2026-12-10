@@ -23,7 +23,7 @@ internal sealed record PhysicalFileAnalysis(
 internal static class PhysicalFileAnalysisRules
 {
     /// <summary>
-    /// Classifies acquired ASPX bytes independently of file admission and preserves native identity.
+    /// Classifies acquired ASPX bytes (or already-parsed handler facts) independently of file admission and preserves native identity.
     /// </summary>
     internal static PhysicalFileAnalysis Analyze(PhysicalFileFacts file)
     {
@@ -33,10 +33,17 @@ internal static class PhysicalFileAnalysisRules
               throw new InvalidDataException("ASPX evidence must be an object.");
         AspxSourceFacts? source =
             evidence?.OriginalBytes == null ? null : AspxSourceParser.Parse(evidence.OriginalBytes);
+        string? handler = source != null ? source.Handler : evidence?.PageHandler;
+        string? resolution = source != null
+            ? source.Resolution
+            : evidence?.HandlerResolution is "NotRequested" or "PendingAnalysis"
+                ? null
+                : evidence?.HandlerResolution;
+        string? sha256 = source?.Sha256 ?? evidence?.SourceSha256;
         AspxPageClassification? classification =
             file.ServerRelativeUrl?.EndsWith(".aspx", StringComparison.OrdinalIgnoreCase) == true
                 ? AspxPageClassifier.Classify(
-                    source?.Handler,
+                    handler,
                     evidence?.ListTemplate,
                     evidence?.IsListView,
                     evidence?.IsListForm,
@@ -50,8 +57,48 @@ internal static class PhysicalFileAnalysisRules
             file.ListId,
             file.ListItemId,
             classification,
-            source?.Resolution,
-            source?.Sha256);
+            resolution,
+            sha256);
+    }
+
+    /// <summary>
+    /// Resolves ASPX source bytes into compact parsed metadata with OriginalBytes stripped so reports and SPFiles
+    /// never carry raw multi-MB payloads.
+    /// </summary>
+    internal static string ParseAndStripOriginalBytes(string evidenceJson, string? aspxSourceObservationJson = null)
+    {
+        byte[]? sourceBytes = null;
+        if (aspxSourceObservationJson != null)
+        {
+            AspxPageEvidence? sourceEvidence =
+                JsonSerializer.Deserialize<AspxPageEvidence>(aspxSourceObservationJson);
+            sourceBytes = sourceEvidence?.OriginalBytes;
+        }
+
+        return ParseAndStripOriginalBytes(evidenceJson, sourceBytes);
+    }
+
+    /// <summary>
+    /// Parses ASPX evidence using pre-validated raw bytes (avoiding double JSON/base64 decoding of large ASPX payloads)
+    /// and strips OriginalBytes from the returned JSON.
+    /// </summary>
+    internal static string ParseAndStripOriginalBytes(string evidenceJson, byte[]? resolvedOriginalBytes)
+    {
+        AspxPageEvidence evidence = JsonSerializer.Deserialize<AspxPageEvidence>(evidenceJson) ??
+                                    throw new InvalidDataException("ASPX evidence must be an object.");
+        byte[]? bytes = evidence.OriginalBytes ?? resolvedOriginalBytes;
+        if (bytes == null) return evidenceJson;
+        AspxSourceFacts parsed = AspxSourceParser.Parse(bytes);
+        AspxPageEvidence compact = evidence with
+        {
+            SourceSha256 = parsed.Sha256,
+            PageHandler = parsed.Handler,
+            HandlerResolution = parsed.Resolution,
+            PageDeclaration = parsed.Declaration,
+            SourceError = parsed.Error ?? evidence.SourceError,
+            OriginalBytes = null,
+        };
+        return JsonSerializer.Serialize(compact);
     }
 
     /// <summary>

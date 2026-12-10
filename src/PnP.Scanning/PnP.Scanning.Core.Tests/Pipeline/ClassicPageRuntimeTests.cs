@@ -333,7 +333,7 @@ public sealed class ClassicPageRuntimeTests
             await db.SourceObservations.SingleAsync(x => x.SourceIdentity == "DiscoveryRequest:batch:0");
         Assert.Equal(
             "original",
-            new VersionedJson(Encoding.UTF8.GetString(first.RawBytes!)).Value.GetProperty("Revision").GetString());
+            CollectionJson.Read<JsonElement>(first.RawBytes).GetProperty("Revision").GetString());
         Assert.Single(await db.SourceSnapshots.ToListAsync());
     }
 

@@ -28,7 +28,7 @@ internal sealed partial class PipelineStore
                     collection.TotalRecords < 0 || collection.ParentRunId != null)
                     throw new ArgumentException(
                         "A new collection requires an unsealed snapshot and a queued collection root.");
-                _ = SnapshotManifest.Build(snapshot, []);
+                SnapshotManifest.ValidateHeader(snapshot);
                 ValidatePhase(collection, snapshot);
                 db.Scans.Add(assessment);
                 db.SourceSnapshots.Add(snapshot);
@@ -53,8 +53,8 @@ internal sealed partial class PipelineStore
                 if (phase.Kind != PhaseKind.Analysis || phase.Status != ScanStatus.Queued ||
                     string.IsNullOrWhiteSpace(phase.RuleVersion) || phase.CompletedRecords != 0)
                     throw new ArgumentException("A new analysis requires a queued phase and an explicit rule version.");
-                SnapshotManifest? manifest = await ValidateSnapshotAsync(db, snapshot, token);
-                phase.TotalRecords = manifest.Members.Count;
+                StreamedManifest manifest = await ValidateSnapshotAsync(db, snapshot, token, collectFingerprints: false);
+                phase.TotalRecords = manifest.MemberCount;
                 phase.CheckpointJson = VersionedJson
                     .From(new { stage = "Queued", manifestDigest = snapshot.ManifestDigest })
                     .Json;
@@ -67,7 +67,7 @@ internal sealed partial class PipelineStore
                         ModuleKey = phase.ModuleKey,
                         RuleVersion = phase.RuleVersion,
                         ParametersJson = PipelineRunSettings.AnalysisParameters(phase),
-                        ManifestDigest = SnapshotManifest.Digest(manifest.Serialize()),
+                        ManifestDigest = manifest.ManifestDigest,
                         CreatedAtUtc = phase.CreatedAtUtc,
                     });
                 return true;
@@ -110,17 +110,61 @@ internal sealed partial class PipelineStore
                 PhaseRunRow? phase = await db.PhaseRuns.SingleAsync(x => x.RunId == runId, token);
                 if (phase.Kind != PhaseKind.Analysis || phase.Status != ScanStatus.Running)
                     throw new InvalidOperationException("Only a running analysis can finish.");
-                PinnedManifest? pinned = await AnalysisManifestAsync(db, runId, token);
-                IReadOnlySet<Guid>? completed = await CompletedResultsAsync(db, runId, token);
-                if (!completed.SetEquals(pinned.Members.Keys))
-                    throw new SnapshotIntegrityException("Analysis has uncommitted source records.");
-                _ = await ReadReportsAsync(db, runId, token);
+                PinnedManifest? pinned = await AnalysisManifestAsync(db, runId, token, collectFingerprints: false);
+                await VerifyAllResultsCommittedAsync(db, runId, pinned, token);
+                await VerifyReportsDigestAsync(db, runId, token);
                 phase.Status = ScanStatus.Finished;
                 phase.EndedAtUtc = DateTime.UtcNow;
                 await UpdateParentAsync(db, phase, token);
                 return true;
             },
             token);
+
+    /// <summary>Verifies committed results contain no foreign observations and match phase progress in O(1) RAM.</summary>
+    private static async Task VerifyCommittedMembershipAsync(
+        ScanContext db,
+        Guid runId,
+        Guid snapshotId,
+        CancellationToken token)
+    {
+        bool foreign = await db.AnalysisResults.AsNoTracking()
+            .Where(r => r.AnalysisRunId == runId)
+            .AnyAsync(
+                r => r.SnapshotId != snapshotId ||
+                     !db.SourceObservations.Any(o => o.SnapshotId == snapshotId && o.ObservationId == r.ObservationId),
+                token);
+        if (foreign)
+            throw new SnapshotIntegrityException("Committed results reference a record outside the selected snapshot.");
+        int committed = await db.AnalysisResults.AsNoTracking()
+            .Where(x => x.AnalysisRunId == runId && x.SnapshotId == snapshotId)
+            .CountAsync(token);
+        PhaseRunRow phase = await db.PhaseRuns.AsNoTracking().SingleAsync(x => x.RunId == runId, token);
+        if (phase.CompletedRecords != committed)
+            throw new SnapshotIntegrityException("Analysis progress differs from committed result membership.");
+    }
+
+    /// <summary>Verifies exact set equality between sealed snapshot observations and committed results via SQLite anti-joins in O(1) RAM.</summary>
+    private static async Task VerifyAllResultsCommittedAsync(
+        ScanContext db,
+        Guid runId,
+        PinnedManifest pinned,
+        CancellationToken token)
+    {
+        Guid snapshotId = pinned.Manifest.SnapshotId;
+        bool missing = await db.SourceObservations.AsNoTracking()
+            .Where(o => o.SnapshotId == snapshotId)
+            .AnyAsync(
+                o => !db.AnalysisResults.Any(r => r.AnalysisRunId == runId && r.ObservationId == o.ObservationId),
+                token);
+        if (missing)
+            throw new SnapshotIntegrityException("Analysis has uncommitted source records.");
+        await VerifyCommittedMembershipAsync(db, runId, snapshotId, token);
+        int committed = await db.AnalysisResults.AsNoTracking()
+            .Where(x => x.AnalysisRunId == runId && x.SnapshotId == snapshotId)
+            .CountAsync(token);
+        if (committed != pinned.MemberCount)
+            throw new SnapshotIntegrityException("Analysis has uncommitted source records.");
+    }
 
     private static async Task<IReadOnlySet<Guid>> CompletedResultsAsync(
         ScanContext db,
@@ -140,7 +184,11 @@ internal sealed partial class PipelineStore
     /// <summary>
     /// Validates sealed input and rejects changed pinned analysis rule, parameters, or manifest.
     /// </summary>
-    private static async Task<PinnedManifest> AnalysisManifestAsync(ScanContext db, Guid runId, CancellationToken token)
+    private static async Task<PinnedManifest> AnalysisManifestAsync(
+        ScanContext db,
+        Guid runId,
+        CancellationToken token,
+        bool collectFingerprints = true)
     {
         AnalysisRunRow? run = await db.AnalysisRuns.AsNoTracking().SingleAsync(x => x.AnalysisRunId == runId, token);
         PhaseRunRow? phase = await db.PhaseRuns.AsNoTracking().SingleAsync(x => x.RunId == runId, token);
@@ -148,10 +196,14 @@ internal sealed partial class PipelineStore
             throw new SnapshotIntegrityException("The analysis run's pinned rule or parameters changed.");
         SourceSnapshotRow? snapshot =
             await db.SourceSnapshots.AsNoTracking().SingleAsync(x => x.SnapshotId == run.SnapshotId, token);
-        SnapshotManifest manifest = await ValidateSnapshotAsync(db, snapshot, token);
-        PinnedManifest? pinned = new PinnedManifest(manifest, snapshot.SealedAtUtc!.Value);
+        StreamedManifest manifest = await ValidateSnapshotAsync(db, snapshot, token, collectFingerprints);
+        PinnedManifest pinned = new PinnedManifest(manifest, snapshot.SealedAtUtc!.Value);
         if (pinned.Digest != run.ManifestDigest || run.ModuleKey != snapshot.ModuleKey)
+        {
+            pinned.Dispose();
             throw new SnapshotIntegrityException("The analysis run's pinned input differs from its selected snapshot.");
+        }
+
         return pinned;
     }
 

@@ -514,8 +514,7 @@ public sealed class ClassicContentModelTests
     private static async Task<ClassicCompatibilityPayload> PublicationAsync(StoreCase data, Guid assessmentId)
     {
         using ScanContext db = data.Store.CreateContext(assessmentId);
-        AnalysisReportRowEntry row = await db.AnalysisReportRows.SingleAsync();
-        return new VersionedJson(row.PayloadJson).Value.Deserialize<ClassicCompatibilityPayload>()!;
+        return (await PipelineStore.ReadClassicReportSourceAsync(db, assessmentId, default))!.Publication;
     }
 
     /// <summary>

@@ -19,6 +19,42 @@ namespace PnP.Scanning.Core.ClassicPages.Collection.Page;
 /// <summary>Reads detached file-page metadata and optional web-part inputs without performing readiness analysis.</summary>
 internal static class FilePageSourceReader
 {
+    /// <summary>Per-Web indexed list and root-folder lookup built once so enrichment stays O(F + L) instead of O(F x L).</summary>
+    internal sealed class WebListIndex
+    {
+        private readonly Dictionary<Guid, SdkList> byId = new();
+        private readonly HashSet<string> rootFolders = new(StringComparer.OrdinalIgnoreCase);
+
+        internal WebListIndex(PnPContext pnp)
+        {
+            foreach (SdkList list in pnp.Web.Lists.AsRequested())
+            {
+                byId[list.Id] = list;
+                string? root = list.RootFolder?.ServerRelativeUrl?.TrimEnd('/');
+                if (!string.IsNullOrEmpty(root))
+                    rootFolders.Add(root);
+            }
+        }
+
+        internal SdkList? FindById(Guid listId) => byId.GetValueOrDefault(listId);
+
+        internal string? FindContainingRoot(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url) || rootFolders.Count == 0) return null;
+            ReadOnlySpan<char> path = url.TrimEnd('/').AsSpan();
+            int pos = path.LastIndexOf('/');
+            while (pos > 0)
+            {
+                string candidate = path[..pos].ToString();
+                if (rootFolders.TryGetValue(candidate, out string? actual))
+                    return actual;
+                pos = path[..pos].LastIndexOf('/');
+            }
+
+            return null;
+        }
+    }
+
     /// <summary>
     /// Captures physical page inputs without performing detached readiness analysis.
     /// </summary>
@@ -28,12 +64,22 @@ internal static class FilePageSourceReader
         WebFacts web,
         DiscoveryEvidence page,
         bool skipUsers,
-        CancellationToken token)
+        CancellationToken token,
+        WebListIndex? listIndex = null)
     {
-        SdkList? list = pnp.Web.Lists.AsRequested().FirstOrDefault(x => x.Id == page.ListId);
+        WebListIndex index = listIndex ?? new WebListIndex(pnp);
+        SdkList? list = page.ListId is Guid listId ? index.FindById(listId) : null;
         if (list == null || page.ListItemId == null)
         {
-            string[]? roots = pnp.Web.Lists.AsRequested().Select(x => x.RootFolder.ServerRelativeUrl).ToArray();
+            // Store at most the single matching list root (O(1) per file) rather than copying all Web list roots
+            // into every file receipt (which caused O(F x L) disk & analysis overhead on list-heavy Webs).
+            string[] roots = [];
+            if (page.ListId == null && !string.IsNullOrWhiteSpace(page.Url))
+            {
+                string? matchedRoot = index.FindContainingRoot(page.Url);
+                if (matchedRoot != null) roots = [matchedRoot];
+            }
+
             FilePageEvidence? input = UnavailableFileEnrichment(web, page, SourceReadState.NotAttempted) with
             {
                 FileLevelOnly = true, ListRootFolderUrls = roots, OwningListMatched = list != null

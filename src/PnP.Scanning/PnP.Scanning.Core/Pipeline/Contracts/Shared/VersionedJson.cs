@@ -22,6 +22,12 @@ internal sealed record VersionedJson
         SchemaVersion = number;
     }
 
+    private VersionedJson(string json, int schemaVersion)
+    {
+        Json = json;
+        SchemaVersion = schemaVersion;
+    }
+
     public string Json { get; }
     public int SchemaVersion { get; }
     public JsonElement Value
@@ -33,6 +39,17 @@ internal sealed record VersionedJson
         }
     }
 
-    public static VersionedJson From<T>(T value, int schemaVersion = 1) =>
-        new(JsonSerializer.Serialize(new { schemaVersion, value }));
+    /// <summary>Deserializes the envelope value directly without cloning the backing JsonDocument.</summary>
+    public T? DeserializeValue<T>()
+    {
+        using var document = JsonDocument.Parse(Json);
+        return document.RootElement.GetProperty("value").Deserialize<T>();
+    }
+
+    public static VersionedJson From<T>(T value, int schemaVersion = 1)
+    {
+        if (schemaVersion < 1)
+            throw new ArgumentException("Module JSON requires a positive schemaVersion and a value.", nameof(schemaVersion));
+        return new(JsonSerializer.Serialize(new { schemaVersion, value }), schemaVersion);
+    }
 }

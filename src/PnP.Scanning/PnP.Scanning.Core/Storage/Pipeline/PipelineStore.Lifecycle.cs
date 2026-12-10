@@ -1,4 +1,5 @@
 #nullable enable
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using PnP.Scanning.Core.Pipeline.Collection.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
@@ -18,8 +19,11 @@ internal sealed partial class PipelineStore
     internal async Task<SnapshotInfo> OpenSnapshotAsync(
         Guid assessmentId,
         Guid snapshotId,
-        CancellationToken token = default) =>
-        (await OpenManifestAsync(assessmentId, snapshotId, token)).Info();
+        CancellationToken token = default)
+    {
+        using StreamedManifest manifest = await OpenManifestAsync(assessmentId, snapshotId, token, collectFingerprints: false);
+        return manifest.Info(() => LoadObservationIds(assessmentId, snapshotId));
+    }
 
     /// <summary>
     /// Applies existing migrations once per store before accessing assessment data.
@@ -47,10 +51,8 @@ internal sealed partial class PipelineStore
                 PhaseRunRow? phase = await db.PhaseRuns.SingleAsync(x => x.RunId == runId, token);
                 if (phase.Kind != PhaseKind.Analysis || phase.Status != ScanStatus.Running)
                     throw new InvalidOperationException("Only a running analysis can finish.");
-                PinnedManifest? manifest = await AnalysisManifestAsync(db, runId, token);
-                IReadOnlySet<Guid>? completed = await CompletedResultsAsync(db, runId, token);
-                if (!completed.SetEquals(manifest.Members.Keys))
-                    throw new SnapshotIntegrityException("Analysis has uncommitted source records.");
+                PinnedManifest? manifest = await AnalysisManifestAsync(db, runId, token, collectFingerprints: false);
+                await VerifyAllResultsCommittedAsync(db, runId, manifest, token);
                 phase.Status = ScanStatus.Finished;
                 phase.EndedAtUtc = DateTime.UtcNow;
                 await UpdateParentAsync(db, phase, token);
@@ -103,7 +105,8 @@ internal sealed partial class PipelineStore
         PhaseRunRow root,
         PhaseRunRow? collectionChild,
         CancellationToken token,
-        bool adoptLegacy = false) =>
+        bool adoptLegacy = false,
+        string? collectionOptionsJson = null) =>
         WriteAsync(
             snapshot.AssessmentId,
             async db =>
@@ -129,7 +132,7 @@ internal sealed partial class PipelineStore
                     snapshot.MemberIdsJson != null || root.Status != ScanStatus.Queued || root.ParentRunId != null ||
                     root.CompletedRecords != 0 || collectionChild is { Status: not ScanStatus.Queued })
                     throw new ArgumentException("New collection requires an unsealed input and queued phases.");
-                _ = SnapshotManifest.Build(snapshot, []);
+                SnapshotManifest.ValidateHeader(snapshot);
                 _ = PipelineRunSettings.Read(root);
                 if (adoptLegacy)
                 {
@@ -167,6 +170,18 @@ internal sealed partial class PipelineStore
                                 Type = property.GetProperty("Type").GetString(),
                                 Value = property.GetProperty("Value").GetString(),
                             });
+                if (collectionOptionsJson != null)
+                {
+                    db.Properties.Add(
+                        new Property
+                        {
+                            ScanId = assessment.ScanId,
+                            Name = CollectionOptionsProperty(root.RunId),
+                            Type = "System.String",
+                            Value = collectionOptionsJson,
+                        });
+                }
+
                 db.SourceSnapshots.Add(snapshot);
                 db.PhaseRuns.Add(root);
                 if (collectionChild != null) db.PhaseRuns.Add(collectionChild);
@@ -174,6 +189,19 @@ internal sealed partial class PipelineStore
             },
             token,
             create: true);
+
+    private static string CollectionOptionsProperty(Guid rootRunId) => $"PipelineCollectionOptions:{rootRunId:D}";
+
+    /// <summary>Reads saved collection options stored transactionally off PhaseRuns (excluded from telemetry and properties.csv).</summary>
+    internal async Task<string?> ReadCollectionOptionsAsync(Guid assessmentId, Guid rootRunId, CancellationToken token)
+    {
+        string propName = CollectionOptionsProperty(rootRunId);
+        using ScanContext db = CreateContext(assessmentId, readOnly: true);
+        return await db.Properties.AsNoTracking()
+            .Where(x => x.ScanId == assessmentId && x.Name == propName)
+            .Select(x => x.Value)
+            .SingleOrDefaultAsync(token);
+    }
 
     /// <summary>
     /// Starts only the queued phase belonging to the selected root and updates assessment status.
@@ -218,7 +246,7 @@ internal sealed partial class PipelineStore
                 SourceSnapshotRow? snapshot = await db.SourceSnapshots.SingleAsync(
                     x => x.SnapshotId == root.SnapshotId,
                     token);
-                SnapshotManifest? manifest = await ValidateSnapshotAsync(db, snapshot, token);
+                StreamedManifest manifest = await ValidateSnapshotAsync(db, snapshot, token, collectFingerprints: false);
                 PhaseRunRow? savedRoot = await db.PhaseRuns.SingleAsync(x => x.RunId == root.RunId, token);
                 if (savedRoot.CurrentPhase != PhaseKind.Analysis || savedRoot.CheckpointJson == null ||
                     new VersionedJson(savedRoot.CheckpointJson).Value.GetProperty("manifestDigest").GetString() !=
@@ -236,8 +264,8 @@ internal sealed partial class PipelineStore
                     InputVersion = root.InputVersion,
                     SnapshotId = root.SnapshotId,
                     RuleVersion = root.RuleVersion,
-                    ParametersJson = settings.Serialize(),
-                    TotalRecords = manifest.Members.Count,
+                    ParametersJson = (settings with { CollectionOptionsJson = null }).Serialize(),
+                    TotalRecords = manifest.MemberCount,
                     CreatedAtUtc = DateTime.UtcNow,
                 };
                 db.PhaseRuns.Add(child);
@@ -268,14 +296,43 @@ internal sealed partial class PipelineStore
                 PhaseRunRow? root = await db.PhaseRuns.SingleAsync(x => x.RunId == rootId, token);
                 if (root.ParentRunId != null || root.Status is not (ScanStatus.Paused or ScanStatus.Terminated))
                     throw new InvalidOperationException("Only a paused or terminated root can resume.");
+                SourceSnapshotRow snapshot = await db.SourceSnapshots.AsNoTracking()
+                    .SingleAsync(x => x.SnapshotId == root.SnapshotId, token);
+                SnapshotManifest.ValidateHeader(snapshot);
                 List<PhaseRunRow>? runs = await db.PhaseRuns.Where(x => x.RunId == rootId || x.ParentRunId == rootId)
                     .ToListAsync(token);
+                // Migrate any legacy inline CollectionOptionsJson from prior builds transactionally into Properties
+                // (excluded from telemetry and properties.csv) so resumed PhaseRuns progress updates stay O(1) bytes.
+                string propName = CollectionOptionsProperty(rootId);
+                bool hasProperty = await db.Properties.AsNoTracking()
+                    .AnyAsync(p => p.ScanId == assessmentId && p.Name == propName, token);
+                foreach (PhaseRunRow run in runs)
+                {
+                    PipelineRunSettings settings = PipelineRunSettings.Read(run);
+                    if (settings.CollectionOptionsJson != null)
+                    {
+                        if (!hasProperty)
+                        {
+                            db.Properties.Add(new Property
+                            {
+                                ScanId = assessmentId,
+                                Name = propName,
+                                Type = "System.String",
+                                Value = settings.CollectionOptionsJson,
+                            });
+                            hasProperty = true;
+                        }
+
+                        run.ParametersJson = (settings with { CollectionOptionsJson = null }).Serialize();
+                    }
+                }
+
                 foreach (PhaseRunRow? run in runs.Where(x => x.Status != ScanStatus.Finished))
                 {
                     run.Status = ScanStatus.Queued;
                     run.EndedAtUtc = null;
                     if (threads > 0)
-                        run.ParametersJson = (PipelineRunSettings.Read(run) with { Threads = threads }).Serialize();
+                        run.ParametersJson = (PipelineRunSettings.Read(run) with { Threads = threads, CollectionOptionsJson = null }).Serialize();
                 }
 
                 await UpdateAssessmentAsync(db, assessmentId, ScanStatus.Queued, token);
@@ -377,16 +434,23 @@ internal sealed partial class PipelineStore
     }
 
     /// <summary>
-    /// Copies active child progress and diagnostics onto its combined root.
+    /// Copies active child progress and diagnostics onto its combined root via a direct SQL UPDATE without loading
+    /// the parent row's ParametersJson (which may contain a large inline SitesList).
     /// </summary>
     private static async Task UpdateParentAsync(ScanContext db, PhaseRunRow phase, CancellationToken token)
     {
         if (phase.ParentRunId is not Guid id) return;
-        PhaseRunRow? parent = await db.PhaseRuns.SingleAsync(x => x.RunId == id, token);
-        parent.CompletedRecords = phase.CompletedRecords;
-        parent.TotalRecords = phase.TotalRecords;
-        parent.ErrorCount = phase.ErrorCount;
-        parent.LastError = phase.LastError;
+        int updated = await db.PhaseRuns
+            .Where(x => x.RunId == id)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(x => x.CompletedRecords, phase.CompletedRecords)
+                    .SetProperty(x => x.TotalRecords, phase.TotalRecords)
+                    .SetProperty(x => x.ErrorCount, phase.ErrorCount)
+                    .SetProperty(x => x.LastError, phase.LastError),
+                token);
+        if (updated != 1)
+            throw new InvalidOperationException($"Missing parent phase run {id}.");
     }
 
     /// <summary>
@@ -450,6 +514,89 @@ internal sealed partial class PipelineStore
                 .SingleAsync(x => x.SnapshotId == snapshotId && x.ObservationId == observationId, cancellationToken);
             SnapshotManifest.ValidateContent(row);
             return Observation(row);
+        }
+
+        public async Task<bool> ContainsIdentityAsync(string sourceIdentity, CancellationToken cancellationToken)
+        {
+            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
+            return await db.SourceObservations.AsNoTracking()
+                .AnyAsync(x => x.SnapshotId == snapshotId && x.SourceIdentity == sourceIdentity, cancellationToken);
+        }
+
+        public async Task<CollectedObservation?> TryReadByIdentityAsync(
+            string sourceIdentity,
+            CancellationToken cancellationToken)
+        {
+            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
+            SourceObservationRow? row = await db.SourceObservations.AsNoTracking()
+                .SingleOrDefaultAsync(
+                    x => x.SnapshotId == snapshotId && x.SourceIdentity == sourceIdentity,
+                    cancellationToken);
+            if (row == null) return null;
+            SnapshotManifest.ValidateContent(row);
+            return Observation(row);
+        }
+
+        public async IAsyncEnumerable<CollectedObservation> ReadByPrefixAsync(
+            string identityPrefix,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            string upper = NextPrefix(identityPrefix);
+            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
+            await foreach (SourceObservationRow row in db.SourceObservations.AsNoTracking()
+                               .Where(x => x.SnapshotId == snapshotId &&
+                                           string.Compare(x.SourceIdentity, identityPrefix) >= 0 &&
+                                           string.Compare(x.SourceIdentity, upper) < 0)
+                               .OrderBy(x => x.SourceIdentity)
+                               .AsAsyncEnumerable()
+                               .WithCancellation(cancellationToken))
+            {
+                SnapshotManifest.ValidateContent(row);
+                yield return Observation(row);
+            }
+        }
+
+        public async IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            const int batchSize = 512;
+            string? afterIdentity = null;
+            while (true)
+            {
+                ObservationHeader[] batch;
+                using (ScanContext db = store.CreateContext(assessmentId, readOnly: true))
+                {
+                    IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
+                        .Where(x => x.SnapshotId == snapshotId);
+                    if (afterIdentity != null)
+                        query = query.Where(x => string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), afterIdentity) > 0);
+                    var rows = await query
+                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+                        .Take(batchSize)
+                        .Select(x => new
+                        {
+                            x.ObservationId,
+                            x.SourceIdentity,
+                            x.AcquisitionStatus,
+                            x.MetadataJson,
+                        })
+                        .ToListAsync(cancellationToken);
+                    batch = new ObservationHeader[rows.Count];
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        var row = rows[i];
+                        batch[i] = new(
+                            row.ObservationId,
+                            row.SourceIdentity,
+                            row.AcquisitionStatus,
+                            CollectionJson.TryKind(row.MetadataJson));
+                    }
+                }
+
+                foreach (ObservationHeader header in batch) yield return header;
+                if (batch.Length < batchSize) break;
+                afterIdentity = batch[^1].SourceIdentity;
+            }
         }
 
         /// <summary>

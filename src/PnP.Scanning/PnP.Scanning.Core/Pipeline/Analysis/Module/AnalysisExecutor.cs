@@ -21,12 +21,11 @@ internal sealed class AnalysisExecutor
         int threads,
         CancellationToken cancellationToken)
     {
-        SnapshotInfo? snapshot = await reader.OpenAsync(cancellationToken);
         if (module is IAnalysisSnapshotPreparation preparation)
             await preparation.PrepareAsync(reader, cancellationToken);
-        IReadOnlySet<Guid>? completed = await writer.GetCompletedObservationIdsAsync(cancellationToken);
-        if (completed.Any(id => !snapshot.ObservationIds.Contains(id)))
-            throw new SnapshotIntegrityException("Committed results reference a record outside the selected snapshot.");
+        else
+            _ = await reader.OpenAsync(cancellationToken);
+        await writer.ValidateCommittedMembershipAsync(reader, cancellationToken);
 
         ActionBlock<Guid>? workers = new ActionBlock<Guid>(
             async id =>
@@ -47,9 +46,12 @@ internal sealed class AnalysisExecutor
 
         try
         {
-            foreach (Guid id in snapshot.ObservationIds.Where(id => !completed.Contains(id)))
+            // Stream pending observations in SourceIdentity order via SQLite anti-join so RAM stays O(1) even on resume.
+            await foreach (Guid id in writer.StreamPendingObservationIdsAsync(reader, cancellationToken))
+            {
                 if (!await workers.SendAsync(id, cancellationToken))
                     break;
+            }
         }
         finally
         {
@@ -57,7 +59,7 @@ internal sealed class AnalysisExecutor
             await workers.Completion;
         }
 
-        // Detect changes even to already committed records before settling the run as Finished.
-        await reader.OpenAsync(cancellationToken);
+        // Detect changes even to already committed records before settling the run as Finished (without rebuilding a second fingerprint store).
+        await reader.VerifyIntegrityAsync(cancellationToken);
     }
 }

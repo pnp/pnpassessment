@@ -24,7 +24,14 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
     /// </summary>
     internal sealed record ViewRegistration(Guid ListId, bool Hidden);
 
+    private sealed class PathSegmentNode
+    {
+        internal Dictionary<string, PathSegmentNode>? Children;
+        internal ListContext? Owner;
+    }
+
     private readonly Dictionary<Guid, ListContext> lists = [];
+    private readonly PathSegmentNode listRootTrie = new();
     private readonly Dictionary<string, System.Collections.Generic.List<ViewRegistration>> views =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> forms = new(StringComparer.OrdinalIgnoreCase);
@@ -58,7 +65,10 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
             rolesComplete = true;
             foreach (Microsoft.SharePoint.Client.List? list in csom.Web.Lists)
             {
-                lists.Add(list.Id, new(list.Id, list.BaseTemplate, list.IsCatalog, list.RootFolder.ServerRelativeUrl));
+                ListContext ctx = new(list.Id, list.BaseTemplate, list.IsCatalog, list.RootFolder.ServerRelativeUrl);
+                lists.Add(list.Id, ctx);
+                if (ctx.Root != null)
+                    IndexListRoot(ctx);
                 Add(forms, list.DefaultDisplayFormUrl);
                 Add(forms, list.DefaultEditFormUrl);
                 Add(forms, list.DefaultNewFormUrl);
@@ -295,15 +305,58 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
     /// Captures independent native role evidence for one physical file, and its bounded original source bytes unless
     /// the file is a registered list view or list form.
     /// </summary>
+    private void IndexListRoot(ListContext ctx)
+    {
+        ReadOnlySpan<char> path = ctx.Root.AsSpan().TrimEnd('/');
+        if (path.Length > 0 && path[0] == '/') path = path[1..];
+        PathSegmentNode current = listRootTrie;
+        while (!path.IsEmpty)
+        {
+            int slash = path.IndexOf('/');
+            ReadOnlySpan<char> segment = slash < 0 ? path : path[..slash];
+            path = slash < 0 ? ReadOnlySpan<char>.Empty : path[(slash + 1)..];
+            current.Children ??= new Dictionary<string, PathSegmentNode>(StringComparer.OrdinalIgnoreCase);
+            string key = segment.ToString();
+            if (!current.Children.TryGetValue(key, out PathSegmentNode? next))
+            {
+                next = new PathSegmentNode();
+                current.Children.Add(key, next);
+            }
+
+            current = next;
+        }
+
+        current.Owner ??= ctx;
+    }
+
+    private ListContext? FindOwnerByPathPrefix(string serverRelativeUrl)
+    {
+        PathSegmentNode current = listRootTrie;
+        ListContext? deepest = current.Owner;
+        ReadOnlySpan<char> path = serverRelativeUrl.AsSpan().TrimEnd('/');
+        if (path.Length > 0 && path[0] == '/') path = path[1..];
+        while (!path.IsEmpty && current.Children != null)
+        {
+            int slash = path.IndexOf('/');
+            ReadOnlySpan<char> segment = slash < 0 ? path : path[..slash];
+            path = slash < 0 ? ReadOnlySpan<char>.Empty : path[(slash + 1)..];
+            if (!current.Children.TryGetValue(segment.ToString(), out PathSegmentNode? next))
+                break;
+            current = next;
+            if (current.Owner != null)
+                deepest = current.Owner;
+        }
+
+        return deepest;
+    }
+
     internal async Task<string> ReadAsync(PhysicalFileFacts file, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         ListContext? owner = null;
         if (file.ListId is { } id) lists.TryGetValue(id, out owner);
         if (owner == null && file.ServerRelativeUrl != null)
-            owner = lists.Values.Where(l => SharePointAspxUrlPolicy.IsPathWithinRoot(file.ServerRelativeUrl, l.Root))
-                .OrderByDescending(l => l.Root.Length)
-                .FirstOrDefault();
+            owner = FindOwnerByPathPrefix(file.ServerRelativeUrl);
         string? normalized = urls.TryNormalizeDecodedPhysicalPath(file.ServerRelativeUrl, out string? path)
             ? path
             : null;

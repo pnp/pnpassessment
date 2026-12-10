@@ -466,7 +466,11 @@ public sealed class ClassicReportProvenanceTests
         using ScanContext context = data.Store.CreateContext(assessment);
         ClassicReportSource source = await PipelineStore.ReadClassicReportSourceAsync(context, assessment, default) ??
                                      throw new InvalidOperationException("Expected a native publication.");
-        string original = (await context.AnalysisReportRows.SingleAsync()).PayloadJson;
+        string[] original = await context.AnalysisReportRows
+            .OrderBy(row => row.Kind)
+            .ThenBy(row => row.RowKey)
+            .Select(row => row.PayloadJson)
+            .ToArrayAsync();
         string manifest = (await context.SourceSnapshots.SingleAsync()).ManifestDigest!;
         string directory = Path.Combine(data.DirectoryPath, "export");
         Directory.CreateDirectory(directory);
@@ -475,7 +479,13 @@ public sealed class ClassicReportProvenanceTests
             assessment,
             directory,
             new CsvConfiguration(CultureInfo.InvariantCulture) { Delimiter = "," });
-        Assert.Equal(original, (await context.AnalysisReportRows.SingleAsync()).PayloadJson);
+        Assert.Equal(
+            original,
+            await context.AnalysisReportRows
+                .OrderBy(row => row.Kind)
+                .ThenBy(row => row.RowKey)
+                .Select(row => row.PayloadJson)
+                .ToArrayAsync());
         Assert.Equal(manifest, (await context.SourceSnapshots.SingleAsync()).ManifestDigest);
         return (assessment, source, directory);
     }

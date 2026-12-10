@@ -32,9 +32,7 @@ internal static class ListItemPageProjection
             throw new SnapshotIntegrityException("Content projection requires the returned native item identity.");
         Dictionary<string, SourceField> fields = item.Fields;
         string contentType = fields.GetValueOrDefault("ContentTypeId")?.Text ?? "";
-        string? renderer = batch.ContentTypeForms?.OrderByDescending(form => form.ContentTypeId.Length)
-            .FirstOrDefault(form => contentType.StartsWith(form.ContentTypeId, StringComparison.OrdinalIgnoreCase))
-            ?.FormUrl ?? batch.DisplayFormUrl;
+        string? renderer = FindLongestPrefixForm(batch.ContentTypeForms, contentType) ?? batch.DisplayFormUrl;
         if (renderer != null && (!renderer.StartsWith('/') || renderer.StartsWith("//", StringComparison.Ordinal)))
             throw new SnapshotIntegrityException("The captured renderer is not a normalized declaration.");
         string itemId = item.ListItemId.ToString(CultureInfo.InvariantCulture);
@@ -79,6 +77,24 @@ internal static class ListItemPageProjection
     /// Builds the server-relative address of SharePoint's list form redirect to one item's display form, from the
     /// observed web, list id and item id only. It is used when the list declares no usable display form.
     /// </summary>
+    private static string? FindLongestPrefixForm(ClassicContentTypeForm[]? forms, string contentType)
+    {
+        if (forms == null || forms.Length == 0) return null;
+        string? bestUrl = null;
+        int bestLength = -1;
+        foreach (ClassicContentTypeForm form in forms)
+        {
+            if (form.ContentTypeId.Length > bestLength &&
+                contentType.StartsWith(form.ContentTypeId, StringComparison.OrdinalIgnoreCase))
+            {
+                bestLength = form.ContentTypeId.Length;
+                bestUrl = form.FormUrl;
+            }
+        }
+
+        return bestUrl;
+    }
+
     internal static string ListFormRedirect(string siteUrl, string webUrl, Guid listId, string itemId)
     {
         string web = webUrl.Trim('/');

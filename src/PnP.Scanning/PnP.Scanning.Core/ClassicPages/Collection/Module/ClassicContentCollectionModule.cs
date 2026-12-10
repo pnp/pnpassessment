@@ -382,36 +382,23 @@ internal sealed class ClassicContentCollectionModule(
     }
 
     /// <summary>
-    /// Validates relationships across the exact committed object receipts without mutating them or fabricating missing facts.
+    /// Validates relationships across the exact committed object receipts one Web at a time without loading the tenant into RAM.
     /// </summary>
     public async Task ValidateAsync(ICollectionJournal journal, CancellationToken cancellationToken)
     {
-        IReadOnlyList<CollectedObservation> receipts = await journal.ReadCommittedAsync(
-            cancellationToken,
-            metadataOnly: true);
-
-        async IAsyncEnumerable<SourceRecord> Records()
+        async IAsyncEnumerable<byte[]?> ReadPrefix(
+            string prefix,
+            [EnumeratorCancellation] CancellationToken ct)
         {
-            foreach (CollectedObservation receipt in receipts)
-            {
-                if (CollectionJson.Kind(receipt) is not ("CollectionScope" or "WebFacts" or "FileInventory"
-                    or "FileEnrichment" or "ListItemQueries" or "ListItems" or "AuditPage" or "AuditChunk"
-                    or "ClassicComponents"))
-                    continue;
-                CollectedObservation value = await journal.ReadAsync(receipt.ObservationId, cancellationToken);
-                yield return new(
-                    value.ObservationId,
-                    Guid.Empty,
-                    value.SourceIdentity,
-                    value.SourceRevision,
-                    value.AcquisitionStatus,
-                    value.Metadata,
-                    new SourceArtifact(value.RawBytes?.LongLength, null, value.RawBytes),
-                    value.AcquisitionError);
-            }
+            await foreach (CollectedObservation item in journal.ReadByPrefixAsync(prefix, ct))
+                yield return item.RawBytes;
         }
 
-        await ClassicContentIndex.CreateAsync(Records(), cancellationToken, assessmentId);
+        ClassicWebStreaming.ObservationSource source = ClassicWebStreaming.ObservationSource.Create(
+            async (id, ct) => (await journal.TryReadByIdentityAsync(id, ct))?.RawBytes,
+            ReadPrefix,
+            ct => journal.StreamHeadersAsync(ct));
+        _ = await ClassicWebStreaming.ValidateAsync(source, assessmentId, cancellationToken);
     }
 
     /// <summary>

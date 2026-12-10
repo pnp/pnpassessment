@@ -55,6 +55,28 @@ internal interface ICollectionJournal
     /// Returns one validated detached receipt from the bound collection snapshot.
     /// </summary>
     Task<CollectedObservation> ReadAsync(Guid observationId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Checks whether a source identity already has a committed receipt using the snapshot identity index.
+    /// </summary>
+    Task<bool> ContainsIdentityAsync(string sourceIdentity, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Reads one committed receipt by exact source identity without caching all receipts in memory.
+    /// </summary>
+    Task<CollectedObservation?> TryReadByIdentityAsync(string sourceIdentity, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Streams committed receipts whose source identity starts with the ordinal prefix.
+    /// </summary>
+    IAsyncEnumerable<CollectedObservation> ReadByPrefixAsync(
+        string identityPrefix,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Streams metadata-only observation headers without loading BLOBs.
+    /// </summary>
+    IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>
