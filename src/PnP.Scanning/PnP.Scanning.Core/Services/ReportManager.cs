@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Text;
 using CoverageGapRules = PnP.Scanning.Core.ClassicPages.Analysis.Page.CoverageGapRules;
+using UnclassifiedPages = PnP.Scanning.Core.ClassicPages.Analysis.Page.UnclassifiedPages;
 
 namespace PnP.Scanning.Core.Services
 {
@@ -588,6 +589,19 @@ namespace PnP.Scanning.Core.Services
             using (var dbContext = await StorageManager.GetScanContextForDataExportAsync(scanId))
             {
                 return await CountIncompleteListingsAsync(dbContext, scanId);
+            }
+        }
+
+        /// <summary>
+        /// Counts, by cause, the .aspx files of an assessment that the classifier cannot place: the web that holds
+        /// one counts as an item not assessed.
+        /// </summary>
+        internal async Task<UnclassifiedPages.Counts> CountUnclassifiedPagesAsync(Guid scanId)
+        {
+            using (var dbContext = await StorageManager.GetScanContextForDataExportAsync(scanId))
+            {
+                return await PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection
+                    .CountUnclassifiedPagesAsync(dbContext, scanId);
             }
         }
 

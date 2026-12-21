@@ -128,14 +128,29 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             // The shared rule decides, as for the report warning and the Summary: a lookup of metadata only, a
             // listing the second listing recovered and a refusal a reviewed rule expects are no gap.
             bool incomplete = CoverageGapRules.AnyGap(input.Evidence);
+            // A page the classifier cannot place leaves the files of the web not all assessed too. The result names
+            // each such page and why, instead of the words of a web whose files were all classified.
+            UnclassifiedPages.Entry[] unclassified = files
+                .Where(file => UnclassifiedPages.IsUnclassified(file.Classification))
+                .Select(file =>
+                {
+                    PhysicalFileFacts facts = webFiles[(file.SiteCollectionId, file.FileUniqueId)];
+                    return new UnclassifiedPages.Entry(
+                        facts.ServerRelativeUrl,
+                        file.Classification!.Reason,
+                        UnclassifiedPages.Handler(facts.AspxEvidenceJson));
+                })
+                .ToArray();
+            string reason = incomplete
+                ? "Discovery coverage includes incomplete acquisition evidence." +
+                  (unclassified.Length > 0 ? " " + UnclassifiedPages.Describe(unclassified) : "")
+                : unclassified.Length > 0
+                    ? UnclassifiedPages.Describe(unclassified)
+                    : "Physical file facts classified independently of page admission.";
             return new AnalysisResult(
                 source.ObservationId,
-                incomplete || files.Any(file => file.Classification?.Experience == "Unknown")
-                    ? AnalysisOutcome.Unknown
-                    : AnalysisOutcome.Analyzed,
-                incomplete
-                    ? "Discovery coverage includes incomplete acquisition evidence."
-                    : "Physical file facts classified independently of page admission.",
+                incomplete || unclassified.Length > 0 ? AnalysisOutcome.Unknown : AnalysisOutcome.Analyzed,
+                reason,
                 VersionedJson.From(new { kind, files, coverage, parsedAspx }));
         }
 

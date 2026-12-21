@@ -520,6 +520,36 @@ namespace PnP.Scanning.Core.Services
                         scanId);
                 }
 
+                // A page the classifier cannot place leaves its web not assessed: say how many, why, and where they
+                // are listed. The export is done by now, so a count that fails only logs.
+                PnP.Scanning.Core.ClassicPages.Analysis.Page.UnclassifiedPages.Counts unclassified = null;
+                try
+                {
+                    unclassified = await reportManager.CountUnclassifiedPagesAsync(scanId);
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    Log.Warning(
+                        error,
+                        "The pages that could not be classified were not counted for assessment {ScanId}",
+                        scanId);
+                }
+
+                if (unclassified?.Warning != null)
+                {
+                    await responseStream.WriteAsync(
+                        new ReportStatus { Status = unclassified.Warning, Type = Constants.MessageWarning });
+                    Log.Warning(
+                        "{Count} page(s) could not be classified for assessment {ScanId}: {UnknownClass} with a page " +
+                        "class the assessment does not know, {NoSource} without a page source read, {NoRole} without " +
+                        "a list role read",
+                        unclassified.Total,
+                        scanId,
+                        unclassified.UnknownClass,
+                        unclassified.NoSource,
+                        unclassified.NoRole);
+                }
+
                 if (request.Mode == ReportMode.PowerBI.ToString())
                 {
                     await responseStream.WriteAsync(new ReportStatus { Status = $"Start Building Power BI report" });

@@ -36,6 +36,20 @@ NotAnalyzed | The file meets the selection above and the assessment holds no ana
 
 `classicpagesomitted.csv` has the columns `ScanId`, `SiteUrl`, `WebUrl`, `PageUrl`, `PageName`, `PageType`, `ObjectKind`, `ContentKey`, `ListId`, `ListItemId`, `FileUniqueId`, `Reason` and `SharesAddressWith`. It is written for every native pipeline assessment and holds only its header when every selected page is in `classicpages.csv`. The same rule fills the assessment's report tables at the end of a run, where the log records the count for each reason. The native publication and [aspx.csv](csv-aspx.md) keep every one of these objects.
 
+## Pages that could not be classified
+
+The assessment places each `.aspx` file by its page class (the `PageHandler` column of [aspx.csv](csv-aspx.md)) and its list role (`IsListView`, `IsListForm` and `IsCatalog`). A file it cannot place has the experience `Unknown`, so the report cannot say whether the retirement of classic pages affects it. There are three causes, each named by the classifier's reason:
+
+Reason | Cause | What to do
+-------|-------|-----------
+`UnmappedHandler` | The page declares a page class the assessment does not know, for example a class of a custom solution. Such a page is not selected above. | Check the page in SharePoint. A new assessment reads it the same way.
+`HandlerUnavailable` | The source of the page was not read, so its page class is not known (`SourceReadState` is not `Available`). Such a page is not selected above. | When the read failed (`SourceError` says why), a new assessment of its site collection reads the source again.
+`RoleEvidenceIncomplete` | Whether the file is a list view, a list form or a catalog file was not read (`RoleReadState` is not `Complete`). A page with one of the four page classes above is selected, with `Experience` `Unknown`. | When the read failed, a new assessment of its site collection reads the list role again.
+
+A registered list view or list form, and a file in a gallery, are always placed. The analysis of a web that holds a page it cannot place does not decide the web's pages, so the web counts as an item not assessed in the Issues column of `status` and `list`, and the analysis result of the web in the assessment database names up to three such pages with their cause. After the export, the `report` command prints how many pages could not be classified, by cause. See [Assessing selected site collections again](../using-the-assessment-tool/assess-start.md#assessing-selected-site-collections-again).
+
+To find them in [aspx.csv](csv-aspx.md), take the `.aspx` rows where none of `IsListView`, `IsListForm` and `IsCatalog` is `True`, and of those the rows where `PageHandler` is empty (`HandlerUnavailable`), else where one of `IsListView`, `IsListForm` and `IsCatalog` is empty (`RoleEvidenceIncomplete`), else where `PageHandler` is none of the page classes the assessment knows (`UnmappedHandler`): `Microsoft.SharePoint.WebPartPages.WikiEditPage`, `Microsoft.SharePoint.WebPartPages.WebPartPage`, `Microsoft.SharePoint.Publishing.TemplateRedirectionPage`, `System.Web.UI.Page`, `Microsoft.SharePoint.MobileControls.SPMobilePage`, and the modern `Microsoft.SharePoint.WebControls.ClientSidePage`, `ClientSideFormPage`, `ClientSideLayoutsPage`, `SecuredClientSideLayoutsPage` and `WikiLayoutsPage`.
+
 ## Columns
 
 The following columns are included:
@@ -77,7 +91,7 @@ ContentReadState | `Available` when the source of the page file was read, `NotAp
 ProductFamily | Where the file belongs: `User` for a page that people author, `catalog_…` (for example `catalog_masterpage`) for a file in a gallery, and `Unknown` when the role of the file is not established, and for a blog post.
 Experience | `Classic` for a page file, `Unknown` when the role of the file is not established, and for a blog post.
 ImpactStatus / ImpactedBy | `Included` for a classic page that people author; `ImpactedBy` then links to the message center post that covers such pages. `Excluded` for a file in a gallery, `Unknown` when the classification is not established, and for a blog post; `ImpactedBy` is empty for both.
-ClassificationReason | The rule that gave the classification above, such as `ClassicUserPage;MC1464926`, `CatalogAsset;ExactClassicHandler` or `RoleEvidenceIncomplete`. A blog post names how it was observed, for example `ObservedListItemAndRendererDeclaration`.
+ClassificationReason | The rule that gave the classification above, such as `ClassicUserPage;MC1464926`, `CatalogAsset;ExactClassicHandler` or `RoleEvidenceIncomplete` (see [Pages that could not be classified](#pages-that-could-not-be-classified)). A blog post names how it was observed, for example `ObservedListItemAndRendererDeclaration`.
 AnalysisRunId / SnapshotId | Exact immutable publication and source selected for this export.
 PageHandler / SourceSha256 / SourceReadState / HandlerResolution | Exact captured source evidence. Empty for independent items or unavailable source.
 NoExecute / NoExecuteRaw / NoExecuteReadState | Nullable trusted Boolean plus the original server text and read outcome. True excludes only the file branch; unknown remains unknown and is included when the handler qualifies.

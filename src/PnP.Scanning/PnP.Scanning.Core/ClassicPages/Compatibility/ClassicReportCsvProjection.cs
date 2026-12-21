@@ -573,6 +573,43 @@ internal static class ClassicReportCsvProjection
         string? SkipReason);
 
     /// <summary>
+    /// Counts, by cause, the .aspx files of an assessment that the classifier cannot place (their experience is
+    /// Unknown: a page class the assessment does not know, no page source read, or no list role read). The files are
+    /// read one at a time. The web that holds such a page counts as an item not assessed; the <c>report</c> command
+    /// says how many there are and why.
+    /// </summary>
+    internal static async Task<Analysis.Page.UnclassifiedPages.Counts> CountUnclassifiedPagesAsync(
+        ScanContext context,
+        Guid assessmentId,
+        CancellationToken token = default)
+    {
+        Analysis.Page.UnclassifiedPages.Counts counts = new();
+        await foreach (SPFile facts in context.SPFiles.AsNoTracking()
+                           .Where(file => file.ScanId == assessmentId)
+                           .AsAsyncEnumerable()
+                           .WithCancellation(token))
+            counts.Add(UnclassifiedReason(facts));
+        return counts;
+    }
+
+    /// <summary>
+    /// The classifier's reason for an .aspx file it cannot place, from the stored facts aspx.csv shows (PageHandler,
+    /// ListTemplate, IsListView, IsListForm, IsCatalog), as the analysis of the web decides it; null for any other file.
+    /// </summary>
+    internal static string? UnclassifiedReason(SPFile facts)
+    {
+        if (!IsAspx(facts)) return null;
+        AspxCsvRow file = new(facts);
+        Analysis.Page.AspxPageClassification classification = Analysis.Page.AspxPageClassifier.Classify(
+            file.PageHandler,
+            file.ListTemplate,
+            file.IsListView,
+            file.IsListForm,
+            file.IsCatalog);
+        return Analysis.Page.UnclassifiedPages.IsUnclassified(classification) ? classification.Reason : null;
+    }
+
+    /// <summary>
     /// Reads how many Pages the export in this folder left out for this assessment. A missing summary, or one written
     /// for another assessment, counts as none.
     /// </summary>
