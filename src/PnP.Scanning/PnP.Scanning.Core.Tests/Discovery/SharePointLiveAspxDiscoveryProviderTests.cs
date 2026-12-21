@@ -908,6 +908,24 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         return end < 0 ? null : query[start..end];
     }
 
+    /// <summary>The error code of a request SharePoint refuses by the list view threshold.</summary>
+    private const string ThresholdCode = "-2147024860, Microsoft.SharePoint.SPQueryThrottledException";
+
+    /// <summary>Builds a list item as the read by item ID ranges selects it: a page with its file, or a folder.</summary>
+    private static JsonElement ItemRow(int id, string path, bool folder = false, int status = 0) =>
+        JsonSerializer.SerializeToElement(
+            new
+            {
+                Id = id,
+                FileRef = path,
+                FileDirRef = path[..path.LastIndexOf('/')],
+                FileLeafRef = path[(path.LastIndexOf('/') + 1)..],
+                FSObjType = folder ? 1 : 0,
+                UniqueId = Guid.Parse("dddddddd-0000-0000-0000-" + id.ToString("D12")),
+                ContentTypeId = folder ? "0x0120" : "0x0101",
+                File = folder ? null : new { CustomizedPageStatus = status, Length = "10" },
+            });
+
     private sealed class FolderFactory : ISharePointAspxRestClientFactory
     {
         internal FolderClient Client { get; } = new();
@@ -951,6 +969,24 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         internal bool CompleteModeledFolder { get; set; }
         internal int ModeledFolderReads { get; private set; }
 
+        /// <summary>
+        /// Folders above the list view threshold: SharePoint refuses a listing of their files or subfolders with
+        /// <see cref="ThresholdCode"/>, and answers a range of item IDs of their list.
+        /// </summary>
+        internal HashSet<string> LargeFolders { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>The items of the list, answered by the list's items endpoint as SharePoint answers it.</summary>
+        internal List<JsonElement> Items { get; } = new();
+
+        /// <summary>
+        /// The most items the items endpoint answers in one page, whatever <c>$top</c> asks; it offers the next page
+        /// as SharePoint does (<c>$skiptoken=Paged=TRUE&amp;p_ID=</c> the last ID) whenever more items match.
+        /// </summary>
+        internal int ItemsPageSize { get; set; } = int.MaxValue;
+
+        /// <summary>The single file reads of the pages found by item ID ranges, by path.</summary>
+        internal Dictionary<string, JsonElement> FileDetails { get; } = new(StringComparer.Ordinal);
+
         /// <summary>The path a folder read answers for the path it was sent; SharePoint answers the decoded path.</summary>
         internal Func<string, string> AnsweredFolderPath { get; set; } = path => path;
 
@@ -967,11 +1003,27 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
 
             IReadOnlyList<JsonElement> items = (IReadOnlyList<JsonElement>)Array.Empty<JsonElement>();
             DiscoveryTerminalOutcome outcome = DiscoveryTerminalOutcome.Complete;
+            string code = null;
             string next = null;
             string path = requestUri.AbsolutePath;
             string folder = FolderPath(requestUri);
             bool secondPage = requestUri.Query.Contains("$skiptoken=second", StringComparison.Ordinal);
-            if (path.EndsWith("/lists", StringComparison.Ordinal))
+            if (path.EndsWith("/items", StringComparison.Ordinal))
+            {
+                (items, next) = ItemsFor(requestUri);
+            }
+            else if (path.EndsWith("GetFileByServerRelativePath(decodedUrl=@u)", StringComparison.Ordinal))
+            {
+                if (folder != null && FileDetails.TryGetValue(folder, out JsonElement details))
+                    items = new[] { details };
+                else
+                    (outcome, code) = (DiscoveryTerminalOutcome.Failed, "fixture_not_found");
+            }
+            else if (IsFolderCollection(requestUri) && folder != null && LargeFolders.Contains(folder))
+            {
+                (outcome, code) = (DiscoveryTerminalOutcome.Failed, ThresholdCode);
+            }
+            else if (path.EndsWith("/lists", StringComparison.Ordinal))
             {
                 if (DenyLists ||
                     DenyExpandedLists && requestUri.Query.Contains("ContentTypes", StringComparison.Ordinal))
@@ -1044,15 +1096,68 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             return Task.FromResult(
                 new SharePointRestPage(
                     requestUri,
-                    outcome == DiscoveryTerminalOutcome.Denied ? HttpStatusCode.Forbidden : HttpStatusCode.OK,
+                    outcome == DiscoveryTerminalOutcome.Denied ? HttpStatusCode.Forbidden
+                    : code != null ? HttpStatusCode.InternalServerError
+                    : HttpStatusCode.OK,
                     items,
                     next,
                     DiscoveryHash.Of(requestUri.AbsoluteUri, outcome.ToString()),
                     "fixture",
                     outcome,
-                    outcome == DiscoveryTerminalOutcome.Denied ? "fixture_denied" : null,
+                    code ?? (outcome == DiscoveryTerminalOutcome.Denied ? "fixture_denied" : null),
                     SharePointSemanticDetectorResults.None,
                     DateTimeOffset.UtcNow));
+        }
+
+        /// <summary>
+        /// Answers the list's items endpoint as SharePoint does for the requests a read by item ID ranges sends: the
+        /// highest item ID ordered by ID, or the items of an ID range, filtered on type when asked; one page of at most
+        /// <c>$top</c> (100 without it) and <see cref="ItemsPageSize"/> items in ID order, and a link to the next page
+        /// whenever more items match, the request with <c>$top=1</c> included.
+        /// </summary>
+        private (IReadOnlyList<JsonElement> Items, string Next) ItemsFor(Uri requestUri)
+        {
+            string query = Uri.UnescapeDataString(requestUri.Query);
+            bool descending = query.Contains("$orderby=Id desc", StringComparison.Ordinal);
+            IEnumerable<JsonElement> rows = descending
+                ? Items.OrderByDescending(row => row.GetProperty("Id").GetInt32())
+                : Items.OrderBy(row => row.GetProperty("Id").GetInt32());
+            System.Text.RegularExpressions.Match range =
+                System.Text.RegularExpressions.Regex.Match(query, @"Id ge (\d+) and Id lt (\d+)");
+            if (range.Success)
+            {
+                int low = int.Parse(range.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+                int high = int.Parse(range.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+                rows = rows.Where(row => row.GetProperty("Id").GetInt32() >= low && row.GetProperty("Id").GetInt32() < high);
+            }
+
+            if (query.Contains("File_x0020_Type eq 'aspx'", StringComparison.Ordinal))
+                rows = rows.Where(row => row.GetProperty("FSObjType").GetInt32() == 0 &&
+                                         row.GetProperty("FileLeafRef").GetString().EndsWith(".aspx", StringComparison.Ordinal));
+            if (query.Contains("FSObjType eq 1", StringComparison.Ordinal))
+                rows = rows.Where(row => row.GetProperty("FSObjType").GetInt32() == 1);
+            System.Text.RegularExpressions.Match after =
+                System.Text.RegularExpressions.Regex.Match(query, @"p_ID=(\d+)");
+            if (after.Success)
+            {
+                int last = int.Parse(after.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+                rows = rows.Where(row => descending
+                    ? row.GetProperty("Id").GetInt32() < last
+                    : row.GetProperty("Id").GetInt32() > last);
+            }
+
+            JsonElement[] matching = rows.ToArray();
+            int size = Math.Min(QueryNumber(requestUri, "$top", 100), ItemsPageSize);
+            JsonElement[] page = matching.Take(size).ToArray();
+            if (matching.Length <= size) return (page, null);
+            string request = string.Join(
+                '&',
+                requestUri.Query.TrimStart('?')
+                    .Split('&', StringSplitOptions.RemoveEmptyEntries)
+                    .Where(segment => !Uri.UnescapeDataString(segment).StartsWith("$skiptoken=", StringComparison.Ordinal)));
+            return (page,
+                requestUri.GetLeftPart(UriPartial.Path) + "?" + request + "&%24skiptoken=Paged%3DTRUE%26p_ID%3D" +
+                page[^1].GetProperty("Id").GetInt32().ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
         /// <summary>Would resolve even metadata-only locators, making any forbidden inventory-time resolution observable.</summary>

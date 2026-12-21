@@ -26,6 +26,25 @@ internal static class IncompleteListingRules
     /// <summary>The gap code of a web's root folder whose identity the lookup could not confirm.</summary>
     internal const string FolderIdentityUnavailableCode = CoverageGapRules.FolderIdentityUnavailableCode;
 
+    /// <summary>Names the read of the subfolders of a folder.</summary>
+    internal const string FolderListing = "RecursiveFolderAuthority";
+
+    /// <summary>
+    /// Names the read of a list by item ID ranges: its highest item ID, then its pages and folders range by range.
+    /// SharePoint refuses a listing of a folder or list above the list view threshold, never a range of item IDs, so a
+    /// list one of whose folders is refused that way is read this way instead.
+    /// </summary>
+    internal const string ItemRangesRead = "ListItemRangesAuthority";
+
+    /// <summary>Names the files of a folder as the read by item ID ranges of its list found them.</summary>
+    internal const string ItemRangesFiles = "ListItemRangesFilesAuthority";
+
+    /// <summary>Names the subfolders of a folder as the read by item ID ranges of its list found them.</summary>
+    internal const string ItemRangesFolders = "ListItemRangesFoldersAuthority";
+
+    /// <summary>The gap code of a list whose read by item ID ranges stopped at its request limit.</summary>
+    internal const string ItemRangesCappedCode = "item_ranges_request_limit";
+
     /// <summary>
     /// Selects the coverage rows (Scope and Gap) whose status is not one that counts as success (see
     /// <see cref="CoverageGapRules.Succeeded"/>), in a form the database evaluates. What the rows selected mean is

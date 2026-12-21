@@ -147,12 +147,12 @@ internal sealed class AssessmentWebDiscovery
                     .GroupBy(row => row.SurfaceId, StringComparer.Ordinal)
                     .Select(group => group.FirstOrDefault(row => !Success(row.TerminalOutcome)) ?? group.Last())
                     .ToArray();
-                IReadOnlyDictionary<string, string> recovered = RecoveredFirstListings(observed);
+                IReadOnlyDictionary<string, Recovery> recovered = RecoveredListings(observed);
                 IEnumerable<DiscoveryEvidence> surfaces = observed.Select(surface =>
                 {
                     DiscoveryEvidence row = SurfaceEvidence(surface);
-                    if (recovered.TryGetValue(surface.SurfaceId, out string secondListing))
-                        Recover(row, surface, secondListing);
+                    if (recovered.TryGetValue(surface.SurfaceId, out Recovery recovery))
+                        Recover(row, surface, recovery);
                     else if (!Success(surface.TerminalOutcome))
                         AddError(
                             row,
@@ -404,55 +404,81 @@ internal sealed class AssessmentWebDiscovery
     private string SurfaceRecordKey(string surfaceId) => "surface:" + DiscoveryHash.Of(siteUrl, webUrl, surfaceId);
 
     /// <summary>
-    /// Finds the first file listings that failed or were denied while the second listing of the same folder completed,
-    /// and names for each the row of that second listing. A first listing that ended any other way stays as it is.
+    /// Finds the listings of a folder that failed or were denied while another read of the same folder completed, and
+    /// names for each the row of that read: a listing of the folder's files (the first, or the second) the second
+    /// listing or the read of the folder's list by item ID ranges recovered, and a read of the folder's subfolders
+    /// that read by item ID ranges recovered. A listing that ended any other way stays as it is.
     /// </summary>
-    private IReadOnlyDictionary<string, string> RecoveredFirstListings(IReadOnlyCollection<AspxSurfaceDenominatorRow> surfaces)
+    private IReadOnlyDictionary<string, Recovery> RecoveredListings(IReadOnlyCollection<AspxSurfaceDenominatorRow> surfaces)
     {
-        Dictionary<string, string> secondListings = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, Recovery> filesRead = new Dictionary<string, Recovery>(StringComparer.Ordinal);
+        Dictionary<string, Recovery> foldersRead = new Dictionary<string, Recovery>(StringComparer.Ordinal);
         foreach (AspxSurfaceDenominatorRow surface in surfaces)
-            if (surface.ScopeKey != null &&
-                surface.RequiredAdapter == PnP.Scanning.Core.Services.IncompleteListingRules.SecondFileListing &&
-                Success(surface.TerminalOutcome))
-                secondListings.TryAdd(surface.ScopeKey, SurfaceRecordKey(surface.SurfaceId));
+        {
+            if (surface.ScopeKey == null || !Success(surface.TerminalOutcome)) continue;
+            if (surface.RequiredAdapter == PnP.Scanning.Core.Services.IncompleteListingRules.SecondFileListing)
+                filesRead.TryAdd(surface.ScopeKey, new Recovery(SurfaceRecordKey(surface.SurfaceId), false));
+            else if (surface.RequiredAdapter == PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesFiles)
+                filesRead.TryAdd(surface.ScopeKey, new Recovery(SurfaceRecordKey(surface.SurfaceId), true));
+            else if (surface.RequiredAdapter == PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesFolders)
+                foldersRead.TryAdd(surface.ScopeKey, new Recovery(SurfaceRecordKey(surface.SurfaceId), true));
+        }
 
-        Dictionary<string, string> recovered = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, Recovery> recovered = new Dictionary<string, Recovery>(StringComparer.Ordinal);
         foreach (AspxSurfaceDenominatorRow surface in surfaces)
-            if (surface.ScopeKey != null &&
-                PnP.Scanning.Core.Services.IncompleteListingRules.IsFirstFileListing(surface.RequiredAdapter) &&
-                surface.TerminalOutcome is DiscoveryTerminalOutcome.Failed or DiscoveryTerminalOutcome.Denied &&
-                secondListings.TryGetValue(surface.ScopeKey, out string secondListing))
-                recovered[surface.SurfaceId] = secondListing;
+        {
+            if (surface.ScopeKey == null ||
+                surface.TerminalOutcome is not (DiscoveryTerminalOutcome.Failed or DiscoveryTerminalOutcome.Denied))
+                continue;
+            bool files = PnP.Scanning.Core.Services.IncompleteListingRules.IsFirstFileListing(surface.RequiredAdapter) ||
+                         surface.RequiredAdapter == PnP.Scanning.Core.Services.IncompleteListingRules.SecondFileListing;
+            Recovery recovery = null;
+            if (files) filesRead.TryGetValue(surface.ScopeKey, out recovery);
+            else if (surface.RequiredAdapter == PnP.Scanning.Core.Services.IncompleteListingRules.FolderListing)
+                foldersRead.TryGetValue(surface.ScopeKey, out recovery);
+            if (recovery != null && recovery.RecordKey != SurfaceRecordKey(surface.SurfaceId))
+                recovered[surface.SurfaceId] = recovery;
+        }
+
         return recovered;
     }
 
+    /// <summary>The row of the read that recovered a listing, and whether it is the read of its list by item ID ranges.</summary>
+    private sealed record Recovery(string RecordKey, bool ByItemRanges);
+
     /// <summary>
-    /// Writes a first file listing that the second listing recovered as Recovered, names the second listing's row in its
-    /// evidence and keeps why the first listing ended.
+    /// Writes a listing another read of its folder recovered as Recovered, names that read's row in its evidence and
+    /// keeps why the listing ended.
     /// </summary>
-    private static void Recover(DiscoveryEvidence row, AspxSurfaceDenominatorRow surface, string secondListing)
+    private static void Recover(DiscoveryEvidence row, AspxSurfaceDenominatorRow surface, Recovery recovery)
     {
         row.DiscoveryStatus = RecoveredStatus;
         JsonObject evidence = (string.IsNullOrWhiteSpace(row.EvidenceJson) ? null : JsonNode.Parse(row.EvidenceJson))
                               as JsonObject ?? new JsonObject();
-        evidence["recoveredByRecordKey"] = secondListing;
+        evidence["recoveredByRecordKey"] = recovery.RecordKey;
         row.EvidenceJson = evidence.ToJsonString(EvidenceJsonOptions);
+        string ended = surface.TerminalOutcome == DiscoveryTerminalOutcome.Denied ? "was denied" : "failed";
         AddError(
             row,
             surface.RequiredAdapter,
             RecoveredCode,
-            "The first listing of this folder " +
-            (surface.TerminalOutcome == DiscoveryTerminalOutcome.Denied ? "was denied" : "failed") +
-            "; the second listing of the folder (" + secondListing + ") completed, so its files were read. That " +
-            "listing does not read the property bag, so the setup path of a file served from a template is unknown " +
-            "(" + SetupPathEvidence.NotReadCode + ").");
+            recovery.ByItemRanges
+                ? "This listing of the folder " + ended + " (the list view threshold refuses a listing of a folder or " +
+                  "list above 5,000 items). Its list was then read by item ID ranges, which the threshold does not " +
+                  "refuse (" + recovery.RecordKey + "): every page and folder of the folder that is a list item was " +
+                  "found there. Files that are no list items, such as a list's views and forms, are read by requests " +
+                  "of their own."
+                : "The first listing of this folder " + ended + "; the second listing of the folder (" +
+                  recovery.RecordKey + ") completed, so its files were read. That listing does not read the property " +
+                  "bag, so the setup path of a file served from a template is unknown (" +
+                  SetupPathEvidence.NotReadCode + ").");
     }
 
     /// <summary>Writes a failed or denied page of a recovered first file listing as Recovered; its error code stays.</summary>
     private static DiscoveryEvidence RecoverPage(
         DiscoveryEvidence row,
         AspxPaginationPageReceipt page,
-        IReadOnlyDictionary<string, string> recovered)
+        IReadOnlyDictionary<string, Recovery> recovered)
     {
         if (row.DiscoveryStatus is "Failed" or "Denied" &&
             page.CollectionScopeKey != null &&

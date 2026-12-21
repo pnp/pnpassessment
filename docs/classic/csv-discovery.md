@@ -75,6 +75,20 @@ When the first listing of a folder's files fails or is denied, discovery lists t
 
 The second listing does not read the property bag, so it cannot read the setup path. A file found by the second listing alone that SharePoint serves from a template (`CustomizedPageStatus` `Uncustomized` or `Customized`, or a status that is not known) has an empty `SetupPath` and the code `setup_path_not_read` in `ErrorCodes`; in [aspx.csv](csv-aspx.md) the code is in `FileErrorCodes`. A file with `CustomizedPageStatus` `None` was never served from a template, so its empty `SetupPath` is known and carries no code. Until the setup path is read, the page type of such a file is decided as for a file without one.
 
+## Lists above the list view threshold
+
+SharePoint refuses a listing of a folder, or of a list's root folder, that holds more than 5,000 items, however the listing is paged or sorted. This is the list view threshold, with the code `-2147024860, Microsoft.SharePoint.SPQueryThrottledException`. When it refuses a listing of a folder that belongs to a list, discovery reads that list once by ranges of item IDs instead, which the threshold does not refuse:
+
+- The highest item ID of the list, in one request ordered by ID that asks for one item. SharePoint offers a next page after that item whenever the list holds more; the read does not follow it.
+- For each range of 5,000 item IDs: in a library, its pages (`File_x0020_Type eq 'aspx'`, with each file's customization status and size) and its folders (`FSObjType eq 1`); in another list, every item of the range, from which the pages and folders are taken.
+- For each page served from a template, or whose customization status is not known, its property bag, for its `SetupPath`.
+
+Every folder of the list then takes its files and subfolders from that read: the large folders, the root and the folders below them. No further listing of the list's folders is sent. The `Forms` folder of a library holds no list items and is still listed.
+
+The refused listing and its refused `Pagination` rows are `Recovered`, as described above. `recoveredByRecordKey` names the `Surface` row of the folder's files (`ObservationMethod` `ListItemRangesFilesAuthority`) or subfolders (`ListItemRangesFoldersAuthority`) taken from that read. The requests of the read itself are `Surface` rows with `ObservationMethod` `ListItemRangesAuthority`. Files of a list's folder that are not list items, such as a list's views and forms, are not in that read; the list's views and forms requests read them.
+
+The read sends at most 1,000 requests for one list, which covers about 2,500,000 item IDs of a library. A range that SharePoint answers in more than one page is read to its last page, and every page counts toward the 1,000 as it is sent. A list that needs more is read up to that point. The read and the folders that took their contents from it are then `Partial`, with the gap code `item_ranges_request_limit`, and they count as incomplete locations. The log records each such read in a line that starts with `[Discovery]`.
+
 ## Columns
 
 The following columns are included:

@@ -37,6 +37,25 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     // REST encodes the '_' of a property bag name as '_x005f_', so vti_setuppath arrives under this name.
     private const string RestSetupPathProperty = "vti_x005f_setuppath";
     private const string FoldersSelect = "UniqueId,Name,ServerRelativeUrl";
+
+    // The list view threshold. SharePoint refuses a query on a list or a folder that holds more items unless an index
+    // narrows it; a range of this many item IDs is narrowed by the index of the item ID, whatever the list holds.
+    private const int ItemRangeSize = 5000;
+
+    // The most requests the read of one list by item ID ranges sends (its highest ID, its ranges, the details of the
+    // pages it finds): 1,000 covers about 2,500,000 item IDs of a library. A list that needs more is read up to there,
+    // and the read names the limit as its gap.
+    private const int MaximumItemRangeRequests = 1000;
+
+    // A range of a library: its pages, with their file's customization status and size, and its folders. The type
+    // filter runs on the rows the range picked. Other lists are read without it (their pages are few, and the filter
+    // is not measured there); their pages and folders are picked here.
+    private const string RangePagesSelect =
+        "Id,FileRef,FileDirRef,FileLeafRef,UniqueId,ContentTypeId,File/CustomizedPageStatus,File/Length";
+
+    private const string RangeFoldersSelect = "Id,FileRef,FileDirRef,FileLeafRef,UniqueId";
+    private const string RangeItemsSelect = "Id,FileRef,FileDirRef,FileLeafRef,FSObjType,UniqueId,ContentTypeId";
+    private const string PageDetailsSelect = "CustomizedPageStatus,Length,Properties";
     private readonly SharePointLiveAspxDiscoveryOptions options;
     private readonly ISharePointAspxRestClientFactory clientFactory;
     private readonly SharePointListMetadataSnapshot sharedLists;
@@ -59,6 +78,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     private readonly Dictionary<string, string> observedFolderIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, RawDiscoveryRecord> targetedFiles = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> welcomePageByWeb = new(StringComparer.OrdinalIgnoreCase);
+
+    // Lists read by item ID ranges, by list id: a list one of whose folders SharePoint refused by the list view
+    // threshold is read once that way, and every other folder of it is served from that read.
+    private readonly Dictionary<Guid, ItemRanges> itemRanges = new();
 
     // Set once the lists of the web were read completely: only then does a folder that matches no list root belong to
     // no list. Until then a library folder can look ownerless, and its files keep the list item expand.
@@ -536,7 +559,15 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             yield break;
         }
 
+        Guid? rangesList = RangesList(scope);
+        if (rangesList is Guid switched && itemRanges.ContainsKey(switched))
+        {
+            yield return await FilesFromRangesAsync(scope, switched, key, cancellationToken).ConfigureAwait(false);
+            yield break;
+        }
+
         bool outsideAnyList = scope.ListId == null && listRootsComplete;
+        bool readRanges = false;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             const string physicalSelect = "UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,Length";
@@ -613,6 +644,9 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 RawDiscoveryBatch batch = ToRawBatch(page, records, outcome);
                 retryPhysical = attempt == 0 &&
                                 outcome is DiscoveryTerminalOutcome.Denied or DiscoveryTerminalOutcome.Failed;
+                // The second listing is refused by the list view threshold as the first was: the folder's list is read
+                // by item ID ranges instead.
+                readRanges = retryPhysical && rangesList != null && IsListViewThreshold(page.Page);
                 if (retryPhysical)
                 {
                     // Finish the enriched evidence chain, but do not stop the consumer before fallback.
@@ -639,6 +673,13 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 }
 
                 yield return batch;
+            }
+
+            if (readRanges)
+            {
+                yield return await FilesFromRangesAsync(scope, rangesList.Value, key, cancellationToken)
+                    .ConfigureAwait(false);
+                yield break;
             }
 
             if (!retryPhysical) yield break;
@@ -1380,6 +1421,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             return existing;
         }
 
+        Guid? rangesList = RangesList(scope);
+        if (rangesList is Guid switched && itemRanges.ContainsKey(switched))
+            return await FoldersFromRangesAsync(scope, switched, key, cancellationToken).ConfigureAwait(false);
+
         Uri endpoint = FolderEndpoint(scope, "Folders", FoldersSelect);
         LiveCollectionResult result = await ReadCollectionAsync(
                 scope.ScopeKey,
@@ -1389,9 +1434,17 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 FoldersSelect,
                 string.Empty,
                 AspxSurfaceApplicability.Applicable,
-                "RecursiveFolderAuthority",
+                PnP.Scanning.Core.Services.IncompleteListingRules.FolderListing,
                 cancellationToken)
             .ConfigureAwait(false);
+        if (rangesList != null && result.Validation.Outcome is DiscoveryTerminalOutcome.Failed &&
+            result.Pages.Count > 0 && IsListViewThreshold(result.Pages[^1].Page))
+        {
+            // SharePoint refused the subfolders of a folder above the list view threshold: its list is read by item ID
+            // ranges, and the subfolders come from that read.
+            return await FoldersFromRangesAsync(scope, rangesList.Value, key, cancellationToken).ConfigureAwait(false);
+        }
+
         if (result.Items.Any(item => string.IsNullOrWhiteSpace(PropertyString(item, "ServerRelativeUrl"))))
         {
             AspxSurfaceDenominatorRow incomplete = result.Surface with
@@ -1418,6 +1471,368 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// The list a folder's files and subfolders are read from by item ID ranges once SharePoint refused one of its
+    /// folders by the list view threshold: the folder's list, unless the folder is that list's Forms folder (or below
+    /// it), whose files are no list items. Null for a folder outside any list.
+    /// </summary>
+    private Guid? RangesList(LiveScope scope)
+    {
+        if (scope.ListId is not Guid listId || scope.Role == "physical-forms") return null;
+        LiveScope owner = PhysicalOwner(scope, scope.FolderUrl);
+        string path = NormalizeServerRelativePath(scope.FolderUrl)?.TrimEnd('/');
+        if (owner?.ListId != listId || path == null) return null;
+        string forms = NormalizeServerRelativePath(owner.FolderUrl).TrimEnd('/') + "/Forms";
+        return path.Equals(forms, StringComparison.OrdinalIgnoreCase) ||
+               path.StartsWith(forms + "/", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : listId;
+    }
+
+    /// <summary>Recognizes a request SharePoint refused by the list view threshold.</summary>
+    private static bool IsListViewThreshold(SharePointRestPage page) =>
+        page?.ErrorCode != null &&
+        (page.ErrorCode.Contains("-2147024860", StringComparison.Ordinal) ||
+         page.ErrorCode.Contains("SPQueryThrottledException", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Serves the files of a folder from the read of its list by item ID ranges: the pages whose parent folder it is.
+    /// Records the folder's files as found there, so the listing SharePoint refused is recovered by it.
+    /// </summary>
+    private async Task<RawDiscoveryBatch> FilesFromRangesAsync(
+        LiveScope scope,
+        Guid listId,
+        string key,
+        CancellationToken cancellationToken)
+    {
+        ItemRanges ranges = await ReadItemRangesAsync(scope, listId, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<RawDiscoveryRecord> records = ObservePhysicalRecords(
+            scope,
+            ranges.Pages[FolderKey(scope.FolderUrl)].Select(page => RangeRecord(scope, page)).ToArray());
+        int found = ranges.Pages[FolderKey(scope.FolderUrl)].Count();
+        AspxSurfaceDenominatorRow surface = RangesSurface(scope, "item-ranges-files:", ranges, found,
+            PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesFiles);
+        if (IsComplete(surface.TerminalOutcome)) completedFileCollections[key] = surface;
+        return new RawDiscoveryBatch(
+            0,
+            DiscoveryHash.Of("item-ranges-files", key),
+            ranges.ChainHash,
+            records,
+            true,
+            surface.TerminalOutcome,
+            GapCode: IsComplete(surface.TerminalOutcome) ? null : ranges.GapCode,
+            GapDetail: IsComplete(surface.TerminalOutcome)
+                ? null
+                : "The read of this folder's list by item ID ranges did not finish; its files are not all known.");
+    }
+
+    /// <summary>Serves the subfolders of a folder from the read of its list by item ID ranges.</summary>
+    private async Task<LiveCollectionResult> FoldersFromRangesAsync(
+        LiveScope scope,
+        Guid listId,
+        string key,
+        CancellationToken cancellationToken)
+    {
+        ItemRanges ranges = await ReadItemRangesAsync(scope, listId, cancellationToken).ConfigureAwait(false);
+        JsonElement[] folders = ranges.Folders[FolderKey(scope.FolderUrl)]
+            .Select(folder => JsonSerializer.SerializeToElement(
+                new { folder.UniqueId, folder.Name, ServerRelativeUrl = folder.Url }))
+            .ToArray();
+        AspxSurfaceDenominatorRow surface = RangesSurface(scope, "item-ranges-folders:", ranges, folders.Length,
+            PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesFolders);
+        LiveCollectionResult result = new LiveCollectionResult(
+            folders,
+            Array.Empty<LivePage>(),
+            new AspxPaginationValidation(
+                surface.TerminalOutcome,
+                ranges.ChainHash,
+                0,
+                ranges.GapCode == null ? Array.Empty<string>() : new[] { ranges.GapCode }),
+            null,
+            surface);
+        if (IsComplete(surface.TerminalOutcome)) folderCollections[key] = result;
+        return result;
+    }
+
+    /// <summary>
+    /// Records what a folder took from the read of its list by item ID ranges: its files or its subfolders, under the
+    /// folder's own scope, naming the read's requests in its evidence.
+    /// </summary>
+    private AspxSurfaceDenominatorRow RangesSurface(
+        LiveScope scope,
+        string prefix,
+        ItemRanges ranges,
+        int found,
+        string adapter)
+    {
+        bool complete = IsComplete(ranges.Outcome);
+        DiscoveryTerminalOutcome outcome = !complete
+            ? ranges.Outcome
+            : found == 0
+                ? DiscoveryTerminalOutcome.Empty
+                : DiscoveryTerminalOutcome.Complete;
+        string surfaceId = prefix + scope.ScopeKey;
+        AspxSurfaceDenominatorRow row = SurfaceRow(
+            scope.ScopeKey,
+            scope.ParentScopeKey,
+            surfaceId,
+            ranges.Endpoint.AbsoluteUri,
+            ranges.Select,
+            ranges.Filter,
+            "SharePointRestListItemRanges",
+            AspxSurfaceApplicability.Applicable,
+            outcome,
+            complete ? found : null,
+            complete ? AspxExpectedCountState.Known : AspxExpectedCountState.Unknown,
+            found,
+            ranges.ChainHash,
+            0,
+            ranges.EvidenceRefs,
+            adapter,
+            outcome == DiscoveryTerminalOutcome.Empty ? "AuthorityTerminalZero" : null,
+            outcome == DiscoveryTerminalOutcome.Empty ? ranges.Endpoint.AbsoluteUri : null);
+        ReferenceCollector.AddSurface(
+            row,
+            Array.Empty<AspxPaginationPageReceipt>(),
+            complete ? Array.Empty<string>() : new[] { surfaceId + ":" + (ranges.GapCode ?? "item_ranges_incomplete") });
+        return row;
+    }
+
+    /// <summary>
+    /// Reads a list by item ID ranges, once per list: its highest item ID (ordered by ID, one row: the first page of
+    /// that request, whose next page SharePoint offers whenever the list holds more than one item and is not
+    /// followed), then each range of <see cref="ItemRangeSize"/> IDs, every page of it. A library's range is read
+    /// twice, for its pages (File_x0020_Type aspx, with their file's customization status and size) and for its folders
+    /// (FSObjType 1); another list's range is read whole and its pages and folders are picked here. The setup path of
+    /// each page served from a template, or whose customization status is unknown, is then read from its property bag.
+    /// Every request, each page of a range included, counts toward <see cref="MaximumItemRangeRequests"/> as it is sent;
+    /// a list that needs more is read up to there and named a gap.
+    /// </summary>
+    private async Task<ItemRanges> ReadItemRangesAsync(LiveScope scope, Guid listId, CancellationToken cancellationToken)
+    {
+        if (itemRanges.TryGetValue(listId, out ItemRanges known)) return known;
+        cancellationToken.ThrowIfCancellationRequested();
+        LiveScope owner = PhysicalOwner(scope, scope.FolderUrl);
+        bool library = owner?.BaseType == 1;
+        string items = "_api/web/lists(guid'" + listId.ToString("D") + "')/items";
+        string read = "item-ranges:" + listId.ToString("D");
+        string adapter = PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesRead;
+        List<AspxSurfaceDenominatorRow> surfaces = new List<AspxSurfaceDenominatorRow>();
+        List<RangePage> pages = new List<RangePage>();
+        List<RangeFolder> folders = new List<RangeFolder>();
+        DiscoveryTerminalOutcome outcome = DiscoveryTerminalOutcome.Complete;
+        string gapCode = null;
+        int requests = 0;
+        Uri first = Endpoint(scope.WebUrl, items + "?$select=Id&$orderby=Id%20desc&$top=1");
+
+        void Capped()
+        {
+            outcome = DiscoveryTerminalOutcome.Truncated;
+            gapCode = PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesCappedCode;
+            ReferenceCollector.AddGap(read + ":" + gapCode);
+        }
+
+        async Task<LiveCollectionResult> ReadAsync(
+            string surfaceId,
+            Uri endpoint,
+            string select,
+            string filter,
+            bool firstPageOnly = false)
+        {
+            LiveCollectionResult collection = await ReadCollectionAsync(
+                    scope.ScopeKey,
+                    scope.ParentScopeKey,
+                    surfaceId,
+                    endpoint,
+                    select,
+                    filter,
+                    AspxSurfaceApplicability.Applicable,
+                    adapter,
+                    cancellationToken,
+                    firstPageOnly: firstPageOnly,
+                    pageLimit: Math.Max(1, MaximumItemRangeRequests - requests),
+                    pageLimitCode: PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesCappedCode)
+                .ConfigureAwait(false);
+            requests += Math.Max(1, collection.Pages.Count);
+            surfaces.Add(collection.Surface);
+            if (collection.Validation.GapCodes.Contains(
+                    PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesCappedCode,
+                    StringComparer.Ordinal))
+                Capped();
+            else if (!IsComplete(collection.Validation.Outcome) && IsComplete(outcome))
+                outcome = collection.Validation.Outcome;
+            return collection;
+        }
+
+        Uri RangeEndpoint(string select, string filter, string expand = null) =>
+            Endpoint(
+                scope.WebUrl,
+                items + "?$select=" + select + (expand == null ? string.Empty : "&$expand=" + expand) + "&$filter=" +
+                Uri.EscapeDataString(filter) + "&$top=" + ItemRangeSize.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        LiveCollectionResult highest = await ReadAsync(read + ":highest", first, "Id", string.Empty, firstPageOnly: true)
+            .ConfigureAwait(false);
+        int top = highest.Items.Select(item => PropertyInt(item, "Id") ?? 0).DefaultIfEmpty(0).Max();
+        for (int start = 1; IsComplete(outcome) && start <= top; start += ItemRangeSize)
+        {
+            if (requests + (library ? 2 : 1) > MaximumItemRangeRequests)
+            {
+                Capped();
+                break;
+            }
+
+            string range = "Id ge " + start.ToString(System.Globalization.CultureInfo.InvariantCulture) + " and Id lt " +
+                           (start + ItemRangeSize).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string id = start.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (library)
+            {
+                string pagesFilter = range + " and File_x0020_Type eq 'aspx'";
+                Uri pagesEndpoint = RangeEndpoint(RangePagesSelect, pagesFilter, "File");
+                LiveCollectionResult found = await ReadAsync(read + ":pages:" + id, pagesEndpoint, RangePagesSelect, pagesFilter)
+                    .ConfigureAwait(false);
+                pages.AddRange(found.Items.Select(item => RangePage.From(item, pagesEndpoint, RangePagesSelect, pagesFilter,
+                    NestedString(item, "File", "CustomizedPageStatus"), NestedString(item, "File", "Length"))));
+                if (!IsComplete(outcome)) break;
+                if (requests >= MaximumItemRangeRequests)
+                {
+                    Capped();
+                    break;
+                }
+
+                string foldersFilter = range + " and FSObjType eq 1";
+                LiveCollectionResult subfolders = await ReadAsync(
+                        read + ":folders:" + id,
+                        RangeEndpoint(RangeFoldersSelect, foldersFilter),
+                        RangeFoldersSelect,
+                        foldersFilter)
+                    .ConfigureAwait(false);
+                folders.AddRange(subfolders.Items.Select(RangeFolder.From));
+            }
+            else
+            {
+                Uri itemsEndpoint = RangeEndpoint(RangeItemsSelect, range);
+                LiveCollectionResult found = await ReadAsync(read + ":items:" + id, itemsEndpoint, RangeItemsSelect, range)
+                    .ConfigureAwait(false);
+                folders.AddRange(found.Items.Where(item => PropertyInt(item, "FSObjType") == 1).Select(RangeFolder.From));
+                pages.AddRange(found.Items
+                    .Where(item => PropertyInt(item, "FSObjType") != 1 && string.Equals(
+                        Path.GetExtension(PropertyString(item, "FileLeafRef") ?? PropertyString(item, "FileRef")),
+                        ".aspx",
+                        StringComparison.OrdinalIgnoreCase))
+                    .Select(item => RangePage.From(item, itemsEndpoint, RangeItemsSelect, range, null, null)));
+            }
+        }
+
+        // The setup path of a page served from a template, or whose customization status is unknown, is in its
+        // property bag, which the ranges do not read: each such page is read on its own while requests are left.
+        ISharePointAspxRestClient client = null;
+        for (int index = 0; index < pages.Count && requests < MaximumItemRangeRequests; index++)
+        {
+            if (!NeedsDetails(pages[index])) continue;
+            client ??= await clientFactory.GetAsync(scope.WebUrl, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            Uri details = Endpoint(
+                scope.WebUrl,
+                "_api/web/GetFileByServerRelativePath(decodedUrl=@u)?@u=" + PathParameter(pages[index].Url) +
+                "&$select=" + PageDetailsSelect + "&$expand=Properties");
+            requests++;
+            SharePointRestPage answer = await client.GetPageAsync(details, cancellationToken).ConfigureAwait(false);
+            if (answer.Outcome != DiscoveryTerminalOutcome.Complete || answer.Items.Count != 1) continue;
+            JsonElement file = answer.Items[0];
+            pages[index] = pages[index] with
+            {
+                Status = PropertyString(file, "CustomizedPageStatus") ?? pages[index].Status,
+                Length = PropertyString(file, "Length") ?? pages[index].Length,
+                SetupPath = NestedString(file, "Properties", RestSetupPathProperty),
+                PropertiesRead = true,
+            };
+        }
+
+        ItemRanges result = new ItemRanges(
+            outcome,
+            gapCode,
+            first,
+            RangeItemsSelect,
+            "Id ge n and Id lt n+" + ItemRangeSize.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+            (library ? " (pages: File_x0020_Type eq 'aspx'; folders: FSObjType eq 1)" : string.Empty),
+            DiscoveryHash.Of(surfaces.Select(surface => surface.PaginationChainHash ?? string.Empty).ToArray()),
+            surfaces.Select(surface => "item-ranges-surface=" + surface.SurfaceId).ToArray(),
+            pages.ToLookup(page => FolderKey(page.Folder), StringComparer.OrdinalIgnoreCase),
+            folders.Where(folder => folder.Url != null)
+                .ToLookup(folder => FolderKey(folder.Parent), StringComparer.OrdinalIgnoreCase));
+        itemRanges[listId] = result;
+        Serilog.Log.Information(
+            "[Discovery] list {List} of {Web} read by item ID ranges after the list view threshold: {Pages} pages, " +
+            "{Folders} folders, {Requests} requests, {Outcome}",
+            listId,
+            scope.WebUrl,
+            pages.Count,
+            folders.Count,
+            requests,
+            outcome);
+        return result;
+    }
+
+    /// <summary>
+    /// Whether a page found by item ID ranges needs its own read for its setup path: it is served from a template
+    /// (Uncustomized) or was (Customized), or its customization status is unknown.
+    /// </summary>
+    private static bool NeedsDetails(RangePage page)
+    {
+        try
+        {
+            return FileCustomizationStatus.Normalize(page.Status) != "None";
+        }
+        catch (InvalidDataException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>Builds the file fact of a page found by item ID ranges, as a folder listing builds it.</summary>
+    private RawDiscoveryRecord RangeRecord(LiveScope scope, RangePage page) =>
+        new(
+            page.UniqueId,
+            page.UniqueId,
+            scope.ListId?.ToString("D") ?? scope.ScopeKey,
+            page.Name,
+            page.Url,
+            true,
+            options.PermissionContext,
+            EvidenceMetadata(
+                page.Endpoint,
+                page.Select,
+                page.Filter,
+                "odata-nometadata",
+                ("customizedPageStatus", page.Status ?? "unknown"),
+                ("length", page.Length ?? "unknown"),
+                SetupPathEvidence.Requested(page.PropertiesRead)),
+            SiteCollectionId: MetadataGuid(scope.Metadata, "siteCollectionId"),
+            WebId: MetadataGuid(scope.Metadata, "webId"),
+            ListId: scope.ListId,
+            FolderUniqueId: MetadataGuid(scope.Metadata, "folderUniqueId"),
+            ListItemId: page.ItemId,
+            HomePage: IsHomePage(scope, page.Url),
+            ContentTypeId: page.ContentTypeId,
+            PageType: InferPageType(page.ContentTypeId),
+            LibraryHidden: MetadataBool(scope.Metadata, "hidden"),
+            CustomizedPageStatusRaw: page.Status,
+            SetupPath: page.SetupPath,
+            ObservationMethod: "SharePoint REST list item ID ranges",
+            WelcomePageStatus: HomePageStatus(scope, page.Url),
+            SiteUrl: MetadataString(scope.Metadata, "siteUrl") ?? scope.WebUrl?.GetLeftPart(UriPartial.Authority),
+            WebUrl: scope.WebUrl?.AbsoluteUri);
+
+    /// <summary>The key of a folder among the results of a read by item ID ranges: its path, without a trailing '/'.</summary>
+    private static string FolderKey(string path) => NormalizeServerRelativePath(path)?.TrimEnd('/') ?? string.Empty;
+
+    /// <summary>Quotes a decoded server-relative path as the @u parameter of a REST request, as folder requests do.</summary>
+    private static string PathParameter(string path)
+    {
+        string decoded = (path ?? string.Empty).Replace('\\', '/').Replace("'", "''", StringComparison.Ordinal);
+        return "'" + WebUtility.UrlEncode(decoded).Replace("+", "%20", StringComparison.Ordinal) + "'";
     }
 
     /// <summary>Records reuse of completed folder evidence without inventing another network observation.</summary>
@@ -1543,7 +1958,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         AspxSurfaceApplicability applicability,
         string adapter,
         CancellationToken cancellationToken,
-        AspxSurfaceDispositionRule dispositionRule = null)
+        AspxSurfaceDispositionRule dispositionRule = null,
+        bool firstPageOnly = false,
+        int pageLimit = 0,
+        string pageLimitCode = null)
     {
         List<LivePage> pages = new List<LivePage>();
         List<JsonElement> items = new List<JsonElement>();
@@ -1557,7 +1975,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                                applicability,
                                adapter,
                                cancellationToken,
-                               dispositionRule)
+                               dispositionRule,
+                               firstPageOnly: firstPageOnly,
+                               pageLimit: pageLimit,
+                               pageLimitCode: pageLimitCode)
                            .ConfigureAwait(false))
         {
             pages.Add(page);
@@ -1571,6 +1992,11 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     /// <summary>
     /// Yields each response before requesting another. Only counts, receipts and request evidence survive
     /// consumption; cancellation or early disposal records incomplete coverage, never a successful cache entry.
+    /// A read whose answer is its first page (<paramref name="firstPageOnly"/>: one row of an ordered request) does not
+    /// follow the next page SharePoint offers after it: SharePoint offers one whenever more rows exist, even for
+    /// <c>$top=1</c>, and following it reads the collection row by row. A read with a <paramref name="pageLimit"/>
+    /// sends at most that many requests; a page offered after the last is not asked for, and the read is cut short
+    /// with <paramref name="pageLimitCode"/>.
     /// </summary>
     private async IAsyncEnumerable<LivePage> ReadCollectionPagesAsync(
         string scopeKey,
@@ -1583,7 +2009,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         string adapter,
         [EnumeratorCancellation] CancellationToken cancellationToken,
         AspxSurfaceDispositionRule dispositionRule = null,
-        bool filePaging = false)
+        bool filePaging = false,
+        bool firstPageOnly = false,
+        int pageLimit = 0,
+        string pageLimitCode = null)
     {
         ISharePointAspxRestClient client = await clientFactory
             .GetAsync(WebUrlFromEndpoint(initialEndpoint), cancellationToken)
@@ -1599,6 +2028,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         bool missingFileIdentity = false;
         bool dispositionApplies = false;
         bool recorded = false;
+        bool limitReached = false;
         DiscoveryTerminalOutcome providerOutcome = DiscoveryTerminalOutcome.Truncated;
         try
         {
@@ -1635,6 +2065,13 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 }
 
                 string nextLink = page.NextLink;
+                if (firstPageOnly && !string.IsNullOrWhiteSpace(nextLink))
+                {
+                    // The answer is in this page; the next page SharePoint offers is no part of it.
+                    nextLink = null;
+                    evidenceRefs.Add("next-page-not-followed;first-page-only");
+                }
+
                 bool terminal = string.IsNullOrWhiteSpace(nextLink) ||
                                 page.Outcome != DiscoveryTerminalOutcome.Complete;
                 Uri nextUri = terminal ? null : ResolveNext(initialEndpoint, nextLink);
@@ -1685,6 +2122,13 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     ReferenceCollector.AddGap(surfaceId + ":pagination_token_loop_or_loss");
                     next = null;
                 }
+                else if (pageLimit > 0 && ordinal + 1 >= pageLimit)
+                {
+                    // The read sent the most requests it may: the page SharePoint offers next is left, and said.
+                    providerOutcome = DiscoveryTerminalOutcome.Truncated;
+                    limitReached = true;
+                    next = null;
+                }
                 else
                 {
                     requestToken = nextLink;
@@ -1711,6 +2155,20 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         LiveCollectionEvidence RecordCompletion()
         {
             AspxPaginationValidation validation = AspxPaginationContract.Validate(receipts, providerOutcome);
+            if (limitReached)
+            {
+                // The chain stops at a page that offered another: its outstanding token is the evidence, the limit
+                // the reason.
+                validation = validation with
+                {
+                    Outcome = DiscoveryTerminalOutcome.Truncated,
+                    GapCodes = validation.GapCodes.Append(pageLimitCode ?? "pagination_request_limit")
+                        .Distinct(StringComparer.Ordinal)
+                        .OrderBy(code => code, StringComparer.Ordinal)
+                        .ToArray(),
+                };
+            }
+
             if (providerOutcome == DiscoveryTerminalOutcome.Cancelled)
             {
                 validation = validation with { Outcome = DiscoveryTerminalOutcome.Cancelled };
@@ -2221,4 +2679,82 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         AspxPaginationValidation Validation,
         AspxSurfaceDispositionRule AppliedDispositionRule,
         AspxSurfaceDenominatorRow Surface);
+
+    /// <summary>
+    /// The read of a list by item ID ranges: how it ended, its first request, what it asked for, the chain of its
+    /// requests, and the pages and folders it found by their parent folder.
+    /// </summary>
+    private sealed record ItemRanges(
+        DiscoveryTerminalOutcome Outcome,
+        string GapCode,
+        Uri Endpoint,
+        string Select,
+        string Filter,
+        string ChainHash,
+        IReadOnlyList<string> EvidenceRefs,
+        ILookup<string, RangePage> Pages,
+        ILookup<string, RangeFolder> Folders);
+
+    /// <summary>A page found by item ID ranges, with the request that found it and what its own read added.</summary>
+    private sealed record RangePage(
+        int? ItemId,
+        string UniqueId,
+        string Name,
+        string Url,
+        string Folder,
+        string ContentTypeId,
+        string Status,
+        string Length,
+        string SetupPath,
+        bool PropertiesRead,
+        Uri Endpoint,
+        string Select,
+        string Filter)
+    {
+        internal static RangePage From(
+            JsonElement item,
+            Uri endpoint,
+            string select,
+            string filter,
+            string status,
+            string length)
+        {
+            string url = NormalizeServerRelativePath(PropertyString(item, "FileRef"));
+            return new RangePage(
+                PropertyInt(item, "Id"),
+                PropertyString(item, "UniqueId"),
+                PropertyString(item, "FileLeafRef") ?? url?[(url.LastIndexOf('/') + 1)..],
+                url,
+                PropertyString(item, "FileDirRef") ?? ParentPath(url),
+                PropertyString(item, "ContentTypeId"),
+                status,
+                length,
+                null,
+                false,
+                endpoint,
+                select,
+                filter);
+        }
+    }
+
+    /// <summary>A folder found by item ID ranges.</summary>
+    private sealed record RangeFolder(string UniqueId, string Name, string Url, string Parent)
+    {
+        internal static RangeFolder From(JsonElement item)
+        {
+            string url = NormalizeServerRelativePath(PropertyString(item, "FileRef"))?.TrimEnd('/');
+            return new RangeFolder(
+                PropertyString(item, "UniqueId"),
+                PropertyString(item, "FileLeafRef") ?? url?[(url.LastIndexOf('/') + 1)..],
+                url,
+                PropertyString(item, "FileDirRef") ?? ParentPath(url));
+        }
+    }
+
+    /// <summary>The path of the folder that holds a server-relative path, or null.</summary>
+    private static string ParentPath(string path)
+    {
+        int slash = path?.TrimEnd('/').LastIndexOf('/') ?? -1;
+        return slash > 0 ? path[..slash] : null;
+    }
 }
