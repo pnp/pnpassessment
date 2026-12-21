@@ -83,6 +83,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     // threshold is read once that way, and every other folder of it is served from that read.
     private readonly Dictionary<Guid, ItemRanges> itemRanges = new();
 
+    // Why each list was read by item ID ranges, for the log line of that read: the listing the threshold refused, or
+    // the listing that ended without a known result.
+    private readonly Dictionary<Guid, string> rangesCauses = new();
+
     // Set once the lists of the web were read completely: only then does a folder that matches no list root belong to
     // no list. Until then a library folder can look ownerless, and its files keep the list item expand.
     private bool listRootsComplete;
@@ -281,6 +285,13 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                         "PhysicalListsAuthorityFallback",
                         cancellationToken)
                     .ConfigureAwait(false);
+                Serilog.Log.Information(
+                    "[Discovery] lists of {Web} read again without their content types after the first read ended " +
+                    "{First}: {Outcome}, {Lists} lists",
+                    parent.WebUrl,
+                    listOutcome,
+                    physicalLists.Validation.Outcome,
+                    physicalLists.Items.Count);
                 listItems = listItems.Concat(physicalLists.Items)
                     .GroupBy(
                         item => PropertyGuid(item, "Id")?.ToString("D") ??
@@ -568,6 +579,8 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
 
         bool outsideAnyList = scope.ListId == null && listRootsComplete;
         bool readRanges = false;
+        // How the first listing ended, for the log line of the second listing.
+        string firstEnded = null;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             const string physicalSelect = "UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,Length";
@@ -654,8 +667,15 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 // and the ranges do not depend on a paging token.
                 readRanges = retryPhysical && rangesList != null &&
                              (IsListViewThreshold(page.Page) || outcome == DiscoveryTerminalOutcome.Unknown);
+                if (readRanges)
+                    rangesCauses.TryAdd(
+                        rangesList.Value,
+                        IsListViewThreshold(page.Page)
+                            ? "the list view threshold refused the listing of the files of " + scope.FolderUrl
+                            : "the listing of the files of " + scope.FolderUrl + " ended without a known result");
                 if (retryPhysical)
                 {
+                    firstEnded = outcome + (batch.GapCode == null ? "" : " (" + batch.GapCode + ")");
                     // Finish the enriched evidence chain, but do not stop the consumer before fallback. The folder is
                     // read again, so the scope takes its gap from that read; this listing keeps its own on its surface.
                     batch = batch with { IsTerminal = false, GapCode = null, GapDetail = null };
@@ -679,6 +699,15 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 {
                     completedFileCollections[key] = page.Completion.Surface;
                 }
+
+                if (attempt != 0 && batch.IsTerminal)
+                    Serilog.Log.Information(
+                        "[Discovery] folder {Folder} of {Web} listed again without its list item fields and " +
+                        "properties after the first listing ended {First}: {Outcome}",
+                        scope.FolderUrl,
+                        scope.WebUrl,
+                        firstEnded,
+                        batch.TerminalOutcome);
 
                 yield return batch;
             }
@@ -1450,6 +1479,9 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         {
             // SharePoint refused the subfolders of a folder above the list view threshold: its list is read by item ID
             // ranges, and the subfolders come from that read.
+            rangesCauses.TryAdd(
+                rangesList.Value,
+                "the list view threshold refused the listing of the subfolders of " + scope.FolderUrl);
             return await FoldersFromRangesAsync(scope, rangesList.Value, key, cancellationToken).ConfigureAwait(false);
         }
 
@@ -1772,10 +1804,11 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 .ToLookup(folder => FolderKey(folder.Parent), StringComparer.OrdinalIgnoreCase));
         itemRanges[listId] = result;
         Serilog.Log.Information(
-            "[Discovery] list {List} of {Web} read by item ID ranges after the list view threshold: {Pages} pages, " +
+            "[Discovery] list {List} of {Web} read by item ID ranges after {Cause}: {Pages} pages, " +
             "{Folders} folders, {Requests} requests, {Outcome}",
             listId,
             scope.WebUrl,
+            rangesCauses.GetValueOrDefault(listId) ?? "the list view threshold refused a listing",
             pages.Count,
             folders.Count,
             requests,

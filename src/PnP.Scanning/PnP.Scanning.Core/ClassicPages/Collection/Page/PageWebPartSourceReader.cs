@@ -231,6 +231,20 @@ internal static class PageWebPartSourceReader
                     propertiesState);
             })
             .ToArray();
+        if (partsWithoutProperties)
+        {
+            // One line for this fallback: what was tried and how it ended.
+            ClassicPageWebPartSource[] unread = output.Where(part => part.PropertiesState != null).ToArray();
+            Serilog.Log.Information(
+                "[WebParts] page {Page}: SharePoint refused the read of its web parts with their properties, so each " +
+                "of its {Parts} web part(s) was read on its own: {Unread} without its properties ({Titles}), the " +
+                "page is assessed with the others",
+                pageUrl,
+                output.Length,
+                unread.Length,
+                unread.Length == 0 ? "none" : string.Join(", ", unread.Select(part => "'" + part.Title + "'")));
+        }
+
         return (properties, output);
     }
 

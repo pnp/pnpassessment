@@ -91,6 +91,19 @@ The refused listing and its refused `Pagination` rows are `Recovered`, as descri
 
 The read sends at most 1,000 requests for one list, which covers about 2,500,000 item IDs of a library. A range that SharePoint answers in more than one page is read to its last page, and every page counts toward the 1,000 as it is sent. A list that needs more is read up to that point. The read and the folders that took their contents from it are then `Partial`, with the gap code `item_ranges_request_limit`, and they count as incomplete locations. The log records each such read in a line that starts with `[Discovery]`.
 
+## The log of each fallback
+
+When a read of discovery does not end as it was first sent, the assessment tries another way. The log of the assessment (`log_<assessment id>.txt` in the sub folder of the assessment, see [the status of an assessment](../using-the-assessment-tool/assess-operations.md#im-scanning-a-huge-number-of-site-collections-and-the-assessment-seems-to-be-stuck-what-should-i-do)) records each such fallback in one line that says what was tried and how it ended:
+
+Line starts with | Written when
+-----------------|-------------
+`[Throttling]` | SharePoint throttled a listing request: the request waits, or is given up after its last attempt (see [Listing under throttling](#listing-under-throttling)).
+`[Retry]` | A timeout or a gateway timeout ended a listing request, which is sent again.
+`[Discovery] lists of` | The read of a web's lists with their content types did not complete, so the lists were read again without them. The line gives how each read ended and how many lists the second one returned.
+`[Discovery] folder` | The first listing of a folder's files did not complete, so the folder was listed again without the list item fields and properties (see [Listings the second listing recovered](#listings-the-second-listing-recovered)). The line gives how each listing ended.
+`[Discovery] list` | A list was read by item ID ranges (see [Lists above the list view threshold](#lists-above-the-list-view-threshold)). The line names the listing that led to it, refused by the list view threshold or ended without a known result, and gives the pages, folders and requests of the read and how it ended.
+`[WebParts]` | SharePoint refused the read of a page's web parts with their properties, so each web part was read on its own. The line names the page and the web parts read without their properties; the page is assessed with the others.
+
 ## Columns
 
 The following columns are included:
