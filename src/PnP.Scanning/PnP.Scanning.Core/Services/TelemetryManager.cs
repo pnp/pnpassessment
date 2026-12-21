@@ -261,11 +261,28 @@ namespace PnP.Scanning.Core.Services
             }
         }
 
+        /// <summary>
+        /// Populates the Classic counts, and the counts of the assessment's page analysis when it has one
+        /// (<see cref="PageDependencies.Export.PageDependencyTelemetry"/>).
+        /// </summary>
         private async Task PopulateClassicMetricsAsync(Guid scanId, Dictionary<string, double> metric)
         {
             using (var dbContext = await StorageManager.GetScanContextForDataExportAsync(scanId))
             {
                 BuildClassicMetrics(dbContext, metric);
+                try
+                {
+                    await PageDependencies.Export.PageDependencyTelemetry.AddMetricsAsync(
+                        dbContext,
+                        scanId,
+                        metric,
+                        CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    // The event is sent with the Classic counts; only the page analysis counts are left out.
+                    Log.Warning(ex, "Could not count the page analysis for telemetry");
+                }
             }
         }
 
@@ -1409,7 +1426,7 @@ namespace PnP.Scanning.Core.Services
 
         /// <summary>
         /// Names the stored settings that stay on the machine: the two inventory declarations the tool writes
-        /// itself and the site template patterns the operator typed.
+        /// itself, the site template patterns the operator typed and the path of the page list file.
         /// </summary>
         private static readonly HashSet<string> SettingsNotSent = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -1418,6 +1435,7 @@ namespace PnP.Scanning.Core.Services
             Constants.StartExcludeSiteTemplates,
             "ClassicMaterializedRunId",
             "ClassicMaterializedReportDigest",
+            PageDependencies.Collection.PageAnalysisModule.PagesFileProperty,
         };
 
         /// <summary>

@@ -186,6 +186,19 @@ namespace PnP.Scanning.Core.Services
             }
         }
 
+        /// <summary>
+        /// The stored settings of an assessment that properties.csv holds: every setting but the tool's own pipeline
+        /// keys and the path of the page list file, which stays on the machine that ran the assessment. The path is
+        /// still stored, for a restart.
+        /// </summary>
+        internal static IQueryable<Property> ExportedProperties(ScanContext dbContext, Guid scanId) =>
+            dbContext.Properties.AsNoTracking()
+                .Where(p => p.ScanId == scanId &&
+                            p.Name != "ClassicMaterializedRunId" &&
+                            p.Name != "ClassicMaterializedReportDigest" &&
+                            p.Name != PageDependencies.Collection.PageAnalysisModule.PagesFileProperty &&
+                            !p.Name.StartsWith("PipelineCollectionOptions:"));
+
         internal async Task<string> ExportReportDataAsync(
             Guid scanId,
             string exportPath = null,
@@ -228,13 +241,7 @@ namespace PnP.Scanning.Core.Services
                     {
                         using (var csv = new CsvWriter(writer, config))
                         {
-                            await csv.WriteRecordsAsync(
-                                dbContext.Properties.AsNoTracking()
-                                    .Where(p => p.ScanId == scanId &&
-                                                p.Name != "ClassicMaterializedRunId" &&
-                                                p.Name != "ClassicMaterializedReportDigest" &&
-                                                !p.Name.StartsWith("PipelineCollectionOptions:"))
-                                    .AsAsyncEnumerable());
+                            await csv.WriteRecordsAsync(ExportedProperties(dbContext, scanId).AsAsyncEnumerable());
                         }
                     }
 
@@ -698,6 +705,16 @@ namespace PnP.Scanning.Core.Services
                     dbContext,
                     scanId,
                     default);
+
+            // The Page dependencies tables: every Classic report writes them, with their headers only when the
+            // assessment has no page analysis, so the shared template always finds them. Their rows are checked
+            // before any file is written.
+            await PnP.Scanning.Core.PageDependencies.Export.PageDependencyExport.WriteAsync(
+                dbContext,
+                scanId,
+                exportPath,
+                config,
+                default);
 
             // Physical inventory, scope coverage, references, pagination, gaps and the final verdict
             // share the assessment-owned discovery.csv report. Stream per distinct RowType in PK_ClassicPageDiscoveries

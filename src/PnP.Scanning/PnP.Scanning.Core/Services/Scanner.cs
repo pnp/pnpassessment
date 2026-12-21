@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using PnP.Scanning.Core.Authentication;
+using PnP.Scanning.Core.PageDependencies.Collection;
 using PnP.Scanning.Core.Pipeline.Orchestration;
 using Serilog;
 using System.Runtime.InteropServices;
@@ -360,6 +361,33 @@ namespace PnP.Scanning.Core.Services
             {
                 Log.Information("Starting Microsoft 365 Assessment");
                 await responseStream.WriteAsync(new StartStatus { Status = "Starting the Microsoft 365 Assessment" });
+
+                if (PageAnalysisModule.Handles(request))
+                {
+                    // Page analysis is its own run over the listed pages: collection, then analysis of the sealed snapshot.
+                    PhaseReply ticket = await pipeline.StartPipelineAsync(
+                        new StartPipelineRequest
+                        {
+                            Collection = new CollectRequest
+                            {
+                                Module = PageAnalysisModule.Key, CollectionOptions = request
+                            },
+                        },
+                        context.CancellationToken);
+                    await responseStream.WriteAsync(
+                        new StartStatus
+                        {
+                            Status = $"The listed pages are queued up for page analysis. Assessment id = {ticket.AssessmentId}. " +
+                                     $"Source snapshot = {ticket.SnapshotId}. Analysis run = {ticket.AnalysisRunId}",
+                        });
+                    if (Guid.TryParse(ticket.AssessmentId, out Guid pageAnalysisId))
+                    {
+                        await SendTelemetryAsync(telemetry =>
+                            telemetry.LogScanEventAsync(pageAnalysisId, TelemetryEvent.Start));
+                    }
+
+                    return;
+                }
 
                 if (ClassicPageModule.Handles(request))
                 {

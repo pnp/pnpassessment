@@ -205,7 +205,7 @@ internal sealed class PipelineCoordinator(
                 {
                     ScanId = assessmentId,
                     CLIMode =
-                        collector.ModuleKey == ClassicPageModule.Key
+                        IsClassic(collector.ModuleKey)
                             ? Mode.Classic.ToString()
                             : $"Pipeline:{collector.ModuleKey}",
                     StartDate = DateTime.UtcNow,
@@ -686,15 +686,17 @@ internal sealed class PipelineCoordinator(
     /// <summary>
     /// Validates completed Classic analysis and materializes its compatibility projection only when not yet materialized
     /// (preserving read-only export for finished format v1 assessments and avoiding O(tenant) rewrites on repeated exports).
+    /// A finished page analysis needs no projection: the report writes its tables from the rows it published.
     /// </summary>
     internal async Task EnsureReportReadyAsync(Guid assessmentId, CancellationToken token)
     {
         PhaseRunRow? root = await store.LatestRootAsync(assessmentId, token);
-        if (root == null || root.ModuleKey != ClassicPageModule.Key || root.Status != ScanStatus.Finished)
+        if (root == null || !IsClassic(root.ModuleKey) || root.Status != ScanStatus.Finished)
             throw new InvalidOperationException(
                 "The selected assessment has not completed Classic collection and analysis.");
         Guid runId = PipelineRunSettings.Read(root).AnalysisRunId ??
                      throw new InvalidOperationException("The selected assessment has no completed analysis run.");
+        if (root.ModuleKey == PageDependencies.Collection.PageAnalysisModule.Key) return;
         await store.EnsureClassicReportReadyAsync(assessmentId, runId, token);
     }
 
@@ -719,7 +721,7 @@ internal sealed class PipelineCoordinator(
                 new ListScanResponse
                 {
                     Id = run.AssessmentId.ToString(),
-                    Mode = run.ModuleKey == ClassicPageModule.Key ? Mode.Classic.ToString() : run.ModuleKey,
+                    Mode = IsClassic(run.ModuleKey) ? Mode.Classic.ToString() : run.ModuleKey,
                     Status = run.Status.ToString(),
                     ExecutionPath = "pipeline",
                     Phase = run.CurrentPhase.ToString(),
@@ -745,6 +747,12 @@ internal sealed class PipelineCoordinator(
 
         return reply;
     }
+
+    /// <summary>
+    /// Tells whether a module's runs are Classic assessments, stored and listed as Classic.
+    /// </summary>
+    private static bool IsClassic(string moduleKey) =>
+        moduleKey == ClassicPageModule.Key || moduleKey == PageDependencies.Collection.PageAnalysisModule.Key;
 
     /// <summary>
     /// Names a root run's stage and countable progress: the live step while it executes, otherwise its persisted phase.

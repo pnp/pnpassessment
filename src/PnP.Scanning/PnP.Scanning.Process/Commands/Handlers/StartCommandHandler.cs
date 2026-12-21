@@ -4,6 +4,7 @@ using PnP.Core.Services;
 using PnP.Scanning.Core;
 using PnP.Scanning.Core.Authentication;
 using PnP.Scanning.Core.Discovery.Aspx;
+using PnP.Scanning.Core.PageDependencies.Collection;
 using PnP.Scanning.Core.Scanners;
 using PnP.Scanning.Core.Services;
 using PnP.Scanning.Process.Services;
@@ -24,6 +25,35 @@ namespace PnP.Scanning.Process.Commands
                 "Web-template patterns to exclude (comma-separated). Replaces defaults SPSPERS#*,APP#*; sole none clears them.";
 
             internal const string PagesComponentRequired = "ASPX scope options require the Pages component.";
+        }
+
+        private static class PageAnalysisOptionText
+        {
+            private const string PagesFile = "--" + PageAnalysisModule.PagesFileProperty;
+            private const string PageAnalysis = "--" + Constants.StartClassicInclude + " " + PageAnalysisModule.Component;
+
+            internal const string PagesFileHelp =
+                "Preview. File with the classic pages to analyze for the Page dependencies (preview) tab: one page URL " +
+                "per line, at most 100. Requires " + PageAnalysis + ".";
+
+            internal const string ClassicIncludeHelp =
+                "Included classic scan components. " + PageAnalysisModule.Component + " (preview) analyzes the pages in " +
+                PagesFile + " and runs alone.";
+
+            internal const string PageAnalysisNeedsPagesFile = PageAnalysis + " requires " + PagesFile + ".";
+            internal const string PagesFileNeedsPageAnalysis = PagesFile + " can only be used with " + PageAnalysis + ".";
+
+            internal const string PageAnalysisAlone =
+                PageAnalysisModule.Component + " cannot be combined with other classic components.";
+
+            internal const string NoSites =
+                PageAnalysisModule.Component + " analyzes the pages in " + PagesFile + "; --" + Constants.StartSitesList +
+                " and --" + Constants.StartSitesFile + " cannot be used with it.";
+
+            internal const string NoPageScanOption = "--{0} cannot be used with " + PageAnalysis + ".";
+
+            internal const string ClassicModeOnly =
+                PageAnalysisModule.Component + " can only be used with --" + Constants.StartMode + " classic.";
         }
 
         private readonly ScannerManager processManager;
@@ -54,6 +84,7 @@ namespace PnP.Scanning.Process.Commands
         private Option<bool> classicHomePageOnlyOption;
         private Option<int> classicAuditLogWindowDaysOption;
         private Option<string> excludeSiteTemplatesOption;
+        private Option<FileInfo> pagesFileOption;
 
 #if DEBUG
         // Specific options for the test handler
@@ -276,7 +307,7 @@ namespace PnP.Scanning.Process.Commands
             classicIncludeOption = new(
                 name: $"--{Constants.StartClassicInclude}",
                 //getDefaultValue: () => null,
-                description: "Included classic scan components")
+                description: PageAnalysisOptionText.ClassicIncludeHelp)
             {
                 IsRequired = false, AllowMultipleArgumentsPerToken = true, Arity = ArgumentArity.ZeroOrMore
             };
@@ -328,6 +359,12 @@ namespace PnP.Scanning.Process.Commands
                 }
             });
             cmd.AddOption(excludeSiteTemplatesOption);
+
+            pagesFileOption = new(
+                name: $"--{PageAnalysisModule.PagesFileProperty}",
+                description: PageAnalysisOptionText.PagesFileHelp) { IsRequired = false };
+            pagesFileOption.ExistingOnly();
+            cmd.AddOption(pagesFileOption);
 #if DEBUG
             testNumberOfSitesOption = new(
                 name: $"--{Constants.StartTestNumberOfSites}",
@@ -445,12 +482,13 @@ namespace PnP.Scanning.Process.Commands
             // argument order.
             cmd.AddValidator(result =>
             {
-                Option[] classicOnlyOptions = new Option[]
+                Option[] pageScanOptions = new Option[]
                 {
                     classicExportWebPartPropertiesOption, classicSkipUsageInformationOption,
                     classicSkipUserInformationOption, classicHomePageOnlyOption, classicAuditLogWindowDaysOption,
                     excludeSiteTemplatesOption,
                 };
+                Option[] classicOnlyOptions = pageScanOptions.Append(pagesFileOption).ToArray();
                 System.CommandLine.Parsing.OptionResult modeResult = result.FindResultFor(modeOption);
                 if (modeResult?.Tokens.FirstOrDefault()?.Value is string modeText &&
                     !Enum.TryParse<Mode>(modeText, true, out _))
@@ -460,11 +498,26 @@ namespace PnP.Scanning.Process.Commands
                 {
                     List<ClassicComponent> selected = result.FindResultFor(classicIncludeOption)
                         ?.GetValueOrDefault<List<ClassicComponent>>();
+                    if (PageAnalysisError(result, selected, pageScanOptions) is string pageAnalysisError)
+                    {
+                        result.ErrorMessage = pageAnalysisError;
+                        return;
+                    }
+
                     bool aspxScopeOptionSupplied =
                         result.FindResultFor(excludeSiteTemplatesOption) is { IsImplicit: false };
                     if (aspxScopeOptionSupplied && selected is { Count: > 0 } &&
                         !selected.Contains(ClassicComponent.Pages))
                         result.ErrorMessage = ClassicAcquisitionOptionText.PagesComponentRequired;
+                    return;
+                }
+
+                // Page analysis is a classic component: outside Classic mode it would be left out without a word, and
+                // the assessment would read the whole tenant in the other mode.
+                if (result.FindResultFor(classicIncludeOption) is { IsImplicit: false } include &&
+                    include.GetValueOrDefault<List<ClassicComponent>>()?.Contains(ClassicComponent.PageAnalysis) == true)
+                {
+                    result.ErrorMessage = PageAnalysisOptionText.ClassicModeOnly;
                     return;
                 }
 
@@ -502,7 +555,8 @@ namespace PnP.Scanning.Process.Commands
                 classicSkipUserInformationOption,
                 classicHomePageOnlyOption,
                 classicAuditLogWindowDaysOption,
-                excludeSiteTemplatesOption
+                excludeSiteTemplatesOption,
+                pagesFileOption
 #if DEBUG
                                               , testNumberOfSitesOption
 #endif
@@ -513,6 +567,30 @@ namespace PnP.Scanning.Process.Commands
             });
 
             return cmd;
+        }
+
+        /// <summary>
+        /// Checks page analysis on the command line: PageAnalysis and --pagesfile go together, PageAnalysis runs alone,
+        /// without a sites list or sites file and without the page-scan options. Returns the error, or null.
+        /// </summary>
+        private string PageAnalysisError(
+            System.CommandLine.Parsing.CommandResult result,
+            List<ClassicComponent> selected,
+            Option[] pageScanOptions)
+        {
+            bool pageAnalysis = selected?.Contains(ClassicComponent.PageAnalysis) == true;
+            bool pagesFile = result.FindResultFor(pagesFileOption) is { IsImplicit: false };
+            if (!pageAnalysis)
+                return pagesFile ? PageAnalysisOptionText.PagesFileNeedsPageAnalysis : null;
+            if (!pagesFile)
+                return PageAnalysisOptionText.PageAnalysisNeedsPagesFile;
+            if (selected.Any(component => component != ClassicComponent.PageAnalysis))
+                return PageAnalysisOptionText.PageAnalysisAlone;
+            if (result.FindResultFor(sitesListOption) != null || result.FindResultFor(sitesFileOption) != null)
+                return PageAnalysisOptionText.NoSites;
+
+            Option supplied = pageScanOptions.FirstOrDefault(option => result.FindResultFor(option) is { IsImplicit: false });
+            return supplied == null ? null : string.Format(PageAnalysisOptionText.NoPageScanOption, supplied.Name);
         }
 
         /// <summary>Validates the supported Classic options, then sends the existing supported-component start request.</summary>
@@ -676,7 +754,7 @@ namespace PnP.Scanning.Process.Commands
                                 // (e.g. Workflow) so a default Classic run no longer pays for them.
                                 classicComponents = Enum.GetValues(typeof(ClassicComponent))
                                     .Cast<ClassicComponent>()
-                                    .Where(c => !AssessmentAvailability.IsRetired(c))
+                                    .Where(c => AssessmentAvailability.IsInDefaultSet(c))
                                     .ToList();
                             }
 
@@ -715,15 +793,23 @@ namespace PnP.Scanning.Process.Commands
                                 return;
                             }
 
-                            ClassicStartRequestBuilder.AddClassicProperties(
-                                start,
-                                classicComponents,
-                                arguments.ExportWebPartProperties,
-                                arguments.SkipUsageInformation,
-                                arguments.SkipUserInformation,
-                                arguments.HomePageOnly,
-                                arguments.AuditLogWindowDays,
-                                arguments.ExcludeSiteTemplates);
+                            if (classicComponents.Contains(ClassicComponent.PageAnalysis))
+                            {
+                                // Page analysis runs alone over its page list; the command line was checked for that.
+                                PageAnalysisModule.AddProperties(start, arguments.PagesFile.FullName);
+                            }
+                            else
+                            {
+                                ClassicStartRequestBuilder.AddClassicProperties(
+                                    start,
+                                    classicComponents,
+                                    arguments.ExportWebPartProperties,
+                                    arguments.SkipUsageInformation,
+                                    arguments.SkipUserInformation,
+                                    arguments.HomePageOnly,
+                                    arguments.AuditLogWindowDays,
+                                    arguments.ExcludeSiteTemplates);
+                            }
                         }
 
 #if DEBUG

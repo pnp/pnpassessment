@@ -32,6 +32,7 @@ namespace PnP.Scanning.Process.Commands
         private readonly Option<bool> classicHomePageOnly;
         private readonly Option<int> classicAuditLogWindowDays;
         private readonly Option<string> excludeSiteTemplates;
+        private readonly Option<FileInfo> pagesFile;
 #if DEBUG
         private readonly Option<int> testNumberOfSites;
 #endif
@@ -59,7 +60,8 @@ namespace PnP.Scanning.Process.Commands
             Option<bool> classicSkipUserInformationInput,
             Option<bool> classicHomePageOnlyInput,
             Option<int> classicAuditLogWindowDaysInput,
-            Option<string> excludeSiteTemplatesInput
+            Option<string> excludeSiteTemplatesInput,
+            Option<FileInfo> pagesFileInput
 #if DEBUG
                            , Option<int> testNumberOfSitesInput
 #endif
@@ -87,6 +89,7 @@ namespace PnP.Scanning.Process.Commands
             classicHomePageOnly = classicHomePageOnlyInput;
             classicAuditLogWindowDays = classicAuditLogWindowDaysInput;
             excludeSiteTemplates = excludeSiteTemplatesInput;
+            pagesFile = pagesFileInput;
 #if DEBUG
             testNumberOfSites = testNumberOfSitesInput;
 #endif
@@ -119,6 +122,7 @@ namespace PnP.Scanning.Process.Commands
                 HomePageOnly = bindingContext.ParseResult.GetValueForOption(classicHomePageOnly),
                 AuditLogWindowDays = bindingContext.ParseResult.GetValueForOption(classicAuditLogWindowDays),
                 ExcludeSiteTemplates = bindingContext.ParseResult.GetValueForOption(excludeSiteTemplates),
+                PagesFile = bindingContext.ParseResult.GetValueForOption(pagesFile),
 
 #if DEBUG
                 TestNumberOfSites = bindingContext.ParseResult.GetValueForOption(testNumberOfSites),

@@ -25,6 +25,14 @@
 		<ProjectReference Include="..\PnP.Scanning.Core\PnP.Scanning.Core.csproj" />
 		<ProjectReference Include="..\PnP.Scanning.Process\PnP.Scanning.Process.csproj" />
 		<None Include="..\Reports\Classic\ClassicAssessmentReport.pbit" Link="Fixtures\ClassicAssessmentReport.pbit" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\Reports\Classic\classicdependencypages.csv" Link="Fixtures\PageDependencies\classicdependencypages.csv" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\Reports\Classic\classicdependencies.csv" Link="Fixtures\PageDependencies\classicdependencies.csv" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\Reports\Classic\classicdependencyreferences.csv" Link="Fixtures\PageDependencies\classicdependencyreferences.csv" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\Reports\Classic\classicpagedependencies.csv" Link="Fixtures\PageDependencies\classicpagedependencies.csv" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\Reports\Classic\classicdependencygroups.csv" Link="Fixtures\PageDependencies\classicdependencygroups.csv" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\Reports\Classic\classicdependencyrun.csv" Link="Fixtures\PageDependencies\classicdependencyrun.csv" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\Reports\Classic\classicdependencyrules.csv" Link="Fixtures\PageDependencies\classicdependencyrules.csv" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\Reports\Classic\classicdependencyfindings.csv" Link="Fixtures\PageDependencies\classicdependencyfindings.csv" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
 
 </Project>

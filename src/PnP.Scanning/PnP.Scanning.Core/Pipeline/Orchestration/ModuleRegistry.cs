@@ -89,6 +89,16 @@ internal sealed class ModuleRegistry
     }
 
     /// <summary>
+    /// Returns a registry holding the modules of this registry and of another. A module key is registered once.
+    /// </summary>
+    public ModuleRegistry Including(ModuleRegistry other) =>
+        new(
+            collectors.Values.Concat(other.collectors.Values),
+            analyzers.Values.Concat(other.analyzers.Values),
+            currentRules.Concat(other.currentRules)
+                .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>
     /// Normalizes module keys for case-insensitive lookup without altering rule versions.
     /// </summary>
     private static string Normalize(string key) => key.ToLowerInvariant();

@@ -924,14 +924,7 @@ internal static class ClassicReportCsvProjection
 
     /// <summary>Maps exact fully qualified handler names to familiar page labels without guessing aliases or metadata types.</summary>
     internal static string? PageTypeForHandler(string? handler) =>
-        handler switch
-        {
-            "Microsoft.SharePoint.WebPartPages.WikiEditPage" => "WikiPage",
-            "Microsoft.SharePoint.WebPartPages.WebPartPage" => "WebPartPage",
-            "Microsoft.SharePoint.Publishing.TemplateRedirectionPage" => "PublishingPage",
-            "System.Web.UI.Page" => "ASPXPage",
-            _ => null,
-        };
+        global::PnP.Scanning.Core.ClassicPages.Analysis.Page.ClassicPageRules.PageTypeOfHandler(handler);
 
     /// <summary>Recognizes extension membership only, not a business classification or source-read success state.</summary>
     internal static bool IsAspx(string? name, string? path) =>
