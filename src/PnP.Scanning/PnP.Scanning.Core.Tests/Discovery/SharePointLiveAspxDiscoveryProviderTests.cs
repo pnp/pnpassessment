@@ -331,7 +331,10 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             .And.OnlyHaveUniqueItems();
     }
 
-    /// <summary>A truncated folder response retains uncertainty and is reread rather than reused as a successful census.</summary>
+    /// <summary>
+    /// A truncated folder response retains uncertainty and is reread rather than reused as a successful census. Each read
+    /// sends the first listing and, as that one was cut short, the second listing.
+    /// </summary>
     [Fact]
     public async Task Truncated_folder_collection_cannot_authorize_cache_reuse()
     {
@@ -346,7 +349,7 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         first.Last().TerminalOutcome.Should().Be(DiscoveryTerminalOutcome.Truncated);
         factory.Client.Requests.Count(uri => FolderPath(uri) == RootPath && uri.AbsolutePath.EndsWith("/Files"))
             .Should()
-            .Be(2);
+            .Be(4);
     }
 
     /// <summary>Retains files from both independently failed enriched/physical page chains and never caches that union as complete.</summary>
@@ -574,7 +577,11 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         factory.Client.Requests.Should().HaveCount(beforeReuse);
     }
 
-    /// <summary>A final minimum-size failure retains earlier file facts and every attempt but never authorizes a successful cache entry.</summary>
+    /// <summary>
+    /// A final minimum-size failure retains earlier file facts and every attempt but never authorizes a successful cache
+    /// entry. Each read sends the first listing's four requests and, as that listing was cut short, the second listing's
+    /// four.
+    /// </summary>
     [Fact]
     public async Task Minimum_size_failure_retains_facts_and_is_reread()
     {
@@ -608,7 +615,7 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             .Be(4);
         int firstRequests = factory.Client.Requests.Count;
         await ReadBatchesAsync(provider, root);
-        factory.Client.Requests.Count.Should().Be(firstRequests + 4);
+        factory.Client.Requests.Count.Should().Be(firstRequests + 8);
     }
 
     /// <summary>Completed size attempts survive cancellation even before any resolved page can enter the authority chain.</summary>

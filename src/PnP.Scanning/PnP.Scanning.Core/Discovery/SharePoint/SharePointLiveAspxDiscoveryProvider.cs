@@ -642,15 +642,23 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 DiscoveryTerminalOutcome outcome =
                     page.Completion?.Validation.Outcome ?? DiscoveryTerminalOutcome.Pending;
                 RawDiscoveryBatch batch = ToRawBatch(page, records, outcome);
+                // The second listing follows a first listing that was refused, ended without a known result (its
+                // paging token repeated or was lost, or its pages did not chain) or was cut short. A file without a real
+                // identity is a gap of its own, which a second listing does not close.
                 retryPhysical = attempt == 0 &&
-                                outcome is DiscoveryTerminalOutcome.Denied or DiscoveryTerminalOutcome.Failed;
-                // The second listing is refused by the list view threshold as the first was: the folder's list is read
-                // by item ID ranges instead.
-                readRanges = retryPhysical && rangesList != null && IsListViewThreshold(page.Page);
+                                (outcome is DiscoveryTerminalOutcome.Denied or DiscoveryTerminalOutcome.Failed ||
+                                 outcome is DiscoveryTerminalOutcome.Unknown or DiscoveryTerminalOutcome.Truncated &&
+                                 !invalidFileIdentityScopes.Contains(scope.ScopeKey));
+                // A listing of a list's folder that the list view threshold refused, or that ended without a known
+                // result, is read again by item ID ranges instead: the second listing would be refused the same way,
+                // and the ranges do not depend on a paging token.
+                readRanges = retryPhysical && rangesList != null &&
+                             (IsListViewThreshold(page.Page) || outcome == DiscoveryTerminalOutcome.Unknown);
                 if (retryPhysical)
                 {
-                    // Finish the enriched evidence chain, but do not stop the consumer before fallback.
-                    batch = batch with { IsTerminal = false };
+                    // Finish the enriched evidence chain, but do not stop the consumer before fallback. The folder is
+                    // read again, so the scope takes its gap from that read; this listing keeps its own on its surface.
+                    batch = batch with { IsTerminal = false, GapCode = null, GapDetail = null };
                 }
 
                 if (invalidFileIdentityScopes.Contains(scope.ScopeKey))

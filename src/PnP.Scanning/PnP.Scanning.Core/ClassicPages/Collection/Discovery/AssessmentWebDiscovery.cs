@@ -164,7 +164,8 @@ internal sealed class AssessmentWebDiscovery
                 IEnumerable<DiscoveryEvidence> references = collector.ReadReferenceEvidence().Select(ReferenceEvidence);
                 IEnumerable<DiscoveryEvidence> pagination = collector.ReadPaginationEvidence()
                     .Select(page => RecoverPage(PaginationEvidence(page), page, recovered));
-                IEnumerable<DiscoveryEvidence> gaps = collector.ReadGaps().Select(GapEvidence);
+                IEnumerable<DiscoveryEvidence> gaps =
+                    collector.ReadGaps().Select(gap => RecoverGap(GapEvidence(gap), gap, recovered));
                 await writer.WriteAsync(
                         surfaces.Concat(references).Concat(pagination).Concat(gaps),
                         CancellationToken.None)
@@ -428,7 +429,8 @@ internal sealed class AssessmentWebDiscovery
         foreach (AspxSurfaceDenominatorRow surface in surfaces)
         {
             if (surface.ScopeKey == null ||
-                surface.TerminalOutcome is not (DiscoveryTerminalOutcome.Failed or DiscoveryTerminalOutcome.Denied))
+                surface.TerminalOutcome is not (DiscoveryTerminalOutcome.Failed or DiscoveryTerminalOutcome.Denied
+                    or DiscoveryTerminalOutcome.Unknown or DiscoveryTerminalOutcome.Truncated))
                 continue;
             bool files = PnP.Scanning.Core.Services.IncompleteListingRules.IsFirstFileListing(surface.RequiredAdapter) ||
                          surface.RequiredAdapter == PnP.Scanning.Core.Services.IncompleteListingRules.SecondFileListing;
@@ -457,21 +459,40 @@ internal sealed class AssessmentWebDiscovery
                               as JsonObject ?? new JsonObject();
         evidence["recoveredByRecordKey"] = recovery.RecordKey;
         row.EvidenceJson = evidence.ToJsonString(EvidenceJsonOptions);
-        string ended = surface.TerminalOutcome == DiscoveryTerminalOutcome.Denied ? "was denied" : "failed";
+        string ended = surface.TerminalOutcome switch
+        {
+            DiscoveryTerminalOutcome.Denied => "was denied",
+            DiscoveryTerminalOutcome.Unknown => "ended without a known result",
+            DiscoveryTerminalOutcome.Truncated => "was cut short",
+            _ => "failed",
+        };
         AddError(
             row,
             surface.RequiredAdapter,
             RecoveredCode,
             recovery.ByItemRanges
-                ? "This listing of the folder " + ended + " (the list view threshold refuses a listing of a folder or " +
-                  "list above 5,000 items). Its list was then read by item ID ranges, which the threshold does not " +
-                  "refuse (" + recovery.RecordKey + "): every page and folder of the folder that is a list item was " +
-                  "found there. Files that are no list items, such as a list's views and forms, are read by requests " +
-                  "of their own."
+                ? "This listing of the folder " + ended + ". Its list was then read by item ID ranges (" +
+                  recovery.RecordKey + "), which neither the list view threshold nor a paging token can stop: every " +
+                  "page and folder of the folder that is a list item was found there. Files that are no list items, " +
+                  "such as a list's views and forms, are read by requests of their own."
                 : "The first listing of this folder " + ended + "; the second listing of the folder (" +
                   recovery.RecordKey + ") completed, so its files were read. That listing does not read the property " +
                   "bag, so the setup path of a file served from a template is unknown (" +
                   SetupPathEvidence.NotReadCode + ").");
+    }
+
+    /// <summary>
+    /// Writes the gap a recovered listing left (its paging token repeated or was lost, its pages did not chain) as
+    /// Recovered: another read of the folder completed, so nothing is missing behind it. Its code stays.
+    /// </summary>
+    private static DiscoveryEvidence RecoverGap(
+        DiscoveryEvidence row,
+        string gap,
+        IReadOnlyDictionary<string, Recovery> recovered)
+    {
+        if (gap != null && recovered.Keys.Any(surfaceId => gap.StartsWith(surfaceId + ":", StringComparison.Ordinal)))
+            row.DiscoveryStatus = RecoveredStatus;
+        return row;
     }
 
     /// <summary>Writes a failed or denied page of a recovered first file listing as Recovered; its error code stays.</summary>
