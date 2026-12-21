@@ -412,7 +412,11 @@ public sealed class ClassicContentModelTests
             CollectionJson.Convert<PhysicalFileFacts>(
                 publication.Files.Single(file => file.FileUniqueId == customFileId)));
         Assert.Equal("Unknown", customAnalysis.Classification?.Experience);
+        Assert.Equal("Excluded", customAnalysis.Classification?.ImpactStatus);
+        Assert.Null(customAnalysis.Classification?.ImpactedBy);
         Assert.Equal("UnmappedHandler", customAnalysis.Classification?.Reason);
+        SPFile storedCustom = publication.Files.Single(file => file.FileUniqueId == customFileId);
+        Assert.Equal("Contoso.Custom.Page", new AspxCsvRow(storedCustom).PageHandler);
 
         using ScanContext db = data.Store.CreateContext(execution.AssessmentId);
         AnalysisResultRow inventoryResult = (await db.AnalysisResults.ToListAsync()).Single(row =>

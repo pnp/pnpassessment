@@ -129,7 +129,8 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             // listing the second listing recovered and a refusal a reviewed rule expects are no gap.
             bool incomplete = CoverageGapRules.AnyGap(input.Evidence);
             // A page whose source or list role could not be determined leaves the files of the web not all assessed
-            // too. Parsed unmapped handlers stay Experience = Unknown in aspx.csv without marking the web unassessed.
+            // too. Parsed unmapped handlers keep PageHandler in aspx.csv (internal Experience = Unknown,
+            // ImpactStatus = Excluded) without marking the web unassessed.
             UnclassifiedPages.Entry[] unclassified = files
                 .Where(file => UnclassifiedPages.IsUnclassified(file.Classification))
                 .Select(file =>

@@ -131,8 +131,9 @@ public class UnclassifiedPagesTests
     }
 
     /// <summary>
-    /// A parsed custom/unmapped handler keeps Experience = Unknown and Reason = UnmappedHandler in aspx.csv while
-    /// IsUnclassified returns false so it neither warns on report nor marks its web unassessed.
+    /// A parsed custom/unmapped handler keeps Experience = Unknown and sets ImpactStatus = Excluded (ImpactedBy = null,
+    /// Reason = UnmappedHandler) while IsUnclassified returns false so it neither warns on report nor marks its web
+    /// unassessed. Genuine missing-evidence reasons remain ImpactStatus = Unknown and IsUnclassified = true.
     /// </summary>
     [Fact]
     public void Parsed_unmapped_handler_keeps_unknown_experience_without_warning_or_unassessed_issue()
@@ -145,10 +146,13 @@ public class UnclassifiedPagesTests
             catalog: false);
 
         Assert.Equal("Unknown", classification.Experience);
+        Assert.Equal("Excluded", classification.ImpactStatus);
+        Assert.Null(classification.ImpactedBy);
         Assert.Equal("UnmappedHandler", classification.Reason);
         Assert.False(UnclassifiedPages.IsUnclassified(classification));
 
         AspxPageClassification missingSource = AspxPageClassifier.Classify(null, 101, false, false, false);
+        Assert.Equal("Unknown", missingSource.ImpactStatus);
         Assert.Equal("HandlerUnavailable", missingSource.Reason);
         Assert.True(UnclassifiedPages.IsUnclassified(missingSource));
 
@@ -158,6 +162,7 @@ public class UnclassifiedPagesTests
             listView: null,
             listForm: null,
             catalog: null);
+        Assert.Equal("Unknown", missingRole.ImpactStatus);
         Assert.Equal("RoleEvidenceIncomplete", missingRole.Reason);
         Assert.True(UnclassifiedPages.IsUnclassified(missingRole));
     }

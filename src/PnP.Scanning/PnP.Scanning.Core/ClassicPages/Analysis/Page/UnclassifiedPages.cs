@@ -6,13 +6,14 @@ using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 namespace PnP.Scanning.Core.ClassicPages.Analysis.Page;
 
 /// <summary>
-/// Words the pages the classifier cannot place because required evidence is missing or unparseable: an .aspx file whose
-/// page source was not read or could not be parsed (<c>HandlerUnavailable</c>), or whose list role (list view, list
-/// form, catalog file) was not read (<c>RoleEvidenceIncomplete</c>). Such a page has the experience Unknown, the report
-/// cannot say whether the retirement of classic pages affects it, and the analysis of its web's files is Unknown, so
-/// the web counts as an item not assessed. A page that declares a parsed handler outside the known classic/modern list
-/// (<c>UnmappedHandler</c>) is retained in aspx.csv with experience Unknown and does not warn or mark its web
-/// unassessed.
+/// Words the pages whose retirement impact could not be determined because required evidence is missing or unparseable:
+/// an .aspx file whose page source was not read or could not be parsed (<c>HandlerUnavailable</c>), or whose list role
+/// (list view, list form, catalog file) was not read (<c>RoleEvidenceIncomplete</c>). Such a page has
+/// <c>ImpactStatus = Unknown</c> and <c>Experience = Unknown</c>, so the report cannot say whether the retirement of
+/// classic pages affects it and the analysis of its web's files is Unknown (counting as an item not assessed). A page
+/// declaring a parsed handler outside the known classic/modern list (<c>UnmappedHandler</c>) keeps its parsed
+/// <c>PageHandler</c> in aspx.csv with internal classification <c>Experience = Unknown</c> and
+/// <c>ImpactStatus = Excluded</c>, and does not warn or mark its web unassessed.
 /// </summary>
 internal static class UnclassifiedPages
 {
@@ -23,13 +24,12 @@ internal static class UnclassifiedPages
     internal sealed record Entry(string? Url, string Reason, string? Handler, string? SourceReadState = null);
 
     /// <summary>
-    /// Whether the classifier could not place the file due to missing or unparseable evidence. Parsed custom/unmapped
-    /// handlers (<c>UnmappedHandler</c>) remain <c>Experience = Unknown</c> in aspx.csv without warning or marking the
-    /// web unassessed.
+    /// Whether the classifier could not determine retirement impact due to missing or unparseable evidence
+    /// (<c>ImpactStatus == "Unknown"</c>). Parsed custom/unmapped handlers (<c>UnmappedHandler</c>) resolve to
+    /// <c>Experience = Unknown</c>, <c>ImpactStatus = Excluded</c> without warning or marking the web unassessed.
     /// </summary>
     internal static bool IsUnclassified(AspxPageClassification? classification) =>
-        classification?.Experience == "Unknown" &&
-        !string.Equals(classification.Reason, "UnmappedHandler", StringComparison.Ordinal);
+        classification?.ImpactStatus == "Unknown";
 
     /// <summary>
     /// The page class a file declares, from its stored ASPX evidence: parsed from its source when the source bytes are
