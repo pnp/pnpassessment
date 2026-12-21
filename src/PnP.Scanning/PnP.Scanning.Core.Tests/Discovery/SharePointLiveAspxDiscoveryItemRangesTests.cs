@@ -659,6 +659,70 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             .NotContain(row => row.DiscoveryStatus == AssessmentWebDiscovery.RecoveredStatus);
     }
 
+    /// <summary>
+    /// R5 #1: When a normally readable library root caches OldFolder and OldFolder triggers range recovery after being
+    /// renamed to NewFolder, range reconciliation detects the concurrent rename (changed_during_scan) rather than
+    /// returning a false-complete Empty/Recovered surface.
+    /// </summary>
+    [Fact]
+    public async Task Renamed_threshold_triggering_subfolder_is_not_falsely_recovered_as_empty()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.Folders[RootPath] = new[] { FolderRow(RootPath + "/OldFolder") };
+        factory.Client.LargeFolders.Add(RootPath + "/OldFolder");
+        // Range read sees the renamed folder NewFolder and its page, while OldFolder no longer exists.
+        factory.Client.Items.Add(ItemRow(1, RootPath + "/NewFolder", folder: true));
+        factory.Client.Items.Add(ItemRow(2, RootPath + "/NewFolder/report.aspx"));
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(provider);
+
+        BuildTestSummary(rows).DiscoveryStatus.Should().Be("Unknown");
+        counted.Locations.Should().BeGreaterThan(0);
+        rows.Should().Contain(row => row.RowType == "Gap" &&
+                                     (row.ErrorCodes ?? string.Empty).Contains(DiscoveryGapCodes.ChangedDuringScan, StringComparison.Ordinal));
+        rows.Where(row => row.ObservationMethod == "DocumentLibraryFilesAuthority" && row.ScopeType == "Surface")
+            .Should()
+            .NotContain(row => row.DiscoveryStatus == AssessmentWebDiscovery.RecoveredStatus);
+    }
+
+    /// <summary>
+    /// R5 #2: Range property-bag follow-ups include and verify File.UniqueId before merging customization status, length
+    /// and setup path so a replacement file at the same URL cannot attach its metadata to the originally discovered page.
+    /// </summary>
+    [Fact]
+    public async Task Range_property_bag_followup_rejects_mismatched_file_unique_id()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.LargeFolders.Add(RootPath);
+        factory.Client.Items.Add(ItemRow(4, RootPath + "/ghosted.aspx", status: 1));
+        // Details request returns a DIFFERENT UniqueId (file replaced at same URL) with huge length & different setup path.
+        factory.Client.FileDetails[RootPath + "/ghosted.aspx"] = JsonSerializer.SerializeToElement(
+            new
+            {
+                UniqueId = Guid.Parse("eeeeeeee-ffff-ffff-ffff-ffffffffffff"),
+                CustomizedPageStatus = 2,
+                Length = "99999999",
+                Properties = new Dictionary<string, string> { ["vti_x005f_setuppath"] = @"SiteTemplates\WRONG\replaced.aspx" },
+            });
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, files, counted) = await RunDiscoveryEngineAsync(provider);
+
+        ClassicPageDiscovery page = rows.Single(row => row.RowType == "Page" && row.Url == RootPath + "/ghosted.aspx");
+        page.SetupPath.Should().BeNull();
+        page.CustomizedPageStatus.Should().Be("Uncustomized");
+        (page.ErrorCodes ?? string.Empty).Should().Contain(SetupPathEvidence.NotReadCode);
+        SPFile storedFile = files.Single(file => file.ServerRelativeUrl == RootPath + "/ghosted.aspx");
+        storedFile.Length.Should().Be(10);
+        BuildTestSummary(rows).DiscoveryStatus.Should().Be("Unknown");
+        counted.Locations.Should().BeGreaterThan(0);
+        rows.Should().Contain(row => row.RowType == "Gap" &&
+                                     (row.ErrorCodes ?? string.Empty).Contains(DiscoveryGapCodes.ChangedDuringScan, StringComparison.Ordinal));
+    }
+
     /// <summary>Builds a Summary row from RunDiscoveryEngineAsync rows with a SiteSelection root scope.</summary>
     private static DiscoveryEvidence BuildTestSummary(IReadOnlyList<ClassicPageDiscovery> rows)
     {
@@ -704,6 +768,7 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             factory.Client.FileDetails[RootPath + "/ghosted.aspx"] = JsonSerializer.SerializeToElement(
                 new
                 {
+                    UniqueId = Guid.Parse("dddddddd-0000-0000-0000-000000000004"),
                     CustomizedPageStatus = 1,
                     Length = "12",
                     Properties = new Dictionary<string, string> { ["vti_x005f_setuppath"] = @"SiteTemplates\STS\default.aspx" },

@@ -55,7 +55,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
 
     private const string RangeFoldersSelect = "Id,FileRef,FileDirRef,FileLeafRef,UniqueId";
     private const string RangeItemsSelect = "Id,FileRef,FileDirRef,FileLeafRef,FSObjType,UniqueId,ContentTypeId";
-    private const string PageDetailsSelect = "CustomizedPageStatus,Length,Properties";
+    private const string PageDetailsSelect = "UniqueId,CustomizedPageStatus,Length,Properties";
     private readonly SharePointLiveAspxDiscoveryOptions options;
     private readonly ISharePointAspxRestClientFactory clientFactory;
     private readonly SharePointListMetadataSnapshot sharedLists;
@@ -1598,6 +1598,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         CancellationToken cancellationToken)
     {
         ItemRanges ranges = await ReadItemRangesAsync(scope, listId, cancellationToken).ConfigureAwait(false);
+        bool folderConflict = HasFolderRangeIdentityConflict(scope, ranges);
         RawDiscoveryRecord[] candidates = ranges.Pages[FolderKey(scope.FolderUrl)]
             .Select(page => RangeRecord(scope, page))
             .ToArray();
@@ -1607,14 +1608,19 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             "item-ranges-files:" + scope.ScopeKey);
         bool missingIdentity = invalidFileIdentityScopes.Contains(scope.ScopeKey);
         int found = candidates.Count(record => Guid.TryParse(record.FileUniqueId, out Guid id) && id != Guid.Empty);
+        string overrideGap = missingIdentity
+            ? MissingFileIdentity
+            : folderConflict
+                ? DiscoveryGapCodes.ChangedDuringScan
+                : null;
         AspxSurfaceDenominatorRow surface = RangesSurface(
             scope,
             "item-ranges-files:",
             ranges,
             found,
             PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesFiles,
-            missingIdentity);
-        if (!missingIdentity && IsComplete(surface.TerminalOutcome)) completedFileCollections[key] = surface;
+            overrideGap);
+        if (overrideGap == null && IsComplete(surface.TerminalOutcome)) completedFileCollections[key] = surface;
         return new RawDiscoveryBatch(
             0,
             DiscoveryHash.Of("item-ranges-files", key),
@@ -1622,12 +1628,14 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             records,
             true,
             surface.TerminalOutcome,
-            GapCode: missingIdentity ? MissingFileIdentity : (IsComplete(surface.TerminalOutcome) ? null : ranges.GapCode),
+            GapCode: overrideGap ?? (IsComplete(surface.TerminalOutcome) ? null : ranges.GapCode),
             GapDetail: missingIdentity
                 ? "Item ID range authority returned an ASPX file without a real File.UniqueId; no physical identity was minted."
-                : IsComplete(surface.TerminalOutcome)
-                    ? null
-                    : "The read of this folder's list by item ID ranges did not finish; its files are not all known.");
+                : folderConflict
+                    ? "The folder was moved, renamed, or deleted between folder enumeration and item ID range recovery."
+                    : IsComplete(surface.TerminalOutcome)
+                        ? null
+                        : "The read of this folder's list by item ID ranges did not finish; its files are not all known.");
     }
 
     /// <summary>Serves the subfolders of a folder from the read of its list by item ID ranges.</summary>
@@ -1638,12 +1646,15 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         CancellationToken cancellationToken)
     {
         ItemRanges ranges = await ReadItemRangesAsync(scope, listId, cancellationToken).ConfigureAwait(false);
+        bool folderConflict = HasFolderRangeIdentityConflict(scope, ranges);
         JsonElement[] folders = ranges.Folders[FolderKey(scope.FolderUrl)]
             .Select(folder => JsonSerializer.SerializeToElement(
                 new { folder.UniqueId, folder.Name, ServerRelativeUrl = folder.Url }))
             .ToArray();
+        string overrideGap = folderConflict ? DiscoveryGapCodes.ChangedDuringScan : null;
         AspxSurfaceDenominatorRow surface = RangesSurface(scope, "item-ranges-folders:", ranges, folders.Length,
-            PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesFolders);
+            PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesFolders, overrideGap);
+        string resolvedGap = overrideGap ?? ranges.GapCode;
         LiveCollectionResult result = new LiveCollectionResult(
             folders,
             Array.Empty<LivePage>(),
@@ -1651,11 +1662,26 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 surface.TerminalOutcome,
                 ranges.ChainHash,
                 0,
-                ranges.GapCode == null ? Array.Empty<string>() : new[] { ranges.GapCode }),
+                resolvedGap == null ? Array.Empty<string>() : new[] { resolvedGap }),
             null,
             surface);
-        if (IsComplete(surface.TerminalOutcome)) folderCollections[key] = result;
+        if (overrideGap == null && IsComplete(surface.TerminalOutcome)) folderCollections[key] = result;
         return result;
+    }
+
+    /// <summary>
+    /// Detects when a scheduled folder scope no longer exists at its path in the completed range hierarchy or its
+    /// observed FolderUniqueId now resolves to a different path (indicating a concurrent rename/move during scan).
+    /// </summary>
+    private static bool HasFolderRangeIdentityConflict(LiveScope scope, ItemRanges ranges)
+    {
+        string folderKey = FolderKey(scope.FolderUrl);
+        if (!ranges.ObservedFolderKeys.Contains(folderKey)) return true;
+        if (MetadataGuid(scope.Metadata, "folderUniqueId") is Guid expectedFolderId &&
+            ranges.FolderPathByUniqueId.TryGetValue(expectedFolderId, out string observedPath) &&
+            !string.Equals(observedPath, folderKey, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return false;
     }
 
     /// <summary>
@@ -1668,10 +1694,11 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         ItemRanges ranges,
         int found,
         string adapter,
-        bool missingIdentity = false)
+        string overrideGapCode = null)
     {
-        bool complete = !missingIdentity && IsComplete(ranges.Outcome);
-        DiscoveryTerminalOutcome outcome = missingIdentity
+        bool hasOverrideGap = !string.IsNullOrEmpty(overrideGapCode);
+        bool complete = !hasOverrideGap && IsComplete(ranges.Outcome);
+        DiscoveryTerminalOutcome outcome = hasOverrideGap
             ? DiscoveryTerminalOutcome.Unknown
             : !complete
                 ? ranges.Outcome
@@ -1679,7 +1706,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     ? DiscoveryTerminalOutcome.Empty
                     : DiscoveryTerminalOutcome.Complete;
         string surfaceId = prefix + scope.ScopeKey;
-        string gapCode = missingIdentity ? MissingFileIdentity : (ranges.GapCode ?? "item_ranges_incomplete");
+        string gapCode = overrideGapCode ?? ranges.GapCode ?? "item_ranges_incomplete";
         AspxSurfaceDenominatorRow row = SurfaceRow(
             scope.ScopeKey,
             scope.ParentScopeKey,
@@ -2049,18 +2076,25 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 requestOutcome = MergeOutcome(requestOutcome, nonLibraryOutcome);
         }
 
-        // Verify every acquired folder and page has a reachable parent chain from the owning list root so a folder
-        // renamed or deleted between the page and folder range queries cannot strand pages under an unreachable parent
-        // while leaving the range read Complete/Recovered. Iterative memoized check guarantees O(folders + pages).
+        // Verify every acquired folder and page has a reachable parent chain from the owning list root AND reconcile
+        // the range hierarchy against already-enumerated/scheduled folders so a concurrent folder rename (e.g.,
+        // OldFolder -> NewFolder after root enumeration cached OldFolder) never strands pages under an unscheduled
+        // folder while leaving the range read Complete/Recovered. Iterative memoized check guarantees O(folders + pages).
         string listRootKey = FolderKey(owner?.FolderUrl ?? scope.FolderUrl);
+        HashSet<string> observedFolderKeys = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<Guid, string> folderPathByUniqueId = new();
         if (!string.IsNullOrEmpty(listRootKey))
         {
+            observedFolderKeys.Add(listRootKey);
             Dictionary<string, string> folderParents = new(StringComparer.OrdinalIgnoreCase);
             foreach (RangeFolder f in folders)
             {
                 string folderKey = FolderKey(f.Url);
-                if (!string.IsNullOrEmpty(folderKey))
-                    folderParents.TryAdd(folderKey, FolderKey(f.Parent));
+                if (string.IsNullOrEmpty(folderKey)) continue;
+                observedFolderKeys.Add(folderKey);
+                folderParents.TryAdd(folderKey, FolderKey(f.Parent));
+                if (Guid.TryParse(f.UniqueId, out Guid folderGuid) && folderGuid != Guid.Empty)
+                    folderPathByUniqueId.TryAdd(folderGuid, folderKey);
             }
 
             Dictionary<string, bool> reachableCache = new(StringComparer.OrdinalIgnoreCase)
@@ -2121,12 +2155,53 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     break;
                 }
             }
+
+            // Reconcile triggering folder identity and already-cached parent folder enumerations against the range
+            // hierarchy so a renamed/moved triggering subfolder or newly appearing sibling under an already-cached
+            // parent cannot silently omit pages behind a Complete/Recovered surface.
+            string triggerKey = FolderKey(scope.FolderUrl);
+            bool triggerMissing = !string.IsNullOrEmpty(triggerKey) && !observedFolderKeys.Contains(triggerKey);
+            bool triggerGuidMoved = MetadataGuid(scope.Metadata, "folderUniqueId") is Guid triggerGuid &&
+                                    folderPathByUniqueId.TryGetValue(triggerGuid, out string movedPath) &&
+                                    !string.Equals(movedPath, triggerKey, StringComparison.OrdinalIgnoreCase);
+            if (triggerMissing || triggerGuidMoved)
+            {
+                RecordMalformed(DiscoveryGapCodes.ChangedDuringScan);
+            }
+            else if (folders.Count > 0)
+            {
+                string authority = scope.WebUrl.GetLeftPart(UriPartial.Authority);
+                Dictionary<string, HashSet<string>> cachedChildrenByParent = null;
+                foreach (RangeFolder f in folders)
+                {
+                    string parentPath = FolderKey(f.Parent);
+                    if (string.IsNullOrEmpty(parentPath)) continue;
+                    string parentCacheKey = authority + "|" + parentPath;
+                    if (!folderCollections.TryGetValue(parentCacheKey, out LiveCollectionResult cachedParent))
+                        continue;
+                    cachedChildrenByParent ??= new(StringComparer.OrdinalIgnoreCase);
+                    if (!cachedChildrenByParent.TryGetValue(parentPath, out HashSet<string> cachedChildren))
+                    {
+                        cachedChildren = new(
+                            cachedParent.Items
+                                .Select(item => FolderKey(PropertyString(item, "ServerRelativeUrl")))
+                                .Where(path => !string.IsNullOrEmpty(path)),
+                            StringComparer.OrdinalIgnoreCase);
+                        cachedChildrenByParent[parentPath] = cachedChildren;
+                    }
+
+                    if (!cachedChildren.Contains(FolderKey(f.Url)))
+                    {
+                        RecordMalformed(DiscoveryGapCodes.ChangedDuringScan);
+                        break;
+                    }
+                }
+            }
         }
 
-        DiscoveryTerminalOutcome outcome = MergeOutcome(requestOutcome, validationOutcome);
-
         // The setup path of a page served from a template, or whose customization status is unknown, is in its
-        // property bag, which the ranges do not read: each such page is read on its own while requests are left.
+        // property bag, which the ranges do not read: each such page is read on its own while requests are left,
+        // verifying UniqueId before merging metadata so a replacement file at the same URL cannot overwrite it.
         for (int index = 0; index < pages.Count && requests < MaximumItemRangeRequests; index++)
         {
             if (pages[index].PropertiesRead || !NeedsDetails(pages[index])) continue;
@@ -2140,6 +2215,15 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             SharePointRestPage answer = await client.GetPageAsync(details, cancellationToken).ConfigureAwait(false);
             if (answer.Outcome != DiscoveryTerminalOutcome.Complete || answer.Items.Count != 1) continue;
             JsonElement file = answer.Items[0];
+            if (Guid.TryParse(pages[index].UniqueId, out Guid expectedFileGuid) && expectedFileGuid != Guid.Empty)
+            {
+                string observedUniqueId = PropertyString(file, "UniqueId");
+                if (!Guid.TryParse(observedUniqueId, out Guid observedFileGuid) || observedFileGuid != expectedFileGuid)
+                {
+                    RecordMalformed(DiscoveryGapCodes.ChangedDuringScan);
+                    continue;
+                }
+            }
             pages[index] = pages[index] with
             {
                 Status = PropertyString(file, "CustomizedPageStatus") ?? pages[index].Status,
@@ -2148,6 +2232,8 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 PropertiesRead = true,
             };
         }
+
+        DiscoveryTerminalOutcome outcome = MergeOutcome(requestOutcome, validationOutcome);
 
         string chainHash = DiscoveryHash.Of(
             surfaces.Select(surface => surface.PaginationChainHash ?? string.Empty).ToArray());
@@ -2170,7 +2256,9 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             manifestRefs,
             pages.ToLookup(page => FolderKey(page.Folder), StringComparer.OrdinalIgnoreCase),
             folders.Where(folder => folder.Url != null)
-                .ToLookup(folder => FolderKey(folder.Parent), StringComparer.OrdinalIgnoreCase));
+                .ToLookup(folder => FolderKey(folder.Parent), StringComparer.OrdinalIgnoreCase),
+            observedFolderKeys,
+            folderPathByUniqueId);
         itemRanges[listId] = result;
         Serilog.Log.Information(
             "[Discovery] list {List} of {Web} read by item ID ranges after {Cause}: {Pages} pages, " +
@@ -3103,7 +3191,9 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         string ChainHash,
         IReadOnlyList<string> EvidenceRefs,
         ILookup<string, RangePage> Pages,
-        ILookup<string, RangeFolder> Folders);
+        ILookup<string, RangeFolder> Folders,
+        IReadOnlySet<string> ObservedFolderKeys,
+        IReadOnlyDictionary<Guid, string> FolderPathByUniqueId);
 
     /// <summary>A page found by item ID ranges, with the request that found it and what its own read added.</summary>
     private sealed record RangePage(
