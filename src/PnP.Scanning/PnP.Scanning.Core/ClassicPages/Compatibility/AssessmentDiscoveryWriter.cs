@@ -284,7 +284,7 @@ internal sealed class AssessmentDiscoveryWriter
                              (row.RowType == "Scope" || row.RowType == "Gap") &&
                              (row.ObservationMethod == null || row.ObservationMethod != "WebScan") &&
                              row.DiscoveryStatus != "Complete" && row.DiscoveryStatus != "Empty" &&
-                             row.DiscoveryStatus != "PolicyExcluded");
+                             row.DiscoveryStatus != "PolicyExcluded" && row.DiscoveryStatus != "Recovered");
         return incomplete ? "Partial" : "Complete";
     }
 }

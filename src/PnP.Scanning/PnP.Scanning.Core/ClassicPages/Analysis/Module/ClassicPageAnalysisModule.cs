@@ -126,7 +126,7 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                 .Select(item => new { item.RowType, item.DiscoveryStatus })
                 .ToArray();
             bool incomplete =
-                coverage.Any(row => row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded"));
+                coverage.Any(row => row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded" or "Recovered"));
             return new AnalysisResult(
                 source.ObservationId,
                 incomplete || files.Any(file => file.Classification?.Experience == "Unknown")

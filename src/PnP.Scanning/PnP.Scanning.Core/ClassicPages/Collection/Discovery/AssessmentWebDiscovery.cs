@@ -5,6 +5,7 @@ using PnP.Scanning.Core.Storage;
 using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 using PnP.Scanning.Core.ClassicPages.Analysis.Page;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace PnP.Scanning.Core.ClassicPages.Collection.Discovery;
@@ -15,6 +16,15 @@ namespace PnP.Scanning.Core.ClassicPages.Collection.Discovery;
 /// </summary>
 internal sealed class AssessmentWebDiscovery
 {
+    /// <summary>
+    /// The status of a first file listing that failed or was denied while the second listing of the same folder
+    /// completed: the folder's files were read, so the row is no gap.
+    /// </summary>
+    internal const string RecoveredStatus = "Recovered";
+
+    /// <summary>The error code of a recovered first file listing.</summary>
+    internal const string RecoveredCode = "surface_recovered";
+
     private readonly Guid scanId;
     private readonly string siteUrl;
     private readonly string webUrl;
@@ -126,25 +136,28 @@ internal sealed class AssessmentWebDiscovery
             if (provider is IAspxReferenceAcquisitionProvider referenceProvider)
             {
                 AspxReferenceCollector collector = referenceProvider.ReferenceCollector;
-                IEnumerable<DiscoveryEvidence> surfaces = collector.ReadSurfaceEvidence()
+                // Preserve a failing observation even if a later surface visit succeeds.
+                AspxSurfaceDenominatorRow[] observed = collector.ReadSurfaceEvidence()
                     .GroupBy(row => row.SurfaceId, StringComparer.Ordinal)
-                    .Select(group =>
-                    {
-                        // Preserve a failing observation even if a later surface visit succeeds.
-                        AspxSurfaceDenominatorRow surface =
-                            group.FirstOrDefault(row => !Success(row.TerminalOutcome)) ?? group.Last();
-                        DiscoveryEvidence row = SurfaceEvidence(surface);
-                        if (!Success(surface.TerminalOutcome))
-                            AddError(
-                                row,
-                                surface.RequiredAdapter,
-                                "surface_" + surface.TerminalOutcome.ToString().ToLowerInvariant(),
-                                "An API surface did not complete; inspect the endpoint and discovery status.");
-                        return row;
-                    });
+                    .Select(group => group.FirstOrDefault(row => !Success(row.TerminalOutcome)) ?? group.Last())
+                    .ToArray();
+                IReadOnlyDictionary<string, string> recovered = RecoveredFirstListings(observed);
+                IEnumerable<DiscoveryEvidence> surfaces = observed.Select(surface =>
+                {
+                    DiscoveryEvidence row = SurfaceEvidence(surface);
+                    if (recovered.TryGetValue(surface.SurfaceId, out string secondListing))
+                        Recover(row, surface, secondListing);
+                    else if (!Success(surface.TerminalOutcome))
+                        AddError(
+                            row,
+                            surface.RequiredAdapter,
+                            "surface_" + surface.TerminalOutcome.ToString().ToLowerInvariant(),
+                            "An API surface did not complete; inspect the endpoint and discovery status.");
+                    return row;
+                });
                 IEnumerable<DiscoveryEvidence> references = collector.ReadReferenceEvidence().Select(ReferenceEvidence);
-                IEnumerable<DiscoveryEvidence> pagination =
-                    collector.ReadPaginationEvidence().Select(PaginationEvidence);
+                IEnumerable<DiscoveryEvidence> pagination = collector.ReadPaginationEvidence()
+                    .Select(page => RecoverPage(PaginationEvidence(page), page, recovered));
                 IEnumerable<DiscoveryEvidence> gaps = collector.ReadGaps().Select(GapEvidence);
                 await writer.WriteAsync(
                         surfaces.Concat(references).Concat(pagination).Concat(gaps),
@@ -337,6 +350,9 @@ internal sealed class AssessmentWebDiscovery
             AddError(row, "PageCustomizationMetadata", "InvalidCustomizedPageStatus", ex.Message);
         }
 
+        if (SetupPathEvidence.Unknown(record))
+            AddError(row, "ReadFiles", SetupPathEvidence.NotReadCode, SetupPathEvidence.NotReadDetail);
+
         return row;
     }
 
@@ -365,7 +381,7 @@ internal sealed class AssessmentWebDiscovery
             ScanId = scanId,
             SiteUrl = siteUrl,
             WebUrl = webUrl,
-            RecordKey = "surface:" + DiscoveryHash.Of(siteUrl, webUrl, surface.SurfaceId),
+            RecordKey = SurfaceRecordKey(surface.SurfaceId),
             ParentScopeKey = "scope:" + surface.ScopeKey,
             RowType = DiscoveryRowType.Scope,
             ScopeType = "Surface",
@@ -377,6 +393,67 @@ internal sealed class AssessmentWebDiscovery
             EvidenceJson = EvidenceJson(surface),
             ObservedAtUtc = surface.AsOfUtc.UtcDateTime,
         };
+
+    /// <summary>Names the row of an API surface of this web.</summary>
+    private string SurfaceRecordKey(string surfaceId) => "surface:" + DiscoveryHash.Of(siteUrl, webUrl, surfaceId);
+
+    /// <summary>
+    /// Finds the first file listings that failed or were denied while the second listing of the same folder completed,
+    /// and names for each the row of that second listing. A first listing that ended any other way stays as it is.
+    /// </summary>
+    private IReadOnlyDictionary<string, string> RecoveredFirstListings(IReadOnlyCollection<AspxSurfaceDenominatorRow> surfaces)
+    {
+        Dictionary<string, string> secondListings = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (AspxSurfaceDenominatorRow surface in surfaces)
+            if (surface.ScopeKey != null &&
+                surface.RequiredAdapter == PnP.Scanning.Core.Services.IncompleteListingRules.SecondFileListing &&
+                Success(surface.TerminalOutcome))
+                secondListings.TryAdd(surface.ScopeKey, SurfaceRecordKey(surface.SurfaceId));
+
+        Dictionary<string, string> recovered = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (AspxSurfaceDenominatorRow surface in surfaces)
+            if (surface.ScopeKey != null &&
+                PnP.Scanning.Core.Services.IncompleteListingRules.IsFirstFileListing(surface.RequiredAdapter) &&
+                surface.TerminalOutcome is DiscoveryTerminalOutcome.Failed or DiscoveryTerminalOutcome.Denied &&
+                secondListings.TryGetValue(surface.ScopeKey, out string secondListing))
+                recovered[surface.SurfaceId] = secondListing;
+        return recovered;
+    }
+
+    /// <summary>
+    /// Writes a first file listing that the second listing recovered as Recovered, names the second listing's row in its
+    /// evidence and keeps why the first listing ended.
+    /// </summary>
+    private static void Recover(DiscoveryEvidence row, AspxSurfaceDenominatorRow surface, string secondListing)
+    {
+        row.DiscoveryStatus = RecoveredStatus;
+        JsonObject evidence = (string.IsNullOrWhiteSpace(row.EvidenceJson) ? null : JsonNode.Parse(row.EvidenceJson))
+                              as JsonObject ?? new JsonObject();
+        evidence["recoveredByRecordKey"] = secondListing;
+        row.EvidenceJson = evidence.ToJsonString(EvidenceJsonOptions);
+        AddError(
+            row,
+            surface.RequiredAdapter,
+            RecoveredCode,
+            "The first listing of this folder " +
+            (surface.TerminalOutcome == DiscoveryTerminalOutcome.Denied ? "was denied" : "failed") +
+            "; the second listing of the folder (" + secondListing + ") completed, so its files were read. That " +
+            "listing does not read the property bag, so the setup path of a file served from a template is unknown " +
+            "(" + SetupPathEvidence.NotReadCode + ").");
+    }
+
+    /// <summary>Writes a failed or denied page of a recovered first file listing as Recovered; its error code stays.</summary>
+    private static DiscoveryEvidence RecoverPage(
+        DiscoveryEvidence row,
+        AspxPaginationPageReceipt page,
+        IReadOnlyDictionary<string, string> recovered)
+    {
+        if (row.DiscoveryStatus is "Failed" or "Denied" &&
+            page.CollectionScopeKey != null &&
+            recovered.ContainsKey(page.CollectionScopeKey))
+            row.DiscoveryStatus = RecoveredStatus;
+        return row;
+    }
 
     /// <summary>
     /// Projects a reference into scan- and web-scoped evidence with its declaration scope, optional physical link, and failure diagnostics,

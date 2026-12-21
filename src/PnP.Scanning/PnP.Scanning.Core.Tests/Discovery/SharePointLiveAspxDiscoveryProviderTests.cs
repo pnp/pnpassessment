@@ -491,10 +491,20 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         pages.Should().HaveCount(2);
         pages.Select(row => row.FileUniqueId).Should().OnlyHaveUniqueItems();
         pages.Select(row => row.FileName).Should().BeEquivalentTo("A.aspx", "B.aspx");
+        // The failure of the first listing is kept: Failed, or Recovered with its reason once the second listing
+        // completed, and its refused page keeps the code SharePoint returned.
         (await context.ClassicPageDiscoveries.AsNoTracking()
                 .Where(row => row.ScanId == scanId && row.RowType == "Scope" && row.ScopeType == "Surface")
                 .ToListAsync()).Should()
-            .Contain(row => row.DiscoveryStatus == "Failed");
+            .Contain(row => fallbackSucceeds
+                ? row.DiscoveryStatus == AssessmentWebDiscovery.RecoveredStatus &&
+                  row.ObservationMethod == "ListRootFilesAuthority" &&
+                  row.ErrorCodes.Contains(AssessmentWebDiscovery.RecoveredCode)
+                : row.DiscoveryStatus == "Failed");
+        (await context.ClassicPageDiscoveries.AsNoTracking()
+                .Where(row => row.ScanId == scanId && row.RowType == "Pagination" && row.ErrorCodes == "attempt_failed")
+                .ToListAsync()).Should()
+            .Contain(row => row.DiscoveryStatus == (fallbackSucceeds ? AssessmentWebDiscovery.RecoveredStatus : "Failed"));
         provider.ReferenceCollector.ReadPaginationEvidence()
             .Select(receipt => receipt.CollectionScopeKey)
             .Distinct()

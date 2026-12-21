@@ -593,7 +593,7 @@ namespace PnP.Scanning.Core.Services
         /// <summary>
         /// Counts the locations whose content could not be listed completely and the listing requests that
         /// throttling stopped. A location is a coverage row of <c>discovery.csv</c> with a status other than
-        /// Complete, Empty or PolicyExcluded that <see cref="IncompleteListingRules"/> keeps.
+        /// Complete, Empty, PolicyExcluded or Recovered that <see cref="IncompleteListingRules"/> keeps.
         /// </summary>
         internal static async Task<IncompleteListings> CountIncompleteListingsAsync(ScanContext dbContext, Guid scanId)
         {
@@ -631,7 +631,8 @@ namespace PnP.Scanning.Core.Services
             await foreach (IncompleteListingRules.OpenRow row in dbContext.ClassicPageDiscoveries.AsNoTracking()
                                .Where(row => row.ScanId == scanId && (row.RowType == "Scope" || row.RowType == "Gap") &&
                                              row.DiscoveryStatus != "Complete" && row.DiscoveryStatus != "Empty" &&
-                                             row.DiscoveryStatus != "PolicyExcluded")
+                                             row.DiscoveryStatus != "PolicyExcluded" &&
+                                             row.DiscoveryStatus != "Recovered")
                                .OrderBy(row => row.SiteUrl)
                                .ThenBy(row => row.WebUrl)
                                .Select(row => new IncompleteListingRules.OpenRow(
@@ -674,7 +675,7 @@ namespace PnP.Scanning.Core.Services
                     : $"{Locations} location(s) could not be listed completely, so files in them may be missing " +
                       $"from the report. Throttling stopped {ThrottledRequests} listing request(s). " +
                       "discovery.csv holds these locations among its rows with a DiscoveryStatus other than " +
-                      "Complete or Empty";
+                      "Complete, Empty, PolicyExcluded or Recovered";
         }
 
         /// <summary>

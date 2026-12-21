@@ -35,7 +35,7 @@ internal static class DiscoveryEvidenceRules
                 pageCount++;
             }
 
-            if (isCoverage && row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded"))
+            if (isCoverage && row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded" or "Recovered"))
                 gapCount++;
 
             if (isCoverage || row.RowType == DiscoveryRowType.Reference ||
@@ -211,9 +211,9 @@ internal static class DiscoveryEvidenceRules
                 .OrderBy(value => value, StringComparer.Ordinal));
     }
 
-    /// <summary>Recognizes successful or explicitly excluded discovery dispositions.</summary>
+    /// <summary>Recognizes successful, recovered or explicitly excluded discovery dispositions.</summary>
     private static bool TerminalSuccess(string status) =>
-        status is "Complete" or "Empty" or "PolicyExcluded" or "Discovered";
+        status is "Complete" or "Empty" or "PolicyExcluded" or "Recovered" or "Discovered";
 
     /// <summary>Retains distinct stages, codes and complete error messages on native discovery evidence.</summary>
     internal static void AddError(DiscoveryEvidence row, string stage, string code, string detail)

@@ -23,7 +23,7 @@ internal static class IncompleteListingRules
     };
 
     /// <summary>
-    /// Holds the columns of a coverage row whose status is other than Complete, Empty or PolicyExcluded.
+    /// Holds the columns of a coverage row whose status is other than Complete, Empty, PolicyExcluded or Recovered.
     /// </summary>
     internal sealed record OpenRow(
         string SiteUrl,
@@ -39,7 +39,8 @@ internal static class IncompleteListingRules
     /// hold no missing file and stay out of the count: a first file listing that failed while the second listing of
     /// the same folder, named in <paramref name="secondListingCompleted"/> by site, web and parent scope, finished;
     /// and a request that a reviewed rule expects SharePoint to refuse, together with the scope that failed only
-    /// because of such requests.
+    /// because of such requests. Newer assessments write such a first listing as Recovered and do not send such a
+    /// request, so these rules matter for assessments collected by 1.17.1 and earlier.
     /// </summary>
     internal static int CountLocations(
         IReadOnlyCollection<OpenRow> open,
@@ -81,6 +82,9 @@ internal static class IncompleteListingRules
 
         return locations;
     }
+
+    /// <summary>Checks whether a request is a first listing of the files of a folder, which the second listing repeats.</summary>
+    internal static bool IsFirstFileListing(string? adapter) => adapter != null && FirstFileListings.Contains(adapter);
 
     /// <summary>
     /// Checks whether the evidence of a request names the reviewed rule that expected SharePoint to refuse it.

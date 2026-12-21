@@ -551,6 +551,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     ? OutsideListFilesExpand
                     : FilesExpand;
             Uri endpoint = FolderEndpoint(scope, "Files", select, expand);
+            bool propertiesRequested = expand != null && expand.Contains("Properties", StringComparison.Ordinal);
             string adapter = attempt != 0
                 ? "PhysicalFolderFilesAuthorityFallback"
                 : scope.Role == "physical-forms"
@@ -589,7 +590,8 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                             string.Empty,
                             page.Page.SchemaFlavor,
                             ("customizedPageStatus", PropertyString(item, "CustomizedPageStatus") ?? "unknown"),
-                            ("length", PropertyString(item, "Length") ?? "unknown")),
+                            ("length", PropertyString(item, "Length") ?? "unknown"),
+                            SetupPathEvidence.Requested(propertiesRequested)),
                         SiteCollectionId: MetadataGuid(scope.Metadata, "siteCollectionId"),
                         WebId: MetadataGuid(scope.Metadata, "webId"),
                         ListId: scope.ListId,
