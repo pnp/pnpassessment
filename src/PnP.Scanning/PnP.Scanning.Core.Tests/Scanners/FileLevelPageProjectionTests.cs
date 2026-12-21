@@ -213,6 +213,87 @@ public sealed class FileLevelPageProjectionTests
         output.Discovery.ErrorDetail.Should().Contain("XmlException: ");
     }
 
+    /// <summary>
+    /// A web part SharePoint cannot read the properties of (the list view web part of a list that is not there) is kept
+    /// without them beside the parts read whole: the page is assessed, keeps both parts and says which one was not read.
+    /// </summary>
+    [Fact]
+    public void A_web_part_whose_properties_cannot_be_read_keeps_the_page_and_its_other_parts()
+    {
+        ClassicPageWebPartSource image = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            0,
+            "Image",
+            false,
+            false,
+            "All",
+            [],
+            "<webParts xmlns=\"http://schemas.microsoft.com/WebPart/v3\"><webPart><metaData><type name=\"Microsoft.SharePoint.WebPartPages.ImageWebPart, Microsoft.SharePoint, Version=16.0.0.0, Culture=neutral, PublicKeyToken=71e9bce111e9429c\" /></metaData></webPart></webParts>",
+            SourceReadState.Complete);
+        ClassicPageWebPartSource lost = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            1,
+            "Lost list",
+            false,
+            false,
+            "None",
+            [],
+            null,
+            SourceReadState.NotAttempted,
+            new SourceReadState(
+                "Failed",
+                "TargetInvocationException: Exception has been thrown by the target of an invocation."));
+        ClassicPageWebPartSource[] parts = [image, lost];
+        SourceReadState state = ClassicWebPartReadStates.Of(parts);
+        state.Status.Should().Be(ClassicWebPartReadStates.Partial);
+        state.Error.Should().Contain("'Lost list'").And.Contain("TargetInvocationException").And.NotContain("'Image'");
+
+        FilePageAnalysis output = Analyze(Row("SiteTemplates\\STS\\default.aspx"), state, parts);
+
+        output.Page.Should().NotBeNull();
+        output.Page.AssessmentStatus.Should().Be("Complete");
+        output.Error.Should().BeNull();
+        output.Parts.Select(part => part.WebPartTitle).Should().Equal("Image", "Lost list");
+        output.Parts.Single(part => part.WebPartTitle == "Lost list").WebPartType.Should().Be("Unknown");
+        output.Parts.Single(part => part.WebPartTitle == "Image").WebPartType.Should().Contain("ImageWebPart");
+        output.Discovery.AssessmentStatus.Should().Be("Complete");
+        output.Discovery.ErrorStage.Should()
+            .Contain(ClassicWebPartReadStates.PropertiesStage)
+            .And.NotContain("WebPartAssessment");
+        output.Discovery.ErrorCodes.Should()
+            .Contain(ClassicWebPartReadStates.PropertiesUnreadableCode)
+            .And.NotContain("Failed");
+        output.Discovery.ErrorDetail.Should().Contain("'Lost list'");
+    }
+
+    /// <summary>A web part read with its properties keeps the stored shape of earlier versions and a complete read.</summary>
+    [Fact]
+    public void A_web_part_read_whole_keeps_its_stored_shape_and_a_complete_read()
+    {
+        ClassicPageWebPartSource part = new(
+            Guid.Empty,
+            null,
+            "Left",
+            0,
+            "Image",
+            false,
+            false,
+            "All",
+            [],
+            null,
+            SourceReadState.NotAttempted);
+        System.Text.Json.JsonSerializer.Serialize(part).Should().NotContain("PropertiesState");
+        ClassicWebPartReadStates.Of([part]).Should().Be(SourceReadState.Complete);
+        ClassicWebPartReadStates.Of([]).Should().Be(SourceReadState.Complete);
+        ClassicWebPartReadStates.Read(SourceReadState.Complete).Should().BeTrue();
+        ClassicWebPartReadStates.Read(new(ClassicWebPartReadStates.Partial)).Should().BeTrue();
+        ClassicWebPartReadStates.Read(new("Failed")).Should().BeFalse();
+    }
+
     /// <summary>Builds native analysis inputs with no online context or fabricated list item.</summary>
     private static FilePageAnalysis Analyze(
         DiscoveryEvidence row,

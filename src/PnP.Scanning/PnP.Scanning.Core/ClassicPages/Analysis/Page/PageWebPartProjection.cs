@@ -132,7 +132,10 @@ internal static class PageWebPartProjection
             Id = part.Id,
             ServerControlId = part.Id.ToString(),
             Title = part.Title,
-            Type = part.ExportState.Succeeded ? GetTypeFromXml(part.ExportXml) : GetTypeFromProperties(properties),
+            // A part whose properties SharePoint could not read, and that was not exported, has no type to read.
+            Type = part.ExportState.Succeeded ? GetTypeFromXml(part.ExportXml)
+                : part.PropertiesState is { Succeeded: false } ? "Unknown"
+                : GetTypeFromProperties(properties),
             ZoneId = part.ZoneId,
             ZoneIndex = (uint)part.ZoneIndex,
             Order = part.ZoneIndex,

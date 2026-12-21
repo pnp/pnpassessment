@@ -97,7 +97,9 @@ internal static class FilePageSourceReader
                         token);
                 return input with
                 {
-                    FileProperties = fileProperties, WebParts = fileParts, WebPartsState = SourceReadState.Complete
+                    FileProperties = fileProperties,
+                    WebParts = fileParts,
+                    WebPartsState = ClassicWebPartReadStates.Of(fileParts)
                 };
             }
             catch (Exception error) when (!token.IsCancellationRequested)
@@ -122,7 +124,7 @@ internal static class FilePageSourceReader
             try
             {
                 (properties, parts) = await PageWebPartSourceReader.ReadAsync(csom, page.Url, type, fields, token);
-                partsState = SourceReadState.Complete;
+                partsState = ClassicWebPartReadStates.Of(parts);
             }
             catch (Exception error) when (!token.IsCancellationRequested)
             {

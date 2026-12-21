@@ -126,13 +126,14 @@ internal static class FilePageProjection
             if (filePage == null) return new(null, [], row, false);
             ClassicPageWebPartRow[] fileParts = [];
             string? fileError = null;
-            if (source.WebPartsState.Succeeded)
+            if (ClassicWebPartReadStates.Read(source.WebPartsState))
             {
                 try
                 {
                     fileParts = PageWebPartProjection.Build(filePage, source, options.ExportWebPartProperties)
                         .ToArray();
                     if (fileParts.Length > 0) PageMappingCalculator.ApplyMapping(filePage, fileParts, mapping);
+                    AddUnreadProperties(row, source.WebPartsState);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -218,12 +219,13 @@ internal static class FilePageProjection
         string? error = null;
         if (type is ClassicPageRules.WebPartPage or ClassicPageRules.WikiPage or ClassicPageRules.PublishingPage)
         {
-            if (source.WebPartsState.Succeeded)
+            if (ClassicWebPartReadStates.Read(source.WebPartsState))
             {
                 try
                 {
                     parts = PageWebPartProjection.Build(page, source, options.ExportWebPartProperties).ToArray();
                     PageMappingCalculator.ApplyMapping(page, parts, mapping);
+                    AddUnreadProperties(row, source.WebPartsState);
                     if (page.HomePage == true)
                     {
                         if (web.CanModernizeState.Succeeded)
@@ -294,6 +296,19 @@ internal static class FilePageProjection
         string? email = field.Value.TryGetProperty("Email", out JsonElement e) ? e.GetString() : null;
         if (!string.IsNullOrEmpty(email)) return email;
         return field.Value.TryGetProperty("LookupValue", out JsonElement lookup) ? lookup.GetString() : null;
+    }
+
+    /// <summary>
+    /// Says on the page's row which web parts SharePoint could not read the properties of, when the web parts were read
+    /// in part. The page is not a failure: its other web parts were read whole and are assessed.
+    /// </summary>
+    private static void AddUnreadProperties(DiscoveryEvidence row, SourceReadState partsState)
+    {
+        if (!ClassicWebPartReadStates.IsPartial(partsState)) return;
+        AddError(
+            row,
+            ClassicWebPartReadStates.PropertiesStage,
+            new(ClassicWebPartReadStates.PropertiesUnreadableCode, partsState.Error));
     }
 
     /// <summary>

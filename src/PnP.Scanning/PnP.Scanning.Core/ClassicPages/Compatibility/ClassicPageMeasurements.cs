@@ -29,10 +29,13 @@ internal sealed record ClassicPageMeasurements(
         bool partFailure = disposition.ErrorStage?.Split(';', StringSplitOptions.RemoveEmptyEntries)
             .Contains("WebPartAssessment", StringComparer.Ordinal) == true;
         bool assessed = input.FileLevelOnly || input.MetadataState.Succeeded;
-        bool partsKnown = assessed && input.WebPartsState.Succeeded && !partFailure;
+        // Web parts read in part (a part whose properties SharePoint could not read) are counted; their mapping is not
+        // known, since a part without its properties has no type.
+        bool partsKnown = assessed && ClassicWebPartReadStates.Read(input.WebPartsState) && !partFailure;
         bool readinessType =
             (page.AssessmentPageType ?? page.PageType) is "WikiPage" or "WebPartPage" or "PublishingPage";
-        bool mappingKnown = partsKnown && (input.FileLevelOnly ? publishedParts > 0 : readinessType);
+        bool mappingKnown = partsKnown && input.WebPartsState.Succeeded &&
+                            (input.FileLevelOnly ? publishedParts > 0 : readinessType);
         bool fallbackKnown = page.HomePage == true && !input.FileLevelOnly && readinessType && partsKnown &&
                              web.HomeFallbackState.Succeeded && input.HomeFallbackState.Succeeded;
         return new(
