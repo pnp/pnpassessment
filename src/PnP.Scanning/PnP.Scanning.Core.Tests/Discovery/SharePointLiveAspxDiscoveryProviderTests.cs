@@ -884,9 +884,9 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             });
 
     /// <summary>Builds an observed folder row; scope identity remains parent-bound instead of being inferred from this GUID.</summary>
-    private static JsonElement FolderRow(string path) =>
+    private static JsonElement FolderRow(string path, Guid? uniqueId = null) =>
         JsonSerializer.SerializeToElement(
-            new { UniqueId = FolderId, Name = path[(path.LastIndexOf('/') + 1)..], ServerRelativeUrl = path, });
+            new { UniqueId = uniqueId ?? FolderId, Name = path[(path.LastIndexOf('/') + 1)..], ServerRelativeUrl = path, });
 
     /// <summary>Recognizes only raw Files/Folders collection endpoints in request de-duplication assertions.</summary>
     private static bool IsFolderCollection(Uri uri) =>
@@ -919,7 +919,7 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
     private const string ThresholdCode = "-2147024860, Microsoft.SharePoint.SPQueryThrottledException";
 
     /// <summary>Builds a list item as the read by item ID ranges selects it: a page with its file, or a folder.</summary>
-    private static JsonElement ItemRow(int id, string path, bool folder = false, int status = 0) =>
+    private static JsonElement ItemRow(int id, string path, bool folder = false, int status = 0, Guid? uniqueId = null) =>
         JsonSerializer.SerializeToElement(
             new
             {
@@ -928,7 +928,7 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
                 FileDirRef = path[..path.LastIndexOf('/')],
                 FileLeafRef = path[(path.LastIndexOf('/') + 1)..],
                 FSObjType = folder ? 1 : 0,
-                UniqueId = Guid.Parse("dddddddd-0000-0000-0000-" + id.ToString("D12")),
+                UniqueId = uniqueId ?? Guid.Parse("dddddddd-0000-0000-0000-" + id.ToString("D12")),
                 ContentTypeId = folder ? "0x0120" : "0x0101",
                 File = folder ? null : new { CustomizedPageStatus = status, Length = "10" },
             });

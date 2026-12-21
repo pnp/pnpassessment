@@ -274,6 +274,22 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         rows.Where(row => row.RowType == "Page").Select(row => row.Url)
             .Should()
             .Contain(RootPath + "/small-b/ok.aspx");
+        // R6 #2: An incomplete/failed range read must preserve its acquisition failure and not fabricate changed_during_scan.
+        rows.Should().NotContain(row => (row.ErrorCodes ?? string.Empty).Contains(
+            DiscoveryGapCodes.ChangedDuringScan,
+            StringComparison.Ordinal));
+        ClassicPageDiscovery[] largeDerived = rows
+            .Where(row => row.ObservationMethod is IncompleteListingRules.ItemRangesFiles or IncompleteListingRules.ItemRangesFolders)
+            .ToArray();
+        largeDerived.Should().NotBeEmpty();
+        largeDerived.Should().OnlyContain(row => row.DiscoveryStatus == "Failed" && row.ErrorCodes == "surface_failed");
+        rows.Should().Contain(row => row.RowType == "Gap" &&
+                                     (row.ErrorCodes ?? string.Empty).Contains(
+                                         "fixture_items_failed",
+                                         StringComparison.Ordinal));
+        rows.Where(row => row.ObservationMethod == "DocumentLibraryFilesAuthority" && row.ScopeType == "Surface")
+            .Should()
+            .NotContain(row => row.DiscoveryStatus == AssessmentWebDiscovery.RecoveredStatus);
     }
 
     /// <summary>
@@ -721,6 +737,80 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         counted.Locations.Should().BeGreaterThan(0);
         rows.Should().Contain(row => row.RowType == "Gap" &&
                                      (row.ErrorCodes ?? string.Empty).Contains(DiscoveryGapCodes.ChangedDuringScan, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// R6 #1: When a parent folder enumerates /Large with GUID A, and the completed range read returns /Large with
+    /// replacement GUID B and a valid ASPX child, reconciliation flags changed_during_scan, does not recover A, and
+    /// does not associate B's child page with stale GUID A.
+    /// </summary>
+    [Fact]
+    public async Task Replacement_folder_at_same_path_with_different_guid_is_rejected_without_stale_guid_association()
+    {
+        Guid folderA = Guid.Parse("aaaaaaaa-1111-1111-1111-111111111111");
+        Guid folderB = Guid.Parse("bbbbbbbb-2222-2222-2222-222222222222");
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.Folders[RootPath] = new[] { FolderRow(RootPath + "/Large", folderA) };
+        factory.Client.LargeFolders.Add(RootPath + "/Large");
+        factory.Client.Items.Add(ItemRow(1, RootPath + "/Large", folder: true, uniqueId: folderB));
+        factory.Client.Items.Add(ItemRow(2, RootPath + "/Large/child.aspx"));
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, files, counted) = await RunDiscoveryEngineAsync(provider);
+
+        BuildTestSummary(rows).DiscoveryStatus.Should().Be("Unknown");
+        counted.Locations.Should().BeGreaterThan(0);
+        rows.Should().Contain(row => row.RowType == "Gap" &&
+                                     (row.ErrorCodes ?? string.Empty).Contains(DiscoveryGapCodes.ChangedDuringScan, StringComparison.Ordinal));
+        rows.Where(row => row.ObservationMethod == "DocumentLibraryFilesAuthority" && row.ScopeType == "Surface")
+            .Should()
+            .NotContain(row => row.DiscoveryStatus == AssessmentWebDiscovery.RecoveredStatus);
+        rows.Where(row => row.RowType == "Page")
+            .Should()
+            .NotContain(row => row.FolderUniqueId == folderA);
+        files.Should().NotContain(file => file.FolderUniqueId == folderA);
+    }
+
+    /// <summary>
+    /// R6 #2: When a range read triggered by a nested folder hits the request cap before reaching the triggering
+    /// folder's own item ID, absence is unproven: the derived surfaces preserve Truncated and
+    /// item_ranges_request_limit_reached without fabricating changed_during_scan.
+    /// </summary>
+    [Fact]
+    public async Task Capped_range_read_beyond_nested_trigger_folder_preserves_truncated_without_changed_during_scan()
+    {
+        Guid nestedFolderId = Guid.Parse("cccccccc-3333-3333-3333-333333333333");
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.Folders[RootPath] = new[] { FolderRow(RootPath + "/LargeNested", nestedFolderId) };
+        factory.Client.LargeFolders.Add(RootPath + "/LargeNested");
+        // Triggering folder's own item ID lies past the 1,000-request cap.
+        factory.Client.Items.Add(ItemRow(5_000_001, RootPath + "/LargeNested", folder: true, uniqueId: nestedFolderId));
+        factory.Client.Items.Add(ItemRow(5_000_002, RootPath + "/LargeNested/deep.aspx"));
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(provider);
+
+        counted.Locations.Should().BeGreaterThan(0);
+        rows.Should().NotContain(row => (row.ErrorCodes ?? string.Empty).Contains(
+            DiscoveryGapCodes.ChangedDuringScan,
+            StringComparison.Ordinal));
+        rows.Should().Contain(row => row.RowType == "Gap" &&
+                                     (row.ErrorCodes ?? string.Empty).Contains(
+                                         IncompleteListingRules.ItemRangesCappedCode,
+                                         StringComparison.Ordinal));
+        ClassicPageDiscovery[] derived = rows
+            .Where(row => row.ObservationMethod is IncompleteListingRules.ItemRangesFiles or IncompleteListingRules.ItemRangesFolders)
+            .ToArray();
+        derived.Should().NotBeEmpty();
+        derived.Should().OnlyContain(row => row.DiscoveryStatus == "Partial" && row.ErrorCodes == "surface_truncated");
+        derived.Should().OnlyContain(row => row.EvidenceJson.Contains(
+            "\"terminalOutcome\":\"Truncated\"",
+            StringComparison.Ordinal));
+        rows.Where(row => row.ObservationMethod == "DocumentLibraryFilesAuthority" && row.ScopeType == "Surface")
+            .Should()
+            .NotContain(row => row.DiscoveryStatus == AssessmentWebDiscovery.RecoveredStatus);
     }
 
     /// <summary>Builds a Summary row from RunDiscoveryEngineAsync rows with a SiteSelection root scope.</summary>

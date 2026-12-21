@@ -1599,14 +1599,19 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     {
         ItemRanges ranges = await ReadItemRangesAsync(scope, listId, cancellationToken).ConfigureAwait(false);
         bool folderConflict = HasFolderRangeIdentityConflict(scope, ranges);
-        RawDiscoveryRecord[] candidates = ranges.Pages[FolderKey(scope.FolderUrl)]
-            .Select(page => RangeRecord(scope, page))
-            .ToArray();
-        IReadOnlyList<RawDiscoveryRecord> records = ObservePhysicalRecords(
-            scope,
-            candidates,
-            "item-ranges-files:" + scope.ScopeKey);
-        bool missingIdentity = invalidFileIdentityScopes.Contains(scope.ScopeKey);
+        string folderKey = FolderKey(scope.FolderUrl);
+        RawDiscoveryRecord[] candidates = folderConflict
+            ? Array.Empty<RawDiscoveryRecord>()
+            : ranges.Pages[folderKey]
+                .Select(page => RangeRecord(scope, page))
+                .ToArray();
+        IReadOnlyList<RawDiscoveryRecord> records = candidates.Length == 0
+            ? Array.Empty<RawDiscoveryRecord>()
+            : ObservePhysicalRecords(
+                scope,
+                candidates,
+                "item-ranges-files:" + scope.ScopeKey);
+        bool missingIdentity = !folderConflict && invalidFileIdentityScopes.Contains(scope.ScopeKey);
         int found = candidates.Count(record => Guid.TryParse(record.FileUniqueId, out Guid id) && id != Guid.Empty);
         string overrideGap = missingIdentity
             ? MissingFileIdentity
@@ -1632,7 +1637,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             GapDetail: missingIdentity
                 ? "Item ID range authority returned an ASPX file without a real File.UniqueId; no physical identity was minted."
                 : folderConflict
-                    ? "The folder was moved, renamed, or deleted between folder enumeration and item ID range recovery."
+                    ? "The folder was moved, renamed, replaced, or deleted between folder enumeration and item ID range recovery."
                     : IsComplete(surface.TerminalOutcome)
                         ? null
                         : "The read of this folder's list by item ID ranges did not finish; its files are not all known.");
@@ -1647,10 +1652,12 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     {
         ItemRanges ranges = await ReadItemRangesAsync(scope, listId, cancellationToken).ConfigureAwait(false);
         bool folderConflict = HasFolderRangeIdentityConflict(scope, ranges);
-        JsonElement[] folders = ranges.Folders[FolderKey(scope.FolderUrl)]
-            .Select(folder => JsonSerializer.SerializeToElement(
-                new { folder.UniqueId, folder.Name, ServerRelativeUrl = folder.Url }))
-            .ToArray();
+        JsonElement[] folders = folderConflict
+            ? Array.Empty<JsonElement>()
+            : ranges.Folders[FolderKey(scope.FolderUrl)]
+                .Select(folder => JsonSerializer.SerializeToElement(
+                    new { folder.UniqueId, folder.Name, ServerRelativeUrl = folder.Url }))
+                .ToArray();
         string overrideGap = folderConflict ? DiscoveryGapCodes.ChangedDuringScan : null;
         AspxSurfaceDenominatorRow surface = RangesSurface(scope, "item-ranges-folders:", ranges, folders.Length,
             PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesFolders, overrideGap);
@@ -1670,17 +1677,35 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     }
 
     /// <summary>
-    /// Detects when a scheduled folder scope no longer exists at its path in the completed range hierarchy or its
-    /// observed FolderUniqueId now resolves to a different path (indicating a concurrent rename/move during scan).
+    /// Detects when a scheduled folder scope conflicts with the range hierarchy:
+    /// - Positive identity contradictions (same path with a different observed GUID, same GUID at a different path, or
+    ///   an intra-read GUID/path conflict) establish a conflict even during a partial range read.
+    /// - A missing path establishes a conflict only when the range folder census completed; otherwise the underlying
+    ///   acquisition failure (Failed/Denied/Truncated) is preserved without inferring a concurrent change.
     /// </summary>
     private static bool HasFolderRangeIdentityConflict(LiveScope scope, ItemRanges ranges)
     {
         string folderKey = FolderKey(scope.FolderUrl);
-        if (!ranges.ObservedFolderKeys.Contains(folderKey)) return true;
-        if (MetadataGuid(scope.Metadata, "folderUniqueId") is Guid expectedFolderId &&
-            ranges.FolderPathByUniqueId.TryGetValue(expectedFolderId, out string observedPath) &&
-            !string.Equals(observedPath, folderKey, StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrEmpty(folderKey) && ranges.ConflictedFolderKeys.Contains(folderKey))
             return true;
+        if (MetadataGuid(scope.Metadata, "folderUniqueId") is Guid expectedFolderId)
+        {
+            if (ranges.ConflictedFolderIds.Contains(expectedFolderId))
+                return true;
+            if (ranges.FolderPathByUniqueId.TryGetValue(expectedFolderId, out string observedPath) &&
+                !string.Equals(observedPath, folderKey, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (!string.IsNullOrEmpty(folderKey) &&
+                ranges.FolderUniqueIdByPath.TryGetValue(folderKey, out Guid observedIdAtPath) &&
+                observedIdAtPath != expectedFolderId)
+                return true;
+        }
+
+        if (ranges.FolderCensusComplete &&
+            !string.IsNullOrEmpty(folderKey) &&
+            !ranges.ObservedFolderKeys.Contains(folderKey))
+            return true;
+
         return false;
     }
 
@@ -1798,7 +1823,11 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     StringComparer.Ordinal))
                 Capped();
             else if (!IsComplete(collection.Validation.Outcome) && IsComplete(requestOutcome))
+            {
                 requestOutcome = collection.Validation.Outcome;
+                gapCode ??= collection.Validation.GapCodes.FirstOrDefault(code => !string.IsNullOrWhiteSpace(code))
+                            ?? collection.Pages.LastOrDefault(page => !string.IsNullOrWhiteSpace(page.Page.ErrorCode))?.Page.ErrorCode;
+            }
             return collection;
         }
 
@@ -1808,6 +1837,8 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             gapCode ??= code;
             ReferenceCollector.AddGap(read + ":" + code);
         }
+
+        bool folderRecordMalformed = false;
 
         static bool HasConsistentParent(string url, string parent)
         {
@@ -1887,11 +1918,19 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 {
                     RangeFolder folder = RangeFolder.From(item);
                     if (string.IsNullOrWhiteSpace(folder.Url))
+                    {
+                        folderRecordMalformed = true;
                         RecordMalformed("folder_url_missing");
+                    }
                     else if (!HasConsistentParent(folder.Url, folder.Parent))
+                    {
+                        folderRecordMalformed = true;
                         RecordMalformed("folder_parent_invalid");
+                    }
                     else
+                    {
                         folders.Add(folder);
+                    }
                 }
             }
             else
@@ -1905,11 +1944,19 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     {
                         RangeFolder folder = RangeFolder.From(item);
                         if (string.IsNullOrWhiteSpace(folder.Url))
+                        {
+                            folderRecordMalformed = true;
                             RecordMalformed("folder_url_missing");
+                        }
                         else if (!HasConsistentParent(folder.Url, folder.Parent))
+                        {
+                            folderRecordMalformed = true;
                             RecordMalformed("folder_parent_invalid");
+                        }
                         else
+                        {
                             folders.Add(folder);
+                        }
                     }
                     else if (string.Equals(
                                  Path.GetExtension(PropertyString(item, "FileLeafRef") ?? PropertyString(item, "FileRef")),
@@ -1927,6 +1974,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 }
             }
         }
+
+        // Capture whether every item-ID range across [1..top] completed without malformed/dropped folder records
+        // before non-library reference lookups run; absence-based reconciliation requires a complete folder census.
+        bool folderCensusComplete = IsComplete(requestOutcome) && !folderRecordMalformed;
 
         // Non-library lists store their view and form .aspx files directly in the list root (outside /Forms) and not
         // as list items. Resolve declared view/form ASPX files authoritatively via GetFileByServerRelativePath so they
@@ -2076,17 +2127,22 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 requestOutcome = MergeOutcome(requestOutcome, nonLibraryOutcome);
         }
 
-        // Verify every acquired folder and page has a reachable parent chain from the owning list root AND reconcile
-        // the range hierarchy against already-enumerated/scheduled folders so a concurrent folder rename (e.g.,
-        // OldFolder -> NewFolder after root enumeration cached OldFolder) never strands pages under an unscheduled
-        // folder while leaving the range read Complete/Recovered. Iterative memoized check guarantees O(folders + pages).
+        // Verify acquired range hierarchy and reconcile against scheduled/cached folder identities:
+        // - Positive identity contradictions (same path with a different GUID, same GUID at a different path, or a
+        //   newly appearing folder under an already-cached parent) fire even on partial range reads.
+        // - Absence checks (unreachable parents or missing triggering folder) require a complete folder census so
+        //   failed/denied/capped reads preserve their real acquisition outcome and gap code.
         string listRootKey = FolderKey(owner?.FolderUrl ?? scope.FolderUrl);
         HashSet<string> observedFolderKeys = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<Guid, string> folderPathByUniqueId = new();
+        Dictionary<string, Guid> folderUniqueIdByPath = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> conflictedFolderKeys = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<Guid> conflictedFolderIds = new();
         if (!string.IsNullOrEmpty(listRootKey))
         {
             observedFolderKeys.Add(listRootKey);
             Dictionary<string, string> folderParents = new(StringComparer.OrdinalIgnoreCase);
+            bool positiveFolderConflict = false;
             foreach (RangeFolder f in folders)
             {
                 string folderKey = FolderKey(f.Url);
@@ -2094,109 +2150,157 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 observedFolderKeys.Add(folderKey);
                 folderParents.TryAdd(folderKey, FolderKey(f.Parent));
                 if (Guid.TryParse(f.UniqueId, out Guid folderGuid) && folderGuid != Guid.Empty)
-                    folderPathByUniqueId.TryAdd(folderGuid, folderKey);
-            }
-
-            Dictionary<string, bool> reachableCache = new(StringComparer.OrdinalIgnoreCase)
-            {
-                [listRootKey] = true,
-            };
-
-            bool IsReachableFromRoot(string folderKey)
-            {
-                if (string.IsNullOrEmpty(folderKey)) return false;
-                if (reachableCache.TryGetValue(folderKey, out bool cached)) return cached;
-                List<string> chain = new();
-                HashSet<string> visiting = new(StringComparer.OrdinalIgnoreCase);
-                string cursor = folderKey;
-                bool reached = false;
-                while (!string.IsNullOrEmpty(cursor))
                 {
-                    if (reachableCache.TryGetValue(cursor, out bool knownResult))
+                    if (folderUniqueIdByPath.TryGetValue(folderKey, out Guid existingGuidAtPath) &&
+                        existingGuidAtPath != folderGuid)
                     {
-                        reached = knownResult;
-                        break;
+                        conflictedFolderKeys.Add(folderKey);
+                        conflictedFolderIds.Add(existingGuidAtPath);
+                        conflictedFolderIds.Add(folderGuid);
+                        positiveFolderConflict = true;
+                    }
+                    else
+                    {
+                        folderUniqueIdByPath[folderKey] = folderGuid;
                     }
 
-                    if (!visiting.Add(cursor))
+                    if (folderPathByUniqueId.TryGetValue(folderGuid, out string existingPathForGuid) &&
+                        !string.Equals(existingPathForGuid, folderKey, StringComparison.OrdinalIgnoreCase))
                     {
-                        reached = false;
-                        break;
+                        conflictedFolderIds.Add(folderGuid);
+                        conflictedFolderKeys.Add(existingPathForGuid);
+                        conflictedFolderKeys.Add(folderKey);
+                        positiveFolderConflict = true;
                     }
-
-                    chain.Add(cursor);
-                    if (!folderParents.TryGetValue(cursor, out string parentKey))
+                    else
                     {
-                        reached = false;
-                        break;
+                        folderPathByUniqueId[folderGuid] = folderKey;
                     }
-
-                    cursor = parentKey;
-                }
-
-                foreach (string node in chain) reachableCache[node] = reached;
-                return reached;
-            }
-
-            foreach (RangeFolder f in folders)
-            {
-                if (!IsReachableFromRoot(FolderKey(f.Url)))
-                {
-                    RecordMalformed("folder_parent_unreachable");
-                    break;
                 }
             }
 
-            foreach (RangePage p in pages)
+            if (folderCensusComplete)
             {
-                if (!IsReachableFromRoot(FolderKey(p.Folder)))
+                Dictionary<string, bool> reachableCache = new(StringComparer.OrdinalIgnoreCase)
                 {
-                    RecordMalformed("file_parent_unreachable");
-                    break;
-                }
-            }
+                    [listRootKey] = true,
+                };
 
-            // Reconcile triggering folder identity and already-cached parent folder enumerations against the range
-            // hierarchy so a renamed/moved triggering subfolder or newly appearing sibling under an already-cached
-            // parent cannot silently omit pages behind a Complete/Recovered surface.
-            string triggerKey = FolderKey(scope.FolderUrl);
-            bool triggerMissing = !string.IsNullOrEmpty(triggerKey) && !observedFolderKeys.Contains(triggerKey);
-            bool triggerGuidMoved = MetadataGuid(scope.Metadata, "folderUniqueId") is Guid triggerGuid &&
-                                    folderPathByUniqueId.TryGetValue(triggerGuid, out string movedPath) &&
-                                    !string.Equals(movedPath, triggerKey, StringComparison.OrdinalIgnoreCase);
-            if (triggerMissing || triggerGuidMoved)
-            {
-                RecordMalformed(DiscoveryGapCodes.ChangedDuringScan);
-            }
-            else if (folders.Count > 0)
-            {
-                string authority = scope.WebUrl.GetLeftPart(UriPartial.Authority);
-                Dictionary<string, HashSet<string>> cachedChildrenByParent = null;
+                bool IsReachableFromRoot(string folderKey)
+                {
+                    if (string.IsNullOrEmpty(folderKey)) return false;
+                    if (reachableCache.TryGetValue(folderKey, out bool cached)) return cached;
+                    List<string> chain = new();
+                    HashSet<string> visiting = new(StringComparer.OrdinalIgnoreCase);
+                    string cursor = folderKey;
+                    bool reached = false;
+                    while (!string.IsNullOrEmpty(cursor))
+                    {
+                        if (reachableCache.TryGetValue(cursor, out bool knownResult))
+                        {
+                            reached = knownResult;
+                            break;
+                        }
+
+                        if (!visiting.Add(cursor))
+                        {
+                            reached = false;
+                            break;
+                        }
+
+                        chain.Add(cursor);
+                        if (!folderParents.TryGetValue(cursor, out string parentKey))
+                        {
+                            reached = false;
+                            break;
+                        }
+
+                        cursor = parentKey;
+                    }
+
+                    foreach (string node in chain) reachableCache[node] = reached;
+                    return reached;
+                }
+
                 foreach (RangeFolder f in folders)
                 {
+                    if (!IsReachableFromRoot(FolderKey(f.Url)))
+                    {
+                        RecordMalformed("folder_parent_unreachable");
+                        break;
+                    }
+                }
+
+                foreach (RangePage p in pages)
+                {
+                    if (!IsReachableFromRoot(FolderKey(p.Folder)))
+                    {
+                        RecordMalformed("file_parent_unreachable");
+                        break;
+                    }
+                }
+            }
+
+            string triggerKey = FolderKey(scope.FolderUrl);
+            Guid? triggerGuid = MetadataGuid(scope.Metadata, "folderUniqueId");
+            bool triggerGuidMoved = triggerGuid is Guid expectedTriggerGuid &&
+                                    folderPathByUniqueId.TryGetValue(expectedTriggerGuid, out string movedPath) &&
+                                    !string.Equals(movedPath, triggerKey, StringComparison.OrdinalIgnoreCase);
+            bool triggerPathReplaced = triggerGuid is Guid expectedPathGuid &&
+                                       !string.IsNullOrEmpty(triggerKey) &&
+                                       folderUniqueIdByPath.TryGetValue(triggerKey, out Guid observedPathGuid) &&
+                                       observedPathGuid != expectedPathGuid;
+            bool triggerMissing = folderCensusComplete &&
+                                  !string.IsNullOrEmpty(triggerKey) &&
+                                  !observedFolderKeys.Contains(triggerKey);
+            bool changedDuringScan = positiveFolderConflict || triggerGuidMoved || triggerPathReplaced || triggerMissing;
+            if (folders.Count > 0)
+            {
+                string authority = scope.WebUrl.GetLeftPart(UriPartial.Authority);
+                Dictionary<string, Dictionary<string, Guid?>> cachedChildrenByParent = null;
+                foreach (RangeFolder f in folders)
+                {
+                    string folderKey = FolderKey(f.Url);
                     string parentPath = FolderKey(f.Parent);
-                    if (string.IsNullOrEmpty(parentPath)) continue;
+                    if (string.IsNullOrEmpty(folderKey) || string.IsNullOrEmpty(parentPath)) continue;
                     string parentCacheKey = authority + "|" + parentPath;
                     if (!folderCollections.TryGetValue(parentCacheKey, out LiveCollectionResult cachedParent))
                         continue;
                     cachedChildrenByParent ??= new(StringComparer.OrdinalIgnoreCase);
-                    if (!cachedChildrenByParent.TryGetValue(parentPath, out HashSet<string> cachedChildren))
+                    if (!cachedChildrenByParent.TryGetValue(parentPath, out Dictionary<string, Guid?> cachedChildren))
                     {
-                        cachedChildren = new(
-                            cachedParent.Items
-                                .Select(item => FolderKey(PropertyString(item, "ServerRelativeUrl")))
-                                .Where(path => !string.IsNullOrEmpty(path)),
-                            StringComparer.OrdinalIgnoreCase);
+                        cachedChildren = new(StringComparer.OrdinalIgnoreCase);
+                        foreach (JsonElement item in cachedParent.Items)
+                        {
+                            string childPath = FolderKey(PropertyString(item, "ServerRelativeUrl"));
+                            if (!string.IsNullOrEmpty(childPath))
+                                cachedChildren.TryAdd(childPath, PropertyGuid(item, "UniqueId"));
+                        }
+
                         cachedChildrenByParent[parentPath] = cachedChildren;
                     }
 
-                    if (!cachedChildren.Contains(FolderKey(f.Url)))
+                    if (!cachedChildren.TryGetValue(folderKey, out Guid? cachedChildGuid))
                     {
-                        RecordMalformed(DiscoveryGapCodes.ChangedDuringScan);
-                        break;
+                        changedDuringScan = true;
+                        continue;
+                    }
+
+                    if (cachedChildGuid is Guid expectedChildGuid &&
+                        Guid.TryParse(f.UniqueId, out Guid observedChildGuid) &&
+                        observedChildGuid != Guid.Empty &&
+                        observedChildGuid != expectedChildGuid)
+                    {
+                        conflictedFolderKeys.Add(folderKey);
+                        conflictedFolderIds.Add(expectedChildGuid);
+                        conflictedFolderIds.Add(observedChildGuid);
+                        changedDuringScan = true;
                     }
                 }
             }
+
+            if (changedDuringScan)
+                RecordMalformed(DiscoveryGapCodes.ChangedDuringScan);
         }
 
         // The setup path of a page served from a template, or whose customization status is unknown, is in its
@@ -2257,8 +2361,12 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             pages.ToLookup(page => FolderKey(page.Folder), StringComparer.OrdinalIgnoreCase),
             folders.Where(folder => folder.Url != null)
                 .ToLookup(folder => FolderKey(folder.Parent), StringComparer.OrdinalIgnoreCase),
+            folderCensusComplete,
             observedFolderKeys,
-            folderPathByUniqueId);
+            folderPathByUniqueId,
+            folderUniqueIdByPath,
+            conflictedFolderKeys,
+            conflictedFolderIds);
         itemRanges[listId] = result;
         Serilog.Log.Information(
             "[Discovery] list {List} of {Web} read by item ID ranges after {Cause}: {Pages} pages, " +
@@ -3192,8 +3300,12 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         IReadOnlyList<string> EvidenceRefs,
         ILookup<string, RangePage> Pages,
         ILookup<string, RangeFolder> Folders,
+        bool FolderCensusComplete,
         IReadOnlySet<string> ObservedFolderKeys,
-        IReadOnlyDictionary<Guid, string> FolderPathByUniqueId);
+        IReadOnlyDictionary<Guid, string> FolderPathByUniqueId,
+        IReadOnlyDictionary<string, Guid> FolderUniqueIdByPath,
+        IReadOnlySet<string> ConflictedFolderKeys,
+        IReadOnlySet<Guid> ConflictedFolderIds);
 
     /// <summary>A page found by item ID ranges, with the request that found it and what its own read added.</summary>
     private sealed record RangePage(
