@@ -595,8 +595,9 @@ namespace PnP.Scanning.Core.Scanners
                 await dbContext.SaveChangesAsync();
 
                 // Audit log usage collection — replaces the legacy SharePoint Search page-usage pipeline.
-                // Skipped when --skipusageinformation is passed, matching the semantics of the old flag.
-                if (!Options.SkipUsageInformation)
+                // Skipped when --skipusageinformation is passed, matching the semantics of the old flag, and when
+                // pages are not assessed: usage is counted per page, and its queries can take up to 90 minutes.
+                if (Options.CollectsUsageInformation)
                 {
                     Authentication.AuthenticationManager authManager = ScanManager.GetScanAuthenticationManager(ScanId);
                     Storage.Scan scan = dbContext.Scans.FirstOrDefault(p => p.ScanId == ScanId);
