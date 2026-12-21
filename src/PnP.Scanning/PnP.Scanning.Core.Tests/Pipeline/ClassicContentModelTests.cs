@@ -321,6 +321,117 @@ public sealed class ClassicContentModelTests
     }
 
     /// <summary>
+    /// Verifies that an ASPX page declaring a parsed custom/unmapped handler keeps Experience = Unknown in physical
+    /// file analysis (aspx.csv) and is excluded from classicpages.csv without marking FileInventory Unknown or emitting
+    /// a report warning.
+    /// </summary>
+    [Fact]
+    public async Task Parsed_unmapped_handler_keeps_web_file_inventory_analyzed_and_zero_report_warning()
+    {
+        using StoreCase data = new("classic-unmapped-handler-analyzed");
+        ClassicContentFixture source = new();
+        byte[] knownBytes = Encoding.UTF8.GetBytes("<%@ Page Inherits=\"System.Web.UI.Page\" %>");
+        byte[] customBytes = Encoding.UTF8.GetBytes("<%@ Page Inherits=\"Contoso.Custom.Page\" %>");
+        Guid customFileId = Guid.NewGuid();
+        source.TransformInventory = inventory => inventory with
+        {
+            Files = inventory.Files!
+                .Select(file => file.AspxEvidenceJson == null && file.ServerRelativeUrl?.EndsWith(".aspx", StringComparison.OrdinalIgnoreCase) == true
+                    ? new PhysicalFileFacts
+                    {
+                        ScanId = file.ScanId,
+                        SiteCollectionId = file.SiteCollectionId,
+                        WebId = file.WebId,
+                        ListId = file.ListId,
+                        FolderUniqueId = file.FolderUniqueId,
+                        ListItemId = file.ListItemId,
+                        FileUniqueId = file.FileUniqueId,
+                        SiteUrl = file.SiteUrl,
+                        WebUrl = file.WebUrl,
+                        FileName = file.FileName,
+                        ServerRelativeUrl = file.ServerRelativeUrl,
+                        FileReadState = file.FileReadState,
+                        CoverageState = file.CoverageState,
+                        ItemMetadataReadState = file.ItemMetadataReadState,
+                        NoExecuteReadState = file.NoExecuteReadState,
+                        AspxEvidenceJson = JsonSerializer.Serialize(
+                            new AspxPageEvidence(
+                                "Available",
+                                null,
+                                null,
+                                "PendingAnalysis",
+                                null,
+                                null,
+                                null,
+                                false,
+                                false,
+                                false,
+                                "Complete",
+                                DateTime.UnixEpoch,
+                                knownBytes)),
+                    }
+                    : file)
+                .Append(new PhysicalFileFacts
+                {
+                    ScanId = inventory.Files![0].ScanId,
+                    SiteCollectionId = ClassicContentFixture.SiteCollectionId,
+                    WebId = ClassicContentFixture.WebId,
+                    FileUniqueId = customFileId,
+                    SiteUrl = ClassicContentFixture.Site,
+                    WebUrl = "/",
+                    FileName = "custom-unmapped.aspx",
+                    ServerRelativeUrl = "/sites/a/custom-unmapped.aspx",
+                    FileReadState = "Complete",
+                    CoverageState = "Observed",
+                    ItemMetadataReadState = "NotRequested",
+                    NoExecuteReadState = "NotRequested",
+                    AspxEvidenceJson = JsonSerializer.Serialize(
+                        new AspxPageEvidence(
+                            "Available",
+                            null,
+                            null,
+                            "PendingAnalysis",
+                            null,
+                            null,
+                            null,
+                            false,
+                            false,
+                            false,
+                            "Complete",
+                            DateTime.UnixEpoch,
+                            customBytes)),
+                })
+                .ToArray(),
+        };
+
+        TestExecution execution = await StartAsync(data, source);
+        await AssertStatusAsync(data, execution, ScanStatus.Finished);
+        ClassicCompatibilityPayload publication = await PublicationAsync(data, execution.AssessmentId);
+
+        PhysicalFileAnalysis customAnalysis = PhysicalFileAnalysisRules.Analyze(
+            CollectionJson.Convert<PhysicalFileFacts>(
+                publication.Files.Single(file => file.FileUniqueId == customFileId)));
+        Assert.Equal("Unknown", customAnalysis.Classification?.Experience);
+        Assert.Equal("UnmappedHandler", customAnalysis.Classification?.Reason);
+
+        using ScanContext db = data.Store.CreateContext(execution.AssessmentId);
+        AnalysisResultRow inventoryResult = (await db.AnalysisResults.ToListAsync()).Single(row =>
+            new VersionedJson(row.PayloadJson).Value.GetProperty("kind").GetString() == "FileInventory");
+        Assert.Equal(AnalysisOutcome.Analyzed, inventoryResult.Outcome);
+
+        UnclassifiedPages.Counts reportCounts =
+            await ClassicReportCsvProjection.CountUnclassifiedPagesAsync(db, execution.AssessmentId);
+        Assert.Equal(0, reportCounts.Total);
+        Assert.Null(reportCounts.Warning);
+        ClassicReportSource? reportSource =
+            await PipelineStore.ReadClassicReportSourceAsync(db, execution.AssessmentId, CancellationToken.None);
+        Assert.NotNull(reportSource);
+        Assert.DoesNotContain(
+            ClassicReportCsvProjection.SelectPages(reportSource!),
+            row => row.FileUniqueId == customFileId);
+    }
+
+    /// <summary>
     /// Verifies a Posts list that declares no display form finishes the assessment: each post is addressed through
     /// SharePoint's list form redirect and keeps its own report row.
     /// </summary>

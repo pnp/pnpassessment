@@ -128,8 +128,8 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             // The shared rule decides, as for the report warning and the Summary: a lookup of metadata only, a
             // listing the second listing recovered and a refusal a reviewed rule expects are no gap.
             bool incomplete = CoverageGapRules.AnyGap(input.Evidence);
-            // A page the classifier cannot place leaves the files of the web not all assessed too. The result names
-            // each such page and why, instead of the words of a web whose files were all classified.
+            // A page whose source or list role could not be determined leaves the files of the web not all assessed
+            // too. Parsed unmapped handlers stay Experience = Unknown in aspx.csv without marking the web unassessed.
             UnclassifiedPages.Entry[] unclassified = files
                 .Where(file => UnclassifiedPages.IsUnclassified(file.Classification))
                 .Select(file =>

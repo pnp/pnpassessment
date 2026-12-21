@@ -6,12 +6,13 @@ using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 namespace PnP.Scanning.Core.ClassicPages.Analysis.Page;
 
 /// <summary>
-/// Words the pages the classifier cannot place: an .aspx file whose page class is not one the assessment knows, whose
-/// source was not read, or whose list role (list view, list form, catalog file) was not read. Such a page has the
-/// experience Unknown, the report cannot say whether the retirement of classic pages affects it, and the analysis of
-/// its web's files is Unknown, so the web counts as an item not assessed. classicpages.csv holds such a page only when
-/// its page class is one it selects (a page without a list role read), with the experience Unknown. The analysis
-/// result of the web and the warning of the <c>report</c> command name them with these words.
+/// Words the pages the classifier cannot place because required evidence is missing or unparseable: an .aspx file whose
+/// page source was not read or could not be parsed (<c>HandlerUnavailable</c>), or whose list role (list view, list
+/// form, catalog file) was not read (<c>RoleEvidenceIncomplete</c>). Such a page has the experience Unknown, the report
+/// cannot say whether the retirement of classic pages affects it, and the analysis of its web's files is Unknown, so
+/// the web counts as an item not assessed. A page that declares a parsed handler outside the known classic/modern list
+/// (<c>UnmappedHandler</c>) is retained in aspx.csv with experience Unknown and does not warn or mark its web
+/// unassessed.
 /// </summary>
 internal static class UnclassifiedPages
 {
@@ -21,9 +22,14 @@ internal static class UnclassifiedPages
     /// <summary>One page of a web that the classifier cannot place, with the classifier's reason.</summary>
     internal sealed record Entry(string? Url, string Reason, string? Handler, string? SourceReadState = null);
 
-    /// <summary>Whether the classifier could not place the file: its experience is Unknown.</summary>
+    /// <summary>
+    /// Whether the classifier could not place the file due to missing or unparseable evidence. Parsed custom/unmapped
+    /// handlers (<c>UnmappedHandler</c>) remain <c>Experience = Unknown</c> in aspx.csv without warning or marking the
+    /// web unassessed.
+    /// </summary>
     internal static bool IsUnclassified(AspxPageClassification? classification) =>
-        classification?.Experience == "Unknown";
+        classification?.Experience == "Unknown" &&
+        !string.Equals(classification.Reason, "UnmappedHandler", StringComparison.Ordinal);
 
     /// <summary>
     /// The page class a file declares, from its stored ASPX evidence: parsed from its source when the source bytes are
@@ -49,9 +55,6 @@ internal static class UnclassifiedPages
     internal static string Cause(string reason, string? handler, string? sourceReadState = null) =>
         reason switch
         {
-            "UnmappedHandler" => handler == null
-                ? "declares a page class the assessment does not know"
-                : "declares the page class '" + handler + "', which the assessment does not know",
             "HandlerUnavailable" => string.Equals(sourceReadState, "Available", StringComparison.Ordinal)
                 ? "has page source whose page class could not be parsed"
                 : "has no page source read, so its page class is not known",
@@ -81,12 +84,9 @@ internal static class UnclassifiedPages
                "RoleReadState.";
     }
 
-    /// <summary>The pages of an assessment that the classifier cannot place, counted by cause.</summary>
+    /// <summary>The pages of an assessment that the classifier cannot place due to missing/unparseable evidence, counted by cause.</summary>
     internal sealed class Counts
     {
-        /// <summary>Pages whose page class is not one the assessment knows.</summary>
-        internal int UnknownClass { get; private set; }
-
         /// <summary>Pages whose source was not read.</summary>
         internal int NoSource { get; private set; }
 
@@ -97,14 +97,15 @@ internal static class UnclassifiedPages
         internal int NoRole { get; private set; }
 
         /// <summary>All such pages.</summary>
-        internal int Total => UnknownClass + NoSource + UnparseableSource + NoRole;
+        internal int Total => NoSource + UnparseableSource + NoRole;
 
-        /// <summary>Counts one file by the classifier's reason; null (a file it could place) counts nothing.</summary>
+        /// <summary>Counts one file by the classifier's reason; null or UnmappedHandler counts nothing.</summary>
         internal void Add(string? reason, string? sourceReadState = null)
         {
             switch (reason)
             {
                 case null:
+                case "UnmappedHandler":
                     return;
                 case "HandlerUnavailable":
                     if (string.Equals(sourceReadState, "Available", StringComparison.Ordinal))
@@ -114,9 +115,6 @@ internal static class UnclassifiedPages
                     return;
                 case "RoleEvidenceIncomplete":
                     NoRole++;
-                    return;
-                default:
-                    UnknownClass++;
                     return;
             }
         }
@@ -131,9 +129,6 @@ internal static class UnclassifiedPages
             {
                 if (Total == 0) return null;
                 List<string> causes = [];
-                if (UnknownClass > 0)
-                    causes.Add(UnknownClass.ToString(CultureInfo.InvariantCulture) +
-                               " declare a page class the assessment does not know");
                 if (NoSource > 0)
                     causes.Add(NoSource.ToString(CultureInfo.InvariantCulture) + " have no page source read");
                 if (UnparseableSource > 0)

@@ -540,13 +540,13 @@ namespace PnP.Scanning.Core.Services
                     await responseStream.WriteAsync(
                         new ReportStatus { Status = unclassified.Warning, Type = Constants.MessageWarning });
                     Log.Warning(
-                        "{Count} page(s) could not be classified for assessment {ScanId}: {UnknownClass} with a page " +
-                        "class the assessment does not know, {NoSource} without a page source read, {NoRole} without " +
-                        "a list role read",
+                        "{Count} page(s) could not be classified for assessment {ScanId}: {NoSource} without a page " +
+                        "source read, {UnparseableSource} with unparseable page source, {NoRole} without a list role " +
+                        "read",
                         unclassified.Total,
                         scanId,
-                        unclassified.UnknownClass,
                         unclassified.NoSource,
+                        unclassified.UnparseableSource,
                         unclassified.NoRole);
                 }
 

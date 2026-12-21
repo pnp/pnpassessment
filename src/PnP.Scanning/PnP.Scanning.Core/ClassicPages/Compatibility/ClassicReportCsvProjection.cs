@@ -576,10 +576,9 @@ internal static class ClassicReportCsvProjection
         string? SkipReason);
 
     /// <summary>
-    /// Counts, by cause, the .aspx files of an assessment that the classifier cannot place (their experience is
-    /// Unknown: a page class the assessment does not know, no page source read, or no list role read). The files are
-    /// read one at a time. The web that holds such a page counts as an item not assessed; the <c>report</c> command
-    /// says how many there are and why.
+    /// Counts, by cause, the .aspx files of an assessment that the classifier cannot place because required evidence is
+    /// missing or unparseable (no page source read, unparseable page source, or no list role read). Parsed unmapped
+    /// handlers stay Experience = Unknown in aspx.csv without warning. The files are read one at a time.
     /// </summary>
     internal static async Task<Analysis.Page.UnclassifiedPages.Counts> CountUnclassifiedPagesAsync(
         ScanContext context,

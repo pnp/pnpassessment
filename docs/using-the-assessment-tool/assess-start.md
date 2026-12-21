@@ -76,7 +76,7 @@ Task | CLI
 -----|------
 Assess again the site collections a Classic page assessment could not read completely | microsoft365-assessment.exe start --mode Classic --classicinclude Pages --authmode application <br> --tenant contoso.sharepoint.com --applicationid <application id> <br> --certpath "My&#124;CurrentUser&#124;<certificate thumbprint>" <br> --sitesfile "C:\Microsoft365AssessmentTool\sitesagain.txt"
 
-The new assessment has its own id and its own report; the first assessment and its report are unchanged. A location that throttling or a timeout cut short, and a page whose source could not be read, are read again. A page whose page class the assessment does not know is read the same way and stays unclassified.
+The new assessment has its own id and its own report; the first assessment and its report are unchanged. A location that throttling or a timeout cut short, and a page whose source or list role could not be read, are read again.
 
 ## Authentication configuration
 
