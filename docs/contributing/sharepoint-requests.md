@@ -293,7 +293,7 @@ The first listing of the files of a folder.
 - **Bound**: the folder. Nothing else narrows the rows SharePoint reads.
 - **Above 5,000 items**: fails. The threshold is decided from the folder's item count before the query runs.
 - **Requests**: per folder, `ceil(F / 1000) + 1`, or 1 for an empty folder. Per library, the sum over its root folder and every subfolder.
-- **Retries**: see [Discovery listings (REST)](#discovery-listings-rest). HTTP 500 and 504 are not retried. A failed or denied end starts PhysicalFolderFilesAuthorityFallback. A timeout or a size limit does not.
+- **Retries**: see [Discovery listings (REST)](#discovery-listings-rest). HTTP 500 is not retried. Under the collection policy, HTTP 504, timeouts, transport failures and interrupted response streams are retried up to three times within the attempt limit. A failed, denied, truncated or unknown first listing triggers `PhysicalFolderFilesAuthorityFallback` (or [ListItemRangesAuthority](#listitemrangesauthority) for a threshold/unknown failure inside a list), except when the first listing observed a file with a missing `UniqueId`.
 - **Known failures**:
   - A folder holding more than 5,000 items: HTTP 500, `-2147024860, Microsoft.SharePoint.SPQueryThrottledException`.
   - A folder outside any list (the web root folder, folders at the root of a web, content type folders under `_cts`) listed with the list item expand: HTTP 500, `-2146232832, Microsoft.SharePoint.SPException` ("The object specified does not belong to a list."). That happens only when the lists of the web were not read completely (in 1.17.1, always). The reduced listing then answers; it does not select `Properties`, so a file it alone found that is served from a template carries `setup_path_not_read`, and the first listing is written `Recovered`.
@@ -337,7 +337,7 @@ The first listing of the files of the `Forms` folder of a list.
 The reduced second listing of the files of a folder.
 
 - **Where**: `SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync` (second attempt).
-- **When**: the first listing ended failed or denied: any HTTP error status, a request given up because of throttling, or a transport error. Not after a timeout or a size limit.
+- **When**: the first listing ended failed or denied (any HTTP error status, throttling exhaustion, or transport error), or ended truncated or unknown without a missing-file-identity gap, except when the list switches to [ListItemRangesAuthority](#listitemrangesauthority) instead.
 - **Request**: the same folder endpoint with `$select=UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,Length` and no `$expand`, plus `$orderby=Name asc&$skip=<offset>&$top=1000`.
 - **Paging**: as DocumentLibraryFilesAuthority.
 - **Bound**: the folder.

@@ -250,15 +250,20 @@ internal sealed class AssessmentDiscoveryWriter
         try
         {
             using ScanContext db = createContext();
-            List<ClassicPageDiscovery> allRows = await db.ClassicPageDiscoveries.AsNoTracking()
-                .Where(row => row.ScanId == scanId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
+            DiscoveryEvidenceRules.CoverageAccumulator accumulator = new();
+            await foreach (ClassicPageDiscovery row in db.ClassicPageDiscoveries.AsNoTracking()
+                               .Where(row => row.ScanId == scanId && row.RecordKey != "summary:coverage")
+                               .OrderBy(row => row.SiteUrl)
+                               .ThenBy(row => row.WebUrl)
+                               .AsAsyncEnumerable()
+                               .WithCancellation(cancellationToken)
+                               .ConfigureAwait(false))
+            {
+                accumulator.Add(DiscoveryEvidenceMapper.FromLegacy(row));
+            }
+
             ClassicPageDiscovery current = DiscoveryEvidenceMapper.ToLegacy(
-                DiscoveryEvidenceRules.BuildCoverage(
-                    scanId,
-                    allRows.Select(DiscoveryEvidenceMapper.FromLegacy).ToArray(),
-                    DateTime.UtcNow));
+                accumulator.Build(scanId, DateTime.UtcNow));
             DiscoveryVerdict verdict = Enum.Parse<DiscoveryVerdict>(current.DiscoveryStatus);
             ClassicPageDiscovery summary = await db.ClassicPageDiscoveries.FindAsync(
                     new object[] { scanId, "summary:coverage" },
@@ -300,7 +305,8 @@ internal sealed class AssessmentDiscoveryWriter
                 row.Url,
                 row.ListId,
                 row.ErrorCodes,
-                row.RowType))
+                row.RowType,
+                row.FolderUniqueId))
             .ToListAsync()
             .ConfigureAwait(false);
         open.RemoveAll(row => CoverageGapRules.MetadataOnly(row.RowType, row.ObservationMethod, row.ErrorCodes));

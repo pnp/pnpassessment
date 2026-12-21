@@ -19,7 +19,7 @@ internal static class UnclassifiedPages
     internal const int NamedPages = 3;
 
     /// <summary>One page of a web that the classifier cannot place, with the classifier's reason.</summary>
-    internal sealed record Entry(string? Url, string Reason, string? Handler);
+    internal sealed record Entry(string? Url, string Reason, string? Handler, string? SourceReadState = null);
 
     /// <summary>Whether the classifier could not place the file: its experience is Unknown.</summary>
     internal static bool IsUnclassified(AspxPageClassification? classification) =>
@@ -38,14 +38,23 @@ internal static class UnclassifiedPages
             : evidence?.PageHandler;
     }
 
+    /// <summary>Reads the stored SourceReadState from ASPX evidence, or null when no evidence is stored.</summary>
+    internal static string? SourceReadState(string? aspxEvidenceJson)
+    {
+        if (aspxEvidenceJson == null) return null;
+        return JsonSerializer.Deserialize<AspxPageEvidence>(aspxEvidenceJson)?.SourceReadState;
+    }
+
     /// <summary>Says why the classifier could not place one page, in the words of a person reading the report.</summary>
-    internal static string Cause(string reason, string? handler) =>
+    internal static string Cause(string reason, string? handler, string? sourceReadState = null) =>
         reason switch
         {
             "UnmappedHandler" => handler == null
                 ? "declares a page class the assessment does not know"
                 : "declares the page class '" + handler + "', which the assessment does not know",
-            "HandlerUnavailable" => "has no page source read, so its page class is not known",
+            "HandlerUnavailable" => string.Equals(sourceReadState, "Available", StringComparison.Ordinal)
+                ? "has page source whose page class could not be parsed"
+                : "has no page source read, so its page class is not known",
             "RoleEvidenceIncomplete" =>
                 "has no list role read, so whether it is a list view, a list form or a catalog file is not known",
             _ => "could not be classified (" + reason + ")",
@@ -61,7 +70,7 @@ internal static class UnclassifiedPages
         string named = string.Join(
             "; ",
             pages.Take(NamedPages).Select(page => "'" + (page.Url ?? "(no address)") + "' " +
-                                                  Cause(page.Reason, page.Handler)));
+                                                  Cause(page.Reason, page.Handler, page.SourceReadState)));
         string more = pages.Count > NamedPages
             ? "; and " + (pages.Count - NamedPages).ToString(CultureInfo.InvariantCulture) + " more"
             : "";
@@ -81,21 +90,27 @@ internal static class UnclassifiedPages
         /// <summary>Pages whose source was not read.</summary>
         internal int NoSource { get; private set; }
 
+        /// <summary>Pages whose source was read, but whose page class could not be parsed.</summary>
+        internal int UnparseableSource { get; private set; }
+
         /// <summary>Pages whose list role was not read.</summary>
         internal int NoRole { get; private set; }
 
         /// <summary>All such pages.</summary>
-        internal int Total => UnknownClass + NoSource + NoRole;
+        internal int Total => UnknownClass + NoSource + UnparseableSource + NoRole;
 
         /// <summary>Counts one file by the classifier's reason; null (a file it could place) counts nothing.</summary>
-        internal void Add(string? reason)
+        internal void Add(string? reason, string? sourceReadState = null)
         {
             switch (reason)
             {
                 case null:
                     return;
                 case "HandlerUnavailable":
-                    NoSource++;
+                    if (string.Equals(sourceReadState, "Available", StringComparison.Ordinal))
+                        UnparseableSource++;
+                    else
+                        NoSource++;
                     return;
                 case "RoleEvidenceIncomplete":
                     NoRole++;
@@ -121,6 +136,9 @@ internal static class UnclassifiedPages
                                " declare a page class the assessment does not know");
                 if (NoSource > 0)
                     causes.Add(NoSource.ToString(CultureInfo.InvariantCulture) + " have no page source read");
+                if (UnparseableSource > 0)
+                    causes.Add(UnparseableSource.ToString(CultureInfo.InvariantCulture) +
+                               " have page source whose page class could not be parsed");
                 if (NoRole > 0)
                     causes.Add(NoRole.ToString(CultureInfo.InvariantCulture) + " have no list role read");
                 return Total.ToString(CultureInfo.InvariantCulture) +

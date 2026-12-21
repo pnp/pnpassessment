@@ -141,6 +141,68 @@ public class UnclassifiedPagesTests
         Assert.Null(UnclassifiedPages.Handler(file.AspxEvidenceJson));
     }
 
+    /// <summary>
+    /// M7: Acquired source that failed directive parsing is described as unparseable source rather than "no page source read".
+    /// </summary>
+    [Fact]
+    public void Acquired_but_unparseable_source_is_distinguished_from_unread_source()
+    {
+        SPFile unparseable = File("corrupt.aspx");
+        unparseable.AspxEvidenceJson = JsonSerializer.Serialize(
+            new AspxPageEvidence(
+                "Available",
+                "abc",
+                null,
+                "Unresolved",
+                null,
+                "MalformedPageDirective",
+                null,
+                false,
+                false,
+                false,
+                "Complete",
+                DateTime.UnixEpoch));
+
+        string? reason = ClassicReportCsvProjection.UnclassifiedReason(unparseable, out string? sourceState);
+        Assert.Equal("HandlerUnavailable", reason);
+        Assert.Equal("Available", sourceState);
+
+        UnclassifiedPages.Counts counts = new();
+        counts.Add(reason, sourceState);
+        counts.Add("HandlerUnavailable", "Failed");
+        Assert.Equal(2, counts.Total);
+        Assert.Equal(1, counts.UnparseableSource);
+        Assert.Equal(1, counts.NoSource);
+        Assert.Contains("1 have page source whose page class could not be parsed", counts.Warning, StringComparison.Ordinal);
+        Assert.Contains("1 have no page source read", counts.Warning, StringComparison.Ordinal);
+
+        string described = UnclassifiedPages.Describe(
+        [
+            new UnclassifiedPages.Entry("/sites/a/Pages/corrupt.aspx", "HandlerUnavailable", null, "Available"),
+        ]);
+        Assert.Contains("whose page class could not be parsed", described, StringComparison.Ordinal);
+        Assert.DoesNotContain("has no page source read", described, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// M8: Report unclassified-page counting uses the exact same ServerRelativeUrl .aspx predicate as PhysicalFileAnalysisRules.
+    /// </summary>
+    [Fact]
+    public void Report_counter_matches_analyzer_when_filename_and_path_disagree()
+    {
+        SPFile missingPath = File("page.aspx");
+        missingPath.ServerRelativeUrl = null;
+        Assert.Null(ClassicReportCsvProjection.UnclassifiedReason(missingPath));
+
+        SPFile nonAspxPath = File("page.aspx");
+        nonAspxPath.ServerRelativeUrl = "/sites/a/Pages/page.txt";
+        Assert.Null(ClassicReportCsvProjection.UnclassifiedReason(nonAspxPath));
+
+        SPFile aspxPath = File("renamed-no-ext");
+        aspxPath.ServerRelativeUrl = "/sites/a/Pages/actual.aspx";
+        Assert.Equal("HandlerUnavailable", ClassicReportCsvProjection.UnclassifiedReason(aspxPath));
+    }
+
     private static SPFile File(string name) =>
         new()
         {

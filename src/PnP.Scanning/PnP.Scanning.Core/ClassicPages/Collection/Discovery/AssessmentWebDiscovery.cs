@@ -52,12 +52,14 @@ internal sealed class AssessmentWebDiscovery
                 "The Classic Web worker requires a Web-rooted discovery provider.",
                 nameof(provider));
 
+        Dictionary<string, DiscoveryScopeRegistration> registeredScopes = new(StringComparer.Ordinal);
         try
         {
             Queue<DiscoveryScopeRegistration> pending = new Queue<DiscoveryScopeRegistration>();
             HashSet<string> scheduled = new HashSet<string>(StringComparer.Ordinal);
             pending.Enqueue(provider.RootScope);
             scheduled.Add(provider.RootScope.ScopeKey);
+            registeredScopes[provider.RootScope.ScopeKey] = provider.RootScope;
             await writer.WriteAsync(new[] { Scope(provider.RootScope) }, cancellationToken).ConfigureAwait(false);
             while (pending.TryDequeue(out DiscoveryScopeRegistration scope))
             {
@@ -128,6 +130,7 @@ internal sealed class AssessmentWebDiscovery
                 foreach (DiscoveryScopeRegistration child in children.ObservedChildren)
                 {
                     if (!scheduled.Add(child.ScopeKey)) continue;
+                    registeredScopes[child.ScopeKey] = child;
                     rows.Add(Scope(child));
                     pending.Enqueue(child);
                 }
@@ -165,7 +168,8 @@ internal sealed class AssessmentWebDiscovery
                 IEnumerable<DiscoveryEvidence> pagination = collector.ReadPaginationEvidence()
                     .Select(page => RecoverPage(PaginationEvidence(page), page, recovered));
                 IEnumerable<DiscoveryEvidence> gaps =
-                    collector.ReadGaps().Select(gap => RecoverGap(GapEvidence(gap), gap, recovered));
+                    collector.ReadGaps()
+                        .Select(gap => RecoverGap(GapEvidence(gap, observed, registeredScopes), gap, recovered));
                 await writer.WriteAsync(
                         surfaces.Concat(references).Concat(pagination).Concat(gaps),
                         CancellationToken.None)
@@ -359,6 +363,8 @@ internal sealed class AssessmentWebDiscovery
 
         if (SetupPathEvidence.Unknown(record))
             AddError(row, "ReadFiles", SetupPathEvidence.NotReadCode, SetupPathEvidence.NotReadDetail);
+        if (SetupPathEvidence.ListItemMetadataOmitted(record))
+            AddError(row, "ReadFiles", SetupPathEvidence.ListItemNotReadCode, SetupPathEvidence.ListItemNotReadDetail);
 
         return row;
     }
@@ -483,14 +489,17 @@ internal sealed class AssessmentWebDiscovery
 
     /// <summary>
     /// Writes the gap a recovered listing left (its paging token repeated or was lost, its pages did not chain) as
-    /// Recovered: another read of the folder completed, so nothing is missing behind it. Its code stays.
+    /// Recovered: another read of the folder completed, so nothing is missing behind it. Missing physical file identity
+    /// gaps are never recovered. Its code stays.
     /// </summary>
     private static DiscoveryEvidence RecoverGap(
         DiscoveryEvidence row,
         string gap,
         IReadOnlyDictionary<string, Recovery> recovered)
     {
-        if (gap != null && recovered.Keys.Any(surfaceId => gap.StartsWith(surfaceId + ":", StringComparison.Ordinal)))
+        if (gap != null &&
+            !gap.EndsWith(":file_unique_id_missing_or_invalid", StringComparison.Ordinal) &&
+            recovered.Keys.Any(surfaceId => gap.StartsWith(surfaceId + ":", StringComparison.Ordinal)))
             row.DiscoveryStatus = RecoveredStatus;
         return row;
     }
@@ -593,21 +602,87 @@ internal sealed class AssessmentWebDiscovery
         };
     }
 
-    /// <summary>Retains an acquisition gap independently of any discovered physical Page.</summary>
-    private DiscoveryEvidence GapEvidence(string gap) =>
-        new()
+    /// <summary>
+    /// Retains an acquisition gap independently of any discovered physical Page, binding it to its owning scope when
+    /// known so request-level diagnostics do not count as extra locations beside their folder or list.
+    /// </summary>
+    private DiscoveryEvidence GapEvidence(
+        string gap,
+        IReadOnlyCollection<AspxSurfaceDenominatorRow> observed,
+        IReadOnlyDictionary<string, DiscoveryScopeRegistration> registeredScopes)
+    {
+        string parentScopeKey = null;
+        string url = null;
+        Guid? listId = null;
+        Guid? folderUniqueId = null;
+
+        if (!string.IsNullOrEmpty(gap))
+        {
+            AspxSurfaceDenominatorRow matchedSurface = null;
+            foreach (AspxSurfaceDenominatorRow surface in observed)
+            {
+                if (!string.IsNullOrEmpty(surface.SurfaceId) &&
+                    gap.StartsWith(surface.SurfaceId + ":", StringComparison.Ordinal) &&
+                    (matchedSurface == null || surface.SurfaceId.Length > matchedSurface.SurfaceId.Length))
+                {
+                    matchedSurface = surface;
+                }
+            }
+
+            if (matchedSurface?.ScopeKey != null)
+            {
+                parentScopeKey = "scope:" + matchedSurface.ScopeKey;
+                if (registeredScopes.TryGetValue(matchedSurface.ScopeKey, out DiscoveryScopeRegistration ownerScope))
+                {
+                    url = ownerScope.Locator;
+                    listId = MetadataGuid(ownerScope, "listId");
+                    folderUniqueId = MetadataGuid(ownerScope, "folderUniqueId");
+                }
+            }
+            else if (gap.StartsWith("item-ranges:", StringComparison.Ordinal))
+            {
+                // Associate list-level range gaps ("item-ranges:<listGuid>:<code...>") with the owning range scope.
+                int secondColon = gap.IndexOf(':', "item-ranges:".Length);
+                if (secondColon > "item-ranges:".Length &&
+                    Guid.TryParse(gap.AsSpan("item-ranges:".Length, secondColon - "item-ranges:".Length), out Guid parsedList))
+                {
+                    listId = parsedList;
+                    string prefix = "item-ranges:" + parsedList.ToString("D") + ":";
+                    AspxSurfaceDenominatorRow rangeSurface = observed.FirstOrDefault(s =>
+                        s.ScopeKey != null &&
+                        s.SurfaceId != null &&
+                        s.SurfaceId.StartsWith(prefix, StringComparison.Ordinal));
+                    if (rangeSurface?.ScopeKey != null)
+                    {
+                        parentScopeKey = "scope:" + rangeSurface.ScopeKey;
+                        if (registeredScopes.TryGetValue(rangeSurface.ScopeKey, out DiscoveryScopeRegistration ownerScope))
+                        {
+                            url = ownerScope.Locator;
+                            folderUniqueId = MetadataGuid(ownerScope, "folderUniqueId");
+                        }
+                    }
+                }
+            }
+        }
+
+        return new()
         {
             ScanId = scanId,
             SiteUrl = siteUrl,
             WebUrl = webUrl,
             RecordKey = "gap:" + DiscoveryHash.Of(siteUrl, webUrl, gap),
+            ParentScopeKey = parentScopeKey,
             RowType = DiscoveryRowType.Gap,
             ScopeType = "Evidence",
+            Url = url,
+            ListId = listId,
+            FolderUniqueId = folderUniqueId,
             DiscoveryStatus = "Unknown",
             ErrorStage = "AcquisitionEvidence",
             ErrorCodes = gap,
             ObservedAtUtc = DateTime.UtcNow,
         };
+    }
 
     /// <summary>Serializes native acquisition evidence with the existing explicit enum-label options.</summary>
     private static string EvidenceJson<T>(T value) => JsonSerializer.Serialize(value, EvidenceJsonOptions);

@@ -130,8 +130,8 @@ public sealed class IncompleteListingRulesTests
     }
 
     /// <summary>
-    /// Checks that one folder reached by two routes, from the web's root folder and from its library, is one location
-    /// of one list, whatever the case or the escapes of its address, and that its requests count with it.
+    /// Checks that one folder reached by two routes, from the web's root folder (URI-derived) and from its library
+    /// (SharePoint-returned), is one location of one list, and that its requests count with it.
     /// </summary>
     [Fact]
     public void OneFolderReachedByTwoRoutesIsOneLocation()
@@ -139,8 +139,9 @@ public sealed class IncompleteListingRulesTests
         Guid library = Guid.NewGuid();
         CoverageGapRules.OpenRow[] open =
         {
-            Folder("scope:from-root", "/sites/a/Shared Documents/big", library),
-            Folder("scope:from-list", "/sites/a/shared%20documents/BIG/", library),
+            new(Site, Web, "scope:from-root", "scope:web", "Folder", "WebRootFiles", null, "Failed",
+                "/sites/a/shared%20documents/BIG/", library),
+            Folder("scope:from-list", "/sites/a/Shared Documents/big", library),
             Request("files-root", "from-root", "DocumentLibraryFilesAuthority"),
             Request("folders-list", "from-list", "RecursiveFolderAuthority"),
             Folder("scope:other", "/sites/a/Shared Documents/other", library),
@@ -152,6 +153,123 @@ public sealed class IncompleteListingRulesTests
         tally.Locations.Should().Be(2);
         tally.Lists.Should().Be(1);
         tally.SiteCollections.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Checks that two distinct folders named "Project A" and "Project%20A" stay distinct locations, both when their
+    /// SharePoint FolderUniqueIds differ and when only SharePoint-returned server-relative paths are present.
+    /// </summary>
+    [Fact]
+    public void LiteralPercentFolderNamesStayDistinctLocations()
+    {
+        Guid library = Guid.NewGuid();
+        CoverageGapRules.LocationTally pathOnly = new();
+        pathOnly.Add(
+            new[]
+            {
+                Folder("scope:space", "/sites/a/Shared Documents/Project A", library),
+                Folder("scope:percent", "/sites/a/Shared Documents/Project%20A", library),
+            },
+            Completed());
+        pathOnly.Locations.Should().Be(2);
+
+        Guid idSpace = Guid.NewGuid();
+        Guid idPercent = Guid.NewGuid();
+        CoverageGapRules.LocationTally withGuids = new();
+        withGuids.Add(
+            new[]
+            {
+                new CoverageGapRules.OpenRow(Site, Web, "scope:space", "scope:web", "Folder", "RawListLibraryFiles",
+                    null, "Failed", "/sites/a/Shared Documents/Project A", library, null, "Scope", idSpace),
+                new CoverageGapRules.OpenRow(Site, Web, "scope:percent", "scope:web", "Folder", "RawListLibraryFiles",
+                    null, "Failed", "/sites/a/Shared Documents/Project%20A", library, null, "Scope", idPercent),
+                // Same folder reached by a second route with identical FolderUniqueId deduplicates to 1.
+                new CoverageGapRules.OpenRow(Site, Web, "scope:percent-dup", "scope:web", "Folder", "WebRootFiles",
+                    null, "Failed", "/sites/a/Shared%20Documents/Project%2520A", library, null, "Scope", idPercent),
+            },
+            Completed());
+        withGuids.Locations.Should().Be(2);
+    }
+
+    /// <summary>
+    /// Checks that LocationTally and CoverageAccumulator stream in O(1 Web / 1 Site) memory across many sites and webs
+    /// rather than retaining every open row or location tenant-wide.
+    /// </summary>
+    [Fact]
+    public void LocationTallyAndCoverageAccumulatorStayBoundedInMemoryAcrossManySites()
+    {
+        CoverageGapRules.LocationTally tally = new();
+        DiscoveryEvidenceRules.CoverageAccumulator accumulator = new();
+        accumulator.Add(new DiscoveryEvidence
+        {
+            SiteUrl = "",
+            WebUrl = "",
+            RecordKey = "assessment:site-selection",
+            RowType = DiscoveryRowType.Scope,
+            ScopeType = "SiteSelection",
+            DiscoveryStatus = "Complete",
+            ObservedChildCount = 200,
+        });
+
+        for (int siteIndex = 0; siteIndex < 200; siteIndex++)
+        {
+            string siteUrl = $"https://contoso.sharepoint.com/sites/s{siteIndex:D4}";
+            Guid listId = Guid.NewGuid();
+            for (int webIndex = 0; webIndex < 2; webIndex++)
+            {
+                string webUrl = webIndex == 0 ? "/" : "/sub";
+                string key = $"scope:big-{siteIndex}-{webIndex}";
+                string path = $"/sites/s{siteIndex:D4}{(webIndex == 0 ? "" : "/sub")}/Shared Documents/big";
+                tally.Add(
+                    new[]
+                    {
+                        new CoverageGapRules.OpenRow(siteUrl, webUrl, key, "scope:web", "Folder", "RawListLibraryFiles",
+                            null, "Failed", path, listId, "scope_failed", "Scope", Guid.NewGuid()),
+                    },
+                    new HashSet<(string, string, string)>());
+                accumulator.Add(new DiscoveryEvidence
+                {
+                    SiteUrl = siteUrl,
+                    WebUrl = webUrl,
+                    RecordKey = key,
+                    ParentScopeKey = "scope:web",
+                    RowType = DiscoveryRowType.Scope,
+                    ScopeType = "Folder",
+                    Url = path,
+                    ListId = listId,
+                    FolderUniqueId = Guid.NewGuid(),
+                    ObservationMethod = "RawListLibraryFiles",
+                    DiscoveryStatus = "Failed",
+                    ErrorCodes = "scope_failed",
+                });
+                accumulator.Add(new DiscoveryEvidence
+                {
+                    SiteUrl = siteUrl,
+                    WebUrl = webUrl,
+                    RecordKey = $"surface:second-{siteIndex}-{webIndex}",
+                    ParentScopeKey = $"scope:recovered-{siteIndex}-{webIndex}",
+                    RowType = DiscoveryRowType.Scope,
+                    ScopeType = "Surface",
+                    ObservationMethod = CoverageGapRules.SecondFileListing,
+                    DiscoveryStatus = "Complete",
+                });
+                accumulator.FlushCurrentWeb();
+            }
+        }
+
+        DiscoveryEvidence summary = accumulator.Build(Guid.NewGuid(), DateTime.UtcNow);
+        tally.Locations.Should().Be(400);
+        tally.Lists.Should().Be(200);
+        tally.SiteCollections.Should().Be(200);
+        tally.RetainedLocationEntries.Should().BeLessThanOrEqualTo(1);
+        tally.RetainedListEntries.Should().BeLessThanOrEqualTo(1);
+        accumulator.BufferedRowCount.Should().Be(0);
+        accumulator.RetainedLocationEntries.Should().BeLessThanOrEqualTo(1);
+        accumulator.RetainedListEntries.Should().BeLessThanOrEqualTo(1);
+        summary.DiscoveryStatus.Should().Be("Incomplete");
+        summary.EvidenceJson.Should().Contain("\"incompleteScopeCount\":400");
+        summary.EvidenceJson.Should().Contain("\"incompleteListCount\":200");
+        summary.EvidenceJson.Should().Contain("\"incompleteSiteCollectionCount\":200");
     }
 
     /// <summary>Checks that the tally counts the lists and site collections of the locations it holds, across webs.</summary>

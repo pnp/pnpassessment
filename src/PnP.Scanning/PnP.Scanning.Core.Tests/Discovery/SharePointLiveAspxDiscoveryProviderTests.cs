@@ -997,6 +997,8 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         /// <summary>The path a folder read answers for the path it was sent; SharePoint answers the decoded path.</summary>
         internal Func<string, string> AnsweredFolderPath { get; set; } = path => path;
 
+        internal bool FailItems { get; set; }
+
         internal List<string> FolderReadPaths { get; } = new();
 
         /// <summary>Applies Files top/offset controls independently of Folders continuations while retaining denial, truncation and cancellation fixtures.</summary>
@@ -1017,7 +1019,10 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             bool secondPage = requestUri.Query.Contains("$skiptoken=second", StringComparison.Ordinal);
             if (path.EndsWith("/items", StringComparison.Ordinal))
             {
-                (items, next) = ItemsFor(requestUri);
+                if (FailItems)
+                    (outcome, code) = (DiscoveryTerminalOutcome.Failed, "fixture_items_failed");
+                else
+                    (items, next) = ItemsFor(requestUri);
             }
             else if (path.EndsWith("GetFileByServerRelativePath(decodedUrl=@u)", StringComparison.Ordinal))
             {

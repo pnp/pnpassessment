@@ -69,6 +69,73 @@ internal static class FilePageSourceReader
     {
         WebListIndex index = listIndex ?? new WebListIndex(pnp);
         SdkList? list = page.ListId is Guid listId ? index.FindById(listId) : null;
+        bool listItemOmitted = list != null && page.ListItemId == null &&
+                               SetupPathEvidence.HasCode(page.ErrorCodes, SetupPathEvidence.ListItemNotReadCode);
+        SourceReadState? itemLookupFailure = null;
+        if (listItemOmitted && !string.IsNullOrWhiteSpace(page.Url))
+        {
+            // The reduced folder listing omitted ListItemAllFields. Attempt one bounded single-file lookup to recover
+            // the backing list item ID (or confirm structural absence) before falling back to file-level assessment.
+            try
+            {
+                Microsoft.SharePoint.Client.File csomFile = CsomFileLocator.GetFile(csom.Web, page.Url);
+                Microsoft.SharePoint.Client.ListItem csomItem = csomFile.ListItemAllFields;
+                csom.Load(csomItem, item => item.Id);
+                await csom.ExecuteQueryAsync();
+                if (csomItem.ServerObjectIsNull == true)
+                {
+                    listItemOmitted = false;
+                }
+                else if (csomItem.Id > 0)
+                {
+                    page = new DiscoveryEvidence
+                    {
+                        ScanId = page.ScanId,
+                        SiteUrl = page.SiteUrl,
+                        WebUrl = page.WebUrl,
+                        RecordKey = page.RecordKey,
+                        RowType = page.RowType,
+                        ScopeType = page.ScopeType,
+                        ParentScopeKey = page.ParentScopeKey,
+                        Url = page.Url,
+                        SiteCollectionId = page.SiteCollectionId,
+                        WebId = page.WebId,
+                        ListId = page.ListId,
+                        FolderUniqueId = page.FolderUniqueId,
+                        FileUniqueId = page.FileUniqueId,
+                        ListItemId = csomItem.Id,
+                        FileName = page.FileName,
+                        ContentTypeId = page.ContentTypeId,
+                        PageType = page.PageType,
+                        CustomizedPageStatus = page.CustomizedPageStatus,
+                        SetupPath = page.SetupPath,
+                        HomePage = page.HomePage,
+                        LibraryHidden = page.LibraryHidden,
+                        ObservationMethod = page.ObservationMethod,
+                        DiscoveryStatus = page.DiscoveryStatus,
+                        AssessmentStatus = page.AssessmentStatus,
+                        ExpectedChildCount = page.ExpectedChildCount,
+                        ObservedChildCount = page.ObservedChildCount,
+                        ErrorStage = page.ErrorStage,
+                        ErrorCodes = page.ErrorCodes,
+                        ErrorDetail = page.ErrorDetail,
+                        EvidenceJson = page.EvidenceJson,
+                        ObservedAtUtc = page.ObservedAtUtc,
+                    };
+                    listItemOmitted = false;
+                }
+            }
+            catch (ServerException error) when (!token.IsCancellationRequested &&
+                                                error.ServerErrorTypeName == "Microsoft.SharePoint.SPException")
+            {
+                listItemOmitted = false;
+            }
+            catch (Exception error) when (!token.IsCancellationRequested)
+            {
+                itemLookupFailure = ClassicContentReader.Failure(error);
+            }
+        }
+
         if (list == null || page.ListItemId == null)
         {
             // Store at most the single matching list root (O(1) per file) rather than copying all Web list roots
@@ -80,9 +147,17 @@ internal static class FilePageSourceReader
                 if (matchedRoot != null) roots = [matchedRoot];
             }
 
-            FilePageEvidence? input = UnavailableFileEnrichment(web, page, SourceReadState.NotAttempted) with
+            SourceReadState metadataState = itemLookupFailure ?? (listItemOmitted
+                ? new SourceReadState(
+                    "NotAttempted",
+                    "ListItemAllFields was omitted by the reduced folder listing and the backing list item was not confirmed absent.")
+                : SourceReadState.NotAttempted);
+            FilePageEvidence? input = UnavailableFileEnrichment(web, page, metadataState) with
             {
-                FileLevelOnly = true, ListRootFolderUrls = roots, OwningListMatched = list != null
+                FileLevelOnly = true,
+                ListRootFolderUrls = roots,
+                OwningListMatched = list != null,
+                ListItemMetadataOmitted = listItemOmitted,
             };
             if (FileLevelPageProjection.FileLevelPageType(SetupPathClassifier.Classify(page.SetupPath)) == null)
                 return input;

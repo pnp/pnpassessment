@@ -1,5 +1,8 @@
 using FluentAssertions;
+using PnP.Scanning.Core.ClassicPages.Analysis.Page;
 using PnP.Scanning.Core.ClassicPages.Collection.Discovery;
+using PnP.Scanning.Core.ClassicPages.Compatibility;
+using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 using PnP.Scanning.Core.Discovery;
 using PnP.Scanning.Core.Services;
 using PnP.Scanning.Core.Storage;
@@ -209,6 +212,198 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         factory.Client.Requests.Count(uri => uri.AbsolutePath.EndsWith("/items", StringComparison.Ordinal))
             .Should()
             .Be(1000);
+    }
+
+    /// <summary>
+    /// H1: Range-derived folder surfaces reference the list's range-read manifest in O(1) space instead of embedding
+    /// every range request surface ID onto every folder.
+    /// </summary>
+    [Fact]
+    public async Task Range_derived_surfaces_reference_manifest_in_constant_size()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.LargeFolders.Add(RootPath);
+        factory.Client.ItemsPageSize = 2;
+        for (int i = 1; i <= 10; i++)
+            factory.Client.Items.Add(ItemRow(i, RootPath + $"/f{i}", folder: true));
+        for (int i = 11; i <= 20; i++)
+            factory.Client.Items.Add(ItemRow(i, RootPath + $"/f{i - 10}/p{i}.aspx"));
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, _) = await RunDiscoveryEngineAsync(provider);
+
+        ClassicPageDiscovery[] derived = rows
+            .Where(row => row.ObservationMethod is IncompleteListingRules.ItemRangesFiles or IncompleteListingRules.ItemRangesFolders)
+            .ToArray();
+        derived.Should().NotBeEmpty();
+        foreach (ClassicPageDiscovery surface in derived)
+        {
+            using JsonDocument doc = JsonDocument.Parse(surface.EvidenceJson);
+            string[] refs = doc.RootElement.GetProperty("evidenceRefs")
+                .EnumerateArray()
+                .Select(e => e.GetString())
+                .ToArray();
+            refs.Should().NotContain(r => r.StartsWith("item-ranges-surface=", StringComparison.Ordinal));
+            refs.Should().Contain(r => r.StartsWith("item-ranges-read=", StringComparison.Ordinal));
+            refs.Should().HaveCountLessThanOrEqualTo(5);
+        }
+    }
+
+    /// <summary>
+    /// H3: A failed range read triggered by one large folder does not poison the cache for small readable sibling
+    /// folders in the same library.
+    /// </summary>
+    [Fact]
+    public async Task A_failed_range_read_does_not_prevent_reading_small_sibling_folders()
+    {
+        using FolderFactory failing = new FolderFactory();
+        failing.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        failing.Client.FailItems = true;
+        failing.Client.Folders[RootPath] = new[]
+        {
+            FolderRow(RootPath + "/large-a"),
+            FolderRow(RootPath + "/small-b"),
+        };
+        failing.Client.LargeFolders.Add(RootPath + "/large-a");
+        failing.Client.Files[RootPath + "/small-b"] = new[] { FileRow(7, RootPath + "/small-b/ok.aspx") };
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(failing);
+
+        var (rows, _, _) = await RunDiscoveryEngineAsync(provider);
+
+        rows.Where(row => row.RowType == "Page").Select(row => row.Url)
+            .Should()
+            .Contain(RootPath + "/small-b/ok.aspx");
+    }
+
+    /// <summary>
+    /// H5: A large non-library list acquires physical view/form ASPX pages via authoritative GetFileByServerRelativePath
+    /// lookups and retains an explicit gap if a declared view/form file cannot be read.
+    /// </summary>
+    [Fact]
+    public async Task A_large_non_library_list_acquires_physical_views_and_retains_gap_when_unreadable()
+    {
+        using FolderFactory readable = new FolderFactory();
+        readable.Client.LargeFolders.Add(RootPath);
+        readable.Client.ReferencePath = RootPath + "/AllItems.aspx";
+        readable.Client.Items.Add(ItemRow(1, RootPath + "/1_.000"));
+        readable.Client.FileDetails[RootPath + "/AllItems.aspx"] = JsonSerializer.SerializeToElement(
+            new
+            {
+                UniqueId = Guid.Parse("aaaaaaaa-0000-0000-0000-000000000099"),
+                Name = "AllItems.aspx",
+                ServerRelativeUrl = RootPath + "/AllItems.aspx",
+                CustomizedPageStatus = 1,
+                Length = "42",
+                Properties = new Dictionary<string, string> { ["vti_x005f_setuppath"] = @"pages\viewpage.aspx" },
+            });
+        using SharePointLiveAspxDiscoveryProvider readableProvider = Provider(readable);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(readableProvider);
+
+        rows.Where(row => row.RowType == "Page").Select(row => row.Url).Should().Contain(RootPath + "/AllItems.aspx");
+        ClassicPageDiscovery allItems = rows.Single(row => row.RowType == "Page" && row.Url == RootPath + "/AllItems.aspx");
+        allItems.FileUniqueId.Should().Be(Guid.Parse("aaaaaaaa-0000-0000-0000-000000000099"));
+        allItems.SetupPath.Should().Be(@"pages\viewpage.aspx");
+        counted.Locations.Should().Be(0);
+
+        // When the authoritative file lookup fails (non-404), do not mark the listing Recovered; retain an open gap.
+        using FolderFactory unreadable = new FolderFactory();
+        unreadable.Client.LargeFolders.Add(RootPath);
+        unreadable.Client.ReferencePath = RootPath + "/DispForm.aspx";
+        unreadable.Client.Items.Add(ItemRow(1, RootPath + "/1_.000"));
+        using SharePointLiveAspxDiscoveryProvider unreadableProvider = Provider(unreadable);
+
+        var (badRows, _, badCounted) = await RunDiscoveryEngineAsync(unreadableProvider);
+
+        badRows.Where(row => row.RowType == "Page").Select(row => row.Url).Should().NotContain(RootPath + "/DispForm.aspx");
+        badCounted.Locations.Should().BeGreaterThan(0);
+    }
+
+    /// <summary>
+    /// H6: Missing File.UniqueId in range results downgrades the folder surface to Unknown, skips cache reuse, and
+    /// never marks the missing-identity gap as Recovered.
+    /// </summary>
+    [Fact]
+    public async Task Missing_file_identity_in_range_results_is_never_recovered()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.LargeFolders.Add(RootPath);
+        factory.Client.Items.Add(JsonSerializer.SerializeToElement(new
+        {
+            Id = 1,
+            FileRef = RootPath + "/missing-id.aspx",
+            FileDirRef = RootPath,
+            FileLeafRef = "missing-id.aspx",
+            FSObjType = 0,
+            UniqueId = string.Empty,
+            ContentTypeId = "0x0101",
+            File = new { CustomizedPageStatus = 0, Length = "10" },
+        }));
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(provider);
+
+        DiscoveryEvidence summary = BuildTestSummary(rows);
+        summary.DiscoveryStatus.Should().Be("Unknown");
+        counted.Locations.Should().BeGreaterThan(0);
+        rows.Where(row => row.RowType == "Gap" &&
+                          (row.ErrorCodes ?? string.Empty).Contains("file_unique_id_missing_or_invalid", StringComparison.Ordinal))
+            .Should()
+            .NotBeEmpty()
+            .And.OnlyContain(row => row.DiscoveryStatus == "Unknown");
+        rows.Where(row => row.ObservationMethod == IncompleteListingRules.ItemRangesFiles)
+            .Should()
+            .NotBeEmpty()
+            .And.OnlyContain(row => row.DiscoveryStatus == "Unknown");
+    }
+
+    /// <summary>
+    /// M1: A single capped range read counts as 1 incomplete location (1 list, 1 site collection) in both the report
+    /// warning and Summary rather than counting each request-level gap separately.
+    /// </summary>
+    [Fact]
+    public async Task A_capped_range_read_counts_as_one_incomplete_location_in_summary_and_warning()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.LargeFolders.Add(RootPath);
+        factory.Client.Items.Add(ItemRow(5_000_001, RootPath + "/last.aspx"));
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(provider);
+
+        counted.Locations.Should().Be(1);
+        counted.Lists.Should().Be(1);
+        counted.SiteCollections.Should().Be(1);
+        DiscoveryEvidence summary = BuildTestSummary(rows);
+        summary.DiscoveryStatus.Should().Be("Unknown");
+        using JsonDocument doc = JsonDocument.Parse(summary.EvidenceJson);
+        doc.RootElement.GetProperty("incompleteScopeCount").GetInt32().Should().Be(1);
+        doc.RootElement.GetProperty("incompleteListCount").GetInt32().Should().Be(1);
+        doc.RootElement.GetProperty("incompleteSiteCollectionCount").GetInt32().Should().Be(1);
+    }
+
+    /// <summary>Builds a Summary row from RunDiscoveryEngineAsync rows with a SiteSelection root scope.</summary>
+    private static DiscoveryEvidence BuildTestSummary(IReadOnlyList<ClassicPageDiscovery> rows)
+    {
+        Guid scan = rows[0].ScanId;
+        DiscoveryEvidence selection = new()
+        {
+            ScanId = scan,
+            SiteUrl = "",
+            WebUrl = "",
+            RecordKey = "assessment:site-selection",
+            RowType = DiscoveryRowType.Scope,
+            ScopeType = "SiteSelection",
+            DiscoveryStatus = "Complete",
+            ObservedChildCount = 1,
+        };
+        DiscoveryEvidence[] all = new[] { selection }
+            .Concat(rows.Select(DiscoveryEvidenceMapper.FromLegacy))
+            .ToArray();
+        return DiscoveryEvidenceRules.BuildCoverage(scan, all, DateTime.UtcNow);
     }
 
     /// <summary>

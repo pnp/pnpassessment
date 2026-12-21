@@ -367,7 +367,8 @@ internal static class ClassicCompatibility
             mappableWebPartPages += web.MappableWebPartPages;
             unmappedWebPartPages += web.UnmappedWebPartPages;
             uncustomizedHomePages += web.UncustomizedHomePages;
-            weightedMappingSum += web.AvgMappingPercentage * web.PagesWithWebParts;
+            int measuredWebPages = web.MappableWebPartPages + web.UnmappedWebPartPages;
+            weightedMappingSum += web.AvgMappingPercentage * measuredWebPages;
             classicWorkflows += web.ClassicWorkflows;
             classicInfoPathForms += web.ClassicInfoPathForms;
             classicExtensibilities += web.ClassicExtensibilities;
@@ -405,7 +406,9 @@ internal static class ClassicCompatibility
                 MappableWebPartPages = mappableWebPartPages,
                 UnmappedWebPartPages = unmappedWebPartPages,
                 UncustomizedHomePages = uncustomizedHomePages,
-                AvgMappingPercentage = pagesWithWebParts == 0 ? 0 : weightedMappingSum / pagesWithWebParts,
+                AvgMappingPercentage = (mappableWebPartPages + unmappedWebPartPages) == 0
+                    ? 0
+                    : weightedMappingSum / (mappableWebPartPages + unmappedWebPartPages),
                 ClassicWorkflows = classicWorkflows,
                 ClassicInfoPathForms = classicInfoPathForms,
                 ClassicExtensibilities = classicExtensibilities,

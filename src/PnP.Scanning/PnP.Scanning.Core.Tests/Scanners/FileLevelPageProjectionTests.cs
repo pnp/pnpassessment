@@ -214,6 +214,105 @@ public sealed class FileLevelPageProjectionTests
     }
 
     /// <summary>
+    /// R1: On a page with readable web parts alongside a malformed export XML or structurally empty export XML,
+    /// readable sibling parts are preserved rather than discarded.
+    /// </summary>
+    [Fact]
+    public void Malformed_or_empty_export_xml_on_one_part_keeps_readable_sibling_parts()
+    {
+        ClassicPageWebPartSource image = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            0,
+            "Image",
+            false,
+            false,
+            "All",
+            [],
+            "<webParts xmlns=\"http://schemas.microsoft.com/WebPart/v3\"><webPart><metaData><type name=\"Microsoft.SharePoint.WebPartPages.ImageWebPart, Microsoft.SharePoint, Version=16.0.0.0, Culture=neutral, PublicKeyToken=71e9bce111e9429c\" /></metaData></webPart></webParts>",
+            SourceReadState.Complete);
+        ClassicPageWebPartSource malformed = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            1,
+            "Malformed",
+            false,
+            false,
+            "All",
+            [],
+            "<webParts><broken",
+            SourceReadState.Complete);
+        ClassicPageWebPartSource emptyXml = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            2,
+            "EmptyXml",
+            false,
+            false,
+            "All",
+            [],
+            "<webParts />",
+            SourceReadState.Complete);
+
+        FilePageAnalysis output = Analyze(
+            Row("SiteTemplates\\STS\\default.aspx"),
+            SourceReadState.Complete,
+            [image, malformed, emptyXml]);
+
+        output.Page.Should().NotBeNull();
+        output.Page.AssessmentStatus.Should().Be("Complete");
+        output.Parts.Select(p => p.WebPartTitle).Should().Equal("Image", "Malformed", "EmptyXml");
+        output.Parts.Single(p => p.WebPartTitle == "Image").WebPartType.Should().Contain("ImageWebPart");
+        output.Parts.Single(p => p.WebPartTitle == "Malformed").WebPartType.Should().Be("Unknown");
+        output.Parts.Single(p => p.WebPartTitle == "EmptyXml").WebPartType.Should().Be("Unknown");
+        output.Discovery.ErrorDetail.Should().Contain("XmlException: ");
+    }
+
+    /// <summary>
+    /// M4: SiteSummaryAccumulator weights AvgMappingPercentage over the measurable population
+    /// (MappableWebPartPages + UnmappedWebPartPages) so partial web-part pages counted in PagesWithWebParts do not
+    /// dilute site-level average mapping percentage.
+    /// </summary>
+    [Fact]
+    public void Site_summary_weights_average_mapping_by_measurable_pages_not_withheld_partial_pages()
+    {
+        PnP.Scanning.Core.Storage.ClassicWebSummary webWithMeasuredAndPartial = new()
+        {
+            SiteUrl = Site,
+            WebUrl = "/",
+            Template = "STS#0",
+            PagesWithWebParts = 2,
+            MappableWebPartPages = 1,
+            UnmappedWebPartPages = 0,
+            AvgMappingPercentage = 100,
+        };
+        PnP.Scanning.Core.Storage.ClassicWebSummary webWithPartialOnly = new()
+        {
+            SiteUrl = Site,
+            WebUrl = "/sub",
+            Template = "STS#0",
+            PagesWithWebParts = 1,
+            MappableWebPartPages = 0,
+            UnmappedWebPartPages = 0,
+            AvgMappingPercentage = 0,
+        };
+
+        PnP.Scanning.Core.Storage.ClassicSiteSummary site = PnP.Scanning.Core.ClassicPages.Compatibility
+            .ClassicCompatibility.BuildSite(
+                Guid.NewGuid(),
+                Site,
+                [webWithMeasuredAndPartial, webWithPartialOnly]);
+
+        site.PagesWithWebParts.Should().Be(3);
+        site.MappableWebPartPages.Should().Be(1);
+        site.UnmappedWebPartPages.Should().Be(0);
+        site.AvgMappingPercentage.Should().Be(100);
+    }
+
+    /// <summary>
     /// A web part SharePoint cannot read the properties of (the list view web part of a list that is not there) is kept
     /// without them beside the parts read whole: the page is assessed, keeps both parts and says which one was not read.
     /// </summary>

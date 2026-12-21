@@ -1070,6 +1070,45 @@ public sealed class SharePointAspxRestTransportTests
         fixture.Delays.Should().Equal(TimeSpan.FromSeconds(1));
     }
 
+    /// <summary>
+    /// M6: Transient transport failures (HttpRequestException) and interrupted streams (IOException) are retried under
+    /// the collection policy and stop at the policy's retry/attempt limit.
+    /// </summary>
+    [Fact]
+    public async Task Transport_failures_and_incomplete_streams_are_retried_within_policy_limits()
+    {
+        // Connection reset (HttpRequestException) fails once then succeeds on retry.
+        using var resetFixture = new TransportFixture(5, TimeSpan.FromMinutes(10), 3);
+        resetFixture.Enqueue(HttpStatusCode.OK);
+        resetFixture.Handler.BeforeSend = attempt =>
+            resetFixture.Handler.SendError = attempt == 1 ? new HttpRequestException("connection reset") : null;
+        var recoveredReset = await resetFixture.ReadAsync();
+        recoveredReset.Outcome.Should().Be(DiscoveryTerminalOutcome.Complete);
+        recoveredReset.AttemptCount.Should().Be(2);
+        resetFixture.Handler.Requests.Should().HaveCount(2);
+        resetFixture.Delays.Should().Equal(TimeSpan.FromSeconds(1));
+
+        // Verify repeated HttpRequestException respects attempt limit (2 attempts).
+        using var cappedReset = new TransportFixture(2, TimeSpan.FromMinutes(10), 3);
+        cappedReset.Handler.SendError = new HttpRequestException("connection reset");
+        var failedReset = await cappedReset.ReadAsync();
+        failedReset.ErrorCode.Should().Be("json_transport_failure");
+        failedReset.AttemptCount.Should().Be(2);
+        cappedReset.Handler.Requests.Should().HaveCount(2);
+        cappedReset.Delays.Should().Equal(TimeSpan.FromSeconds(1));
+
+        // Interrupted response stream (IOException) fails once then succeeds on retry.
+        using var streamFixture = new TransportFixture(5, TimeSpan.FromMinutes(10), 3);
+        streamFixture.Enqueue(HttpStatusCode.OK);
+        streamFixture.Enqueue(HttpStatusCode.OK);
+        streamFixture.Streams[0].BeforeRead = () => throw new IOException("premature EOF");
+        var recovered = await streamFixture.ReadAsync();
+        recovered.Outcome.Should().Be(DiscoveryTerminalOutcome.Complete);
+        recovered.AttemptCount.Should().Be(2);
+        streamFixture.Handler.Requests.Should().HaveCount(2);
+        streamFixture.Delays.Should().Equal(TimeSpan.FromSeconds(1));
+    }
+
     /// <summary>Exercises GetPageAsync through an offline SDK context and proves discovery disposes only its owned HTTP client and granted context.</summary>
     [Theory]
     [InlineData(false)]

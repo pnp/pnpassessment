@@ -27,4 +27,5 @@ internal sealed record FilePageEvidence(
     string[]? ListRootFolderUrls = null,
     bool? OwningListMatched = null,
     ClassicPublishingLayoutSource? PublishingLayout = null,
-    Dictionary<string, SourceField>[]? ReturnedItems = null);
+    Dictionary<string, SourceField>[]? ReturnedItems = null,
+    bool ListItemMetadataOmitted = false);

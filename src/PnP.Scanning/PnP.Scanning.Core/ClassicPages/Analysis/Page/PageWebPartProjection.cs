@@ -54,12 +54,15 @@ internal static class PageWebPartProjection
 
     /// <summary>
     /// Builds ordered detached web-part rows from captured page fields, definitions, and original exports.
+    /// When <paramref name="partErrors"/> is supplied, malformed export XML on one web part is recorded per-part
+    /// instead of discarding readable sibling web parts.
     /// </summary>
     internal static List<ClassicPageWebPartRow> Build(
         ClassicPageRow page,
         FilePageEvidence source,
         bool exportProperties,
-        bool includeTitleBar = false)
+        bool includeTitleBar = false,
+        ICollection<string> partErrors = null)
     {
         string wiki = source.Fields.GetValueOrDefault("WikiField")?.Text;
         List<WebPartEntity> entities = new List<WebPartEntity>();
@@ -75,7 +78,7 @@ internal static class PageWebPartProjection
                 ClassicPageWebPartSource part =
                     source.WebParts.FirstOrDefault(x => x.ControlId == placeholder.ControlId);
                 if (part == null) continue;
-                WebPartEntity entity = Entity(part);
+                WebPartEntity entity = Entity(part, partErrors);
                 entity.ServerControlId = placeholder.Id;
                 entity.Row = placeholder.Row;
                 entity.Column = placeholder.Column;
@@ -107,7 +110,7 @@ internal static class PageWebPartProjection
                 if ((page.PageType == ClassicPageRules.WebPartPage || source.FileLevelOnly) && !includeTitleBar &&
                     part.ZoneId.Equals("TitleBar", StringComparison.OrdinalIgnoreCase))
                     continue;
-                WebPartEntity entity = Entity(part);
+                WebPartEntity entity = Entity(part, partErrors);
                 if (page.PageType == ClassicPageRules.WebPartPage || source.FileLevelOnly)
                 {
                     entity.Row = GetRow(part.ZoneId, layout);
@@ -124,18 +127,41 @@ internal static class PageWebPartProjection
     /// <summary>
     /// Restores a detached part entity and resolves its type from captured XML or properties.
     /// </summary>
-    private static WebPartEntity Entity(ClassicPageWebPartSource part)
+    private static WebPartEntity Entity(ClassicPageWebPartSource part, ICollection<string> partErrors)
     {
         Dictionary<string, object> properties = part.Properties.ToDictionary(x => x.Key, x => x.Value.ToValue());
+        string type;
+        if (part.ExportState.Succeeded)
+        {
+            try
+            {
+                type = GetTypeFromXml(part.ExportXml);
+            }
+            catch (System.Xml.XmlException ex) when (partErrors != null)
+            {
+                partErrors.Add(ex.GetType().Name + ": " + ex.Message);
+                type = part.PropertiesState is { Succeeded: false }
+                    ? "Unknown"
+                    : properties.Count > 0
+                        ? GetTypeFromProperties(properties)
+                        : "Unknown";
+            }
+        }
+        else if (part.PropertiesState is { Succeeded: false })
+        {
+            type = "Unknown";
+        }
+        else
+        {
+            type = GetTypeFromProperties(properties);
+        }
+
         return new WebPartEntity
         {
             Id = part.Id,
             ServerControlId = part.Id.ToString(),
             Title = part.Title,
-            // A part whose properties SharePoint could not read, and that was not exported, has no type to read.
-            Type = part.ExportState.Succeeded ? GetTypeFromXml(part.ExportXml)
-                : part.PropertiesState is { Succeeded: false } ? "Unknown"
-                : GetTypeFromProperties(properties),
+            Type = type,
             ZoneId = part.ZoneId,
             ZoneIndex = (uint)part.ZoneIndex,
             Order = part.ZoneIndex,
@@ -202,7 +228,13 @@ internal static class PageWebPartProjection
         if (!string.IsNullOrEmpty(webPartXml))
         {
             XElement xml = XElement.Parse(webPartXml);
-            XNamespace xmlns = xml.XPathSelectElement("*").GetDefaultNamespace();
+            XElement firstChild = xml.XPathSelectElement("*");
+            if (firstChild == null)
+            {
+                return type;
+            }
+
+            XNamespace xmlns = firstChild.GetDefaultNamespace();
             if (xmlns.NamespaceName.Equals(
                     "http://schemas.microsoft.com/WebPart/v3",
                     StringComparison.InvariantCultureIgnoreCase))

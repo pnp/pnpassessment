@@ -51,7 +51,8 @@ internal static class CoverageGapRules
         string? Url = null,
         Guid? ListId = null,
         string? ErrorCodes = null,
-        string? RowType = null);
+        string? RowType = null,
+        Guid? FolderUniqueId = null);
 
     /// <summary>Recognizes the statuses that count as success: Complete, Empty, PolicyExcluded and Recovered.</summary>
     internal static bool Succeeded(string? status) => status is "Complete" or "Empty" or "PolicyExcluded" or "Recovered";
@@ -95,7 +96,8 @@ internal static class CoverageGapRules
                 row.Url,
                 row.ListId,
                 row.ErrorCodes,
-                rowType)
+                rowType,
+                row.FolderUniqueId)
             : null;
     }
 
@@ -160,25 +162,46 @@ internal static class CoverageGapRules
     }
 
     /// <summary>
-    /// Counts the locations, the lists and the site collections that hold a gap. A location is the folder (or other
-    /// scope) a gap row stands for: the scope of a Scope row, the scope a request (Surface) row was sent for, or the
-    /// Gap row itself. The rows of one folder reached by two routes, from the web's root folder and from its list, are
-    /// one location: their scopes have the same address.
+    /// Identifies legacy surfaces/scopes suppressed in one web by a reviewed exclusion rule or completed second listing,
+    /// so paired pagination and reference receipts do not force an Incomplete verdict when zero locations remain.
+    /// </summary>
+    internal sealed record SuppressedRows(
+        HashSet<string> SurfaceIds,
+        HashSet<string> ExpectedScopeKeys,
+        HashSet<Guid> ExpectedRefusalListIds,
+        bool HasExpectedFormsRefusal);
+
+    /// <summary>
+    /// Counts the locations, the lists and the site collections that hold a gap in O(1 Web / 1 Site) memory when rows
+    /// are streamed in (SiteUrl, WebUrl) order. A location is the folder (or other scope) a gap row stands for: the
+    /// scope of a Scope row, the scope a request (Surface) or Gap row was recorded for, or the Gap row itself. The rows
+    /// of one folder reached by two routes, from the web's root folder and from its list, are one location.
     /// </summary>
     internal sealed class LocationTally
     {
-        private readonly HashSet<(string SiteUrl, string WebUrl, string Location)> locations = new();
-        private readonly HashSet<(string SiteUrl, Guid ListId)> lists = new();
-        private readonly HashSet<string> siteCollections = new(StringComparer.OrdinalIgnoreCase);
+        private int locationCount;
+        private int listCount;
+        private int siteCollectionCount;
+        private string? currentSite;
+        private string? currentWeb;
+        private bool currentSiteCounted;
+        private readonly HashSet<string> currentWebLocations = new(StringComparer.Ordinal);
+        private readonly HashSet<Guid> currentSiteLists = new();
 
         /// <summary>The number of locations whose files the inventory may lack.</summary>
-        internal int Locations => locations.Count;
+        internal int Locations => locationCount;
 
         /// <summary>The number of lists those locations belong to, where their scope names a list.</summary>
-        internal int Lists => lists.Count;
+        internal int Lists => listCount;
 
         /// <summary>The number of site collections those locations belong to.</summary>
-        internal int SiteCollections => siteCollections.Count;
+        internal int SiteCollections => siteCollectionCount;
+
+        /// <summary>Current in-memory location entries retained (bounded to one Web).</summary>
+        internal int RetainedLocationEntries => currentWebLocations.Count;
+
+        /// <summary>Current in-memory list entries retained (bounded to one Site).</summary>
+        internal int RetainedListEntries => currentSiteLists.Count;
 
         /// <summary>
         /// Adds the open rows of one or more webs and returns the rows that stay counted. Two kinds of rows hold no
@@ -190,9 +213,23 @@ internal static class CoverageGapRules
         /// </summary>
         internal IReadOnlyList<OpenRow> Add(
             IReadOnlyCollection<OpenRow> open,
+            IReadOnlySet<(string SiteUrl, string WebUrl, string ParentScopeKey)> secondListingCompleted) =>
+            AddWithSuppressed(open, secondListingCompleted).Counted;
+
+        /// <summary>
+        /// Adds the open rows of one or more webs, returning both the counted rows and the identifiers of rows
+        /// suppressed by reviewed exclusions or completed second listings.
+        /// </summary>
+        internal (IReadOnlyList<OpenRow> Counted, SuppressedRows Suppressed) AddWithSuppressed(
+            IReadOnlyCollection<OpenRow> open,
             IReadOnlySet<(string SiteUrl, string WebUrl, string ParentScopeKey)> secondListingCompleted)
         {
             OpenRow[] rows = open.ToArray();
+            if (rows.Length > 1 && HasMultipleWebs(rows))
+            {
+                Array.Sort(rows, CompareBySiteAndWeb);
+            }
+
             bool[] expected = new bool[rows.Length];
             Dictionary<(string, string, string), (int Open, int Expected)> requests = new();
             Dictionary<(string, string, string), OpenRow> scopes = new();
@@ -201,7 +238,8 @@ internal static class CoverageGapRules
                 OpenRow row = rows[index];
                 if (row.ScopeType != Surface)
                 {
-                    scopes.TryAdd((row.SiteUrl, row.WebUrl, row.RecordKey), row);
+                    if (row.RowType != "Gap")
+                        scopes.TryAdd((row.SiteUrl, row.WebUrl, row.RecordKey), row);
                     continue;
                 }
 
@@ -213,17 +251,39 @@ internal static class CoverageGapRules
             }
 
             List<OpenRow> counted = new();
+            HashSet<string> suppressedSurfaceIds = new(StringComparer.Ordinal);
+            HashSet<string> suppressedExpectedScopeKeys = new(StringComparer.Ordinal);
+            HashSet<Guid> expectedRefusalListIds = new();
+            bool hasExpectedFormsRefusal = false;
+
             for (int index = 0; index < rows.Length; index++)
             {
                 OpenRow row = rows[index];
-                if (expected[index]) continue;
+                if (expected[index])
+                {
+                    if (TrySurfaceId(row.EvidenceJson, out string? sid)) suppressedSurfaceIds.Add(sid!);
+                    if (row.ObservationMethod == "AllListFormsAuthority") hasExpectedFormsRefusal = true;
+                    if (row.ListId is Guid el && el != Guid.Empty) expectedRefusalListIds.Add(el);
+                    continue;
+                }
+
                 OpenRow place = row;
                 if (row.ScopeType == Surface)
                 {
                     if (row.ParentScopeKey != null && row.ObservationMethod != null &&
                         FirstFileListings.Contains(row.ObservationMethod) &&
                         secondListingCompleted.Contains((row.SiteUrl, row.WebUrl, row.ParentScopeKey)))
+                    {
+                        if (TrySurfaceId(row.EvidenceJson, out string? sid)) suppressedSurfaceIds.Add(sid!);
                         continue;
+                    }
+
+                    if (row.ParentScopeKey != null &&
+                        scopes.TryGetValue((row.SiteUrl, row.WebUrl, row.ParentScopeKey), out OpenRow? parent))
+                        place = parent;
+                }
+                else if (row.RowType == "Gap")
+                {
                     if (row.ParentScopeKey != null &&
                         scopes.TryGetValue((row.SiteUrl, row.WebUrl, row.ParentScopeKey), out OpenRow? parent))
                         place = parent;
@@ -231,28 +291,125 @@ internal static class CoverageGapRules
                 else if (requests.TryGetValue((row.SiteUrl, row.WebUrl, row.RecordKey), out var own) &&
                          own.Open == own.Expected)
                 {
+                    suppressedExpectedScopeKeys.Add(row.RecordKey);
+                    if (row.ListId is Guid sl && sl != Guid.Empty) expectedRefusalListIds.Add(sl);
                     continue;
                 }
 
                 counted.Add(row);
-                locations.Add((row.SiteUrl, row.WebUrl, LocationOf(place)));
-                if (place.ListId is Guid list && list != Guid.Empty) lists.Add((row.SiteUrl, list));
-                if (!string.IsNullOrEmpty(row.SiteUrl)) siteCollections.Add(row.SiteUrl.TrimEnd('/'));
+                AdvanceScope(row.SiteUrl, row.WebUrl);
+                if (currentWebLocations.Add(LocationOf(place))) locationCount++;
+                if (place.ListId is Guid list && list != Guid.Empty && currentSiteLists.Add(list)) listCount++;
+                string normalizedSite = NormalizeSiteKey(row.SiteUrl);
+                if (!string.IsNullOrEmpty(normalizedSite) && !currentSiteCounted)
+                {
+                    currentSiteCounted = true;
+                    siteCollectionCount++;
+                }
             }
 
-            return counted;
+            return (counted,
+                new SuppressedRows(
+                    suppressedSurfaceIds,
+                    suppressedExpectedScopeKeys,
+                    expectedRefusalListIds,
+                    hasExpectedFormsRefusal));
+        }
+
+        /// <summary>Advances the streaming (SiteUrl, WebUrl) window, releasing prior web/site sets immediately.</summary>
+        private void AdvanceScope(string siteUrl, string webUrl)
+        {
+            string normalizedSite = NormalizeSiteKey(siteUrl);
+            string web = webUrl ?? string.Empty;
+            if (!string.Equals(currentSite, normalizedSite, StringComparison.OrdinalIgnoreCase))
+            {
+                currentSite = normalizedSite;
+                currentWeb = web;
+                currentSiteCounted = false;
+                currentSiteLists.Clear();
+                currentWebLocations.Clear();
+            }
+            else if (!string.Equals(currentWeb, web, StringComparison.Ordinal))
+            {
+                currentWeb = web;
+                currentWebLocations.Clear();
+            }
+        }
+
+        private static string NormalizeSiteKey(string? siteUrl) =>
+            string.IsNullOrEmpty(siteUrl) ? string.Empty : siteUrl.TrimEnd('/');
+
+        private static bool HasMultipleWebs(OpenRow[] rows)
+        {
+            string firstSite = NormalizeSiteKey(rows[0].SiteUrl);
+            string firstWeb = rows[0].WebUrl ?? string.Empty;
+            for (int i = 1; i < rows.Length; i++)
+            {
+                if (!string.Equals(NormalizeSiteKey(rows[i].SiteUrl), firstSite, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(rows[i].WebUrl ?? string.Empty, firstWeb, StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static int CompareBySiteAndWeb(OpenRow left, OpenRow right)
+        {
+            int site = string.Compare(
+                NormalizeSiteKey(left.SiteUrl),
+                NormalizeSiteKey(right.SiteUrl),
+                StringComparison.OrdinalIgnoreCase);
+            return site != 0 ? site : string.Compare(left.WebUrl, right.WebUrl, StringComparison.Ordinal);
         }
 
         /// <summary>
-        /// Names the location of a counted row: the address of its scope, compared without case and escapes, or, for a
-        /// scope without an address, its key; a request whose scope is not open is located by its scope's key.
+        /// Names the location of a counted row: prefers stable observed FolderUniqueId; otherwise normalizes URI-derived
+        /// paths once while preserving literal percent sequences in SharePoint-returned server-relative paths; falls
+        /// back to parent scope key for Surface/Gap rows or record key.
         /// </summary>
         private static string LocationOf(OpenRow place)
         {
+            if (place.ScopeType != Surface && place.FolderUniqueId is Guid folderId && folderId != Guid.Empty)
+                return "folder:" + folderId.ToString("D");
             if (place.ScopeType != Surface && !string.IsNullOrWhiteSpace(place.Url))
-                return Uri.UnescapeDataString(place.Url).TrimEnd('/').ToLowerInvariant();
-            if (place.ScopeType == Surface && place.ParentScopeKey != null) return place.ParentScopeKey;
+            {
+                if (Uri.TryCreate(place.Url, UriKind.Absolute, out Uri? abs) &&
+                    (abs.Scheme == Uri.UriSchemeHttps || abs.Scheme == Uri.UriSchemeHttp))
+                    return (abs.GetLeftPart(UriPartial.Authority) + Uri.UnescapeDataString(abs.AbsolutePath))
+                        .TrimEnd('/')
+                        .ToLowerInvariant();
+                if (string.Equals(place.ObservationMethod, "WebRootFiles", StringComparison.Ordinal))
+                    return Uri.UnescapeDataString(place.Url).TrimEnd('/').ToLowerInvariant();
+                return place.Url.TrimEnd('/').ToLowerInvariant();
+            }
+
+            if ((place.ScopeType == Surface || place.RowType == "Gap") && place.ParentScopeKey != null)
+                return place.ParentScopeKey;
             return place.RecordKey;
+        }
+
+        /// <summary>Extracts the surfaceId property from a Surface row's EvidenceJson, if present.</summary>
+        private static bool TrySurfaceId(string? evidenceJson, out string? surfaceId)
+        {
+            surfaceId = null;
+            if (string.IsNullOrWhiteSpace(evidenceJson)) return false;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(evidenceJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("surfaceId", out JsonElement prop) &&
+                    prop.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrEmpty(prop.GetString()))
+                {
+                    surfaceId = prop.GetString();
+                    return true;
+                }
+            }
+            catch (JsonException)
+            {
+            }
+
+            return false;
         }
     }
 

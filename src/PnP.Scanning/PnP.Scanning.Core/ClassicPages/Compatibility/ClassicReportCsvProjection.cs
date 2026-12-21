@@ -352,10 +352,13 @@ internal static class ClassicReportCsvProjection
                     webSummary.ClassicBlogPages = kept.Count(page => page.PageType == "BlogPage");
                     webSummary.ClassicWebPartPages = kept.Count(page => page.PageType == "WebPartPage");
                     webSummary.ClassicPublishingPages = kept.Count(page => page.PageType == "PublishingPage");
-                    ClassicPageCsvRow[] measured = kept
-                        .Where(page => page.WebPartCount > 0 && page.MappingPercentage.HasValue)
+                    ClassicPageCsvRow[] withWebParts = kept
+                        .Where(page => page.WebPartCount > 0)
                         .ToArray();
-                    webSummary.PagesWithWebParts = measured.Length;
+                    ClassicPageCsvRow[] measured = withWebParts
+                        .Where(page => page.MappingPercentage.HasValue)
+                        .ToArray();
+                    webSummary.PagesWithWebParts = withWebParts.Length;
                     webSummary.MappableWebPartPages = measured.Count(page => page.MappingPercentage == 100);
                     webSummary.UnmappedWebPartPages = measured.Length - webSummary.MappableWebPartPages;
                     webSummary.AvgMappingPercentage = measured.Length == 0
@@ -588,25 +591,39 @@ internal static class ClassicReportCsvProjection
                            .Where(file => file.ScanId == assessmentId)
                            .AsAsyncEnumerable()
                            .WithCancellation(token))
-            counts.Add(UnclassifiedReason(facts));
+        {
+            string? reason = UnclassifiedReason(facts, out string? sourceReadState);
+            counts.Add(reason, sourceReadState);
+        }
         return counts;
     }
 
     /// <summary>
     /// The classifier's reason for an .aspx file it cannot place, from the stored facts aspx.csv shows (PageHandler,
-    /// ListTemplate, IsListView, IsListForm, IsCatalog), as the analysis of the web decides it; null for any other file.
+    /// ListTemplate, IsListView, IsListForm, IsCatalog), using the exact same ASPX path predicate and web-relative path
+    /// calculation as the analyzer; null for any other file.
     /// </summary>
-    internal static string? UnclassifiedReason(SPFile facts)
+    internal static string? UnclassifiedReason(SPFile facts) => UnclassifiedReason(facts, out _);
+
+    /// <summary>
+    /// The classifier's reason and stored SourceReadState for an .aspx file it cannot place; null for any other file.
+    /// </summary>
+    internal static string? UnclassifiedReason(SPFile facts, out string? sourceReadState)
     {
-        if (!IsAspx(facts)) return null;
+        sourceReadState = null;
+        if (!Analysis.Page.PhysicalFileAnalysisRules.IsClassifiableAspxPath(facts.ServerRelativeUrl)) return null;
         AspxCsvRow file = new(facts);
-        Analysis.Page.AspxPageClassification classification = Analysis.Page.AspxPageClassifier.Classify(
+        sourceReadState = file.SourceReadState;
+        Analysis.Page.AspxPageClassification? classification = Analysis.Page.PhysicalFileAnalysisRules.ClassifyFile(
+            facts.SiteUrl,
+            facts.WebUrl,
+            facts.ServerRelativeUrl,
             file.PageHandler,
             file.ListTemplate,
             file.IsListView,
             file.IsListForm,
             file.IsCatalog);
-        return Analysis.Page.UnclassifiedPages.IsUnclassified(classification) ? classification.Reason : null;
+        return Analysis.Page.UnclassifiedPages.IsUnclassified(classification) ? classification!.Reason : null;
     }
 
     /// <summary>

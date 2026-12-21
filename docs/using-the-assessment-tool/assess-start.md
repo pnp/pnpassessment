@@ -65,7 +65,12 @@ When you don't have a sites file available it's quite easy to generate one follo
 
 A Classic assessment can end with parts it could not read: the `report` command warns about locations whose files could not be listed completely, and the Issues column of `list` counts reads incomplete and items not assessed. Instead of assessing the whole tenant again, start a new assessment of only the site collections concerned with `--sitesfile` (or `--siteslist` for a few), and keep the other arguments of the first assessment: the mode, the `--classicinclude` components and the authentication.
 
-[discovery.csv](../classic/csv-discovery.md) of the first assessment names those site collections: the `SiteUrl` of its rows whose `DiscoveryStatus` is `Denied`, `Failed`, `Partial`, `Cancelled` or `Unknown`, and of its `Page` rows whose `AssessmentStatus` is `Failed`. Write each such URL once, one per line, in the sites file. A sample:
+[discovery.csv](../classic/csv-discovery.md) and [aspx.csv](../classic/csv-aspx.md) of the first assessment name those site collections:
+
+- In `discovery.csv`: the `SiteUrl` of `Scope` or `Gap` rows whose `DiscoveryStatus` is `Denied`, `Failed`, `Partial`, `Cancelled` or `Unknown` (excluding metadata-only `FolderIdentityMetadataLookup` / `folder_identity_unavailable` rows), and of `Page` rows whose `AssessmentStatus` is `Failed`.
+- In `aspx.csv`: the `SiteUrl` of `.aspx` rows whose `SourceReadState` is neither `Available` nor `NotRequested`, or whose `RoleReadState` is not `Complete` (these capture source-only and list-role read failures that do not always fail page metadata enrichment).
+
+Write each such URL once, one per line, in the sites file. A sample:
 
 Task | CLI
 -----|------

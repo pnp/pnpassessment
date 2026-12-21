@@ -1,5 +1,6 @@
 using PnP.Scanning.Core.ClassicPages.Compatibility;
 using PnP.Scanning.Core.ClassicPages.Collection.Discovery;
+using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 using FluentAssertions;
 using PnP.Scanning.Core.Discovery;
 using PnP.Scanning.Core.Services;
@@ -160,8 +161,8 @@ public sealed class RecoveredListingCoverageTests : IClassFixture<ScanContextFix
                 .Concat(
                     new[]
                     {
-                        Folder("scope:big-from-root", "WebRootFiles", "/sites/recovered/Shared Documents/big"),
-                        Folder("scope:big-from-list", "RawListLibraryFiles", "/sites/recovered/Shared%20Documents/big"),
+                        Folder("scope:big-from-root", "WebRootFiles", "/sites/recovered/Shared%20Documents/big"),
+                        Folder("scope:big-from-list", "RawListLibraryFiles", "/sites/recovered/Shared Documents/big"),
                         Row(scan, "surface:big-files", "Scope", "Surface", "scope:big-from-list",
                             "DocumentLibraryFilesAuthority", "Failed", "surface_failed"),
                         Row(scan, "surface:big-folders", "Scope", "Surface", "scope:big-from-root",
@@ -179,6 +180,158 @@ public sealed class RecoveredListingCoverageTests : IClassFixture<ScanContextFix
         (await writer.FinalizeScanAsync(scan)).Should().Be(DiscoveryVerdict.Incomplete);
         IncompleteScopeCount(scan).Should().Be(1);
         Evidence(scan).GetProperty("incompleteListCount").GetInt32().Should().Be(1);
+    }
+
+    /// <summary>
+    /// M2: A full 1.17.1-shaped row set (Scope + Surface + failed Pagination + failed Reference for an expected User
+    /// Information List refusal, plus failed Surface + failed Pagination + completed second listing for an ownerless
+    /// folder) produces a Complete Summary verdict with zero incomplete locations rather than Incomplete/0.
+    /// </summary>
+    [Fact]
+    public async Task Legacy_1171_expected_refusal_and_recovered_listing_receipts_give_complete_summary()
+    {
+        Guid scan = Guid.NewGuid();
+        Guid userInfoListId = Guid.NewGuid();
+        AssessmentDiscoveryWriter writer = new AssessmentDiscoveryWriter(database.CreateContext);
+
+        ClassicPageDiscovery formsScope = Row(scan, "scope:uil-forms", "Scope", "Folder", "scope:web", "ListFormBackingFiles", "Failed", "scope_failed");
+        formsScope.ListId = userInfoListId;
+        ClassicPageDiscovery formsSurface = Row(scan, "surface:uil-forms", "Scope", "Surface", "scope:uil-forms", "AllListFormsAuthority", "Failed", "surface_failed");
+        formsSurface.EvidenceJson = "{\"surfaceId\":\"forms:uil-forms\",\"applicabilityRuleId\":\"sharepoint-user-information-list-forms-http-400\"}";
+        ClassicPageDiscovery formsPage = Row(scan, "pagination:uil-forms", "Pagination", "RequestPage", "scope:forms:uil-forms", "GET", "Failed", "http_400");
+        ClassicPageDiscovery formsRef = Row(scan, "reference:uil-forms", "Reference", "ListForm", null, "SharePoint REST List.Forms", "Failed", "system_list_forms_http_400_reference_unknown");
+        formsRef.ListId = userInfoListId;
+
+        ClassicPageDiscovery ownerlessScope = Row(scan, "scope:ownerless", "Scope", "Folder", "scope:web", "WebRootFiles", "Complete");
+        ClassicPageDiscovery firstSurface = Row(scan, "surface:ownerless-first", "Scope", "Surface", "scope:ownerless", "DocumentLibraryFilesAuthority", "Failed", "surface_failed");
+        firstSurface.EvidenceJson = "{\"surfaceId\":\"files:ownerless\",\"applicabilityRuleId\":null}";
+        ClassicPageDiscovery firstPage = Row(scan, "pagination:ownerless-first", "Pagination", "RequestPage", "scope:files:ownerless", "GET", "Failed", "-2146232832, Microsoft.SharePoint.SPException");
+        ClassicPageDiscovery secondSurface = Row(scan, "surface:ownerless-second", "Scope", "Surface", "scope:ownerless", IncompleteListingRules.SecondFileListing, "Complete");
+
+        await writer.WriteAsync(
+            Selection(scan)
+                .Concat(new[]
+                {
+                    formsScope, formsSurface, formsPage, formsRef,
+                    ownerlessScope, firstSurface, firstPage, secondSurface,
+                })
+                .ToArray());
+        using ScanContext db = database.CreateContext();
+
+        ReportManager.IncompleteListings counted = await ReportManager.CountIncompleteListingsAsync(db, scan);
+
+        counted.Locations.Should().Be(0);
+        counted.Message.Should().BeNull();
+        (await writer.FinalizeScanAsync(scan)).Should().Be(DiscoveryVerdict.CompleteDeclaredSubset);
+        IncompleteScopeCount(scan).Should().Be(0);
+        Summary(scan).ErrorCodes.Should().BeNullOrEmpty();
+    }
+
+    /// <summary>
+    /// M3: A throttled listing that a subsequent listing recovered does not increment the throttled-request warning
+    /// count or mark FileInventory as Partial.
+    /// </summary>
+    [Fact]
+    public async Task Recovered_throttled_request_does_not_inflate_throttled_count_or_inventory_status()
+    {
+        Guid scan = Guid.NewGuid();
+        AssessmentDiscoveryWriter writer = new AssessmentDiscoveryWriter(database.CreateContext);
+        await writer.WriteAsync(
+            Selection(scan)
+                .Concat(new[]
+                {
+                    Row(scan, "scope:folder", "Scope", "Folder", "scope:web", "Folder", "Complete"),
+                    Row(scan, "surface:first", "Scope", "Surface", "scope:folder", "DocumentLibraryFilesAuthority",
+                        AssessmentWebDiscovery.RecoveredStatus, AssessmentWebDiscovery.RecoveredCode),
+                    Row(scan, "surface:second", "Scope", "Surface", "scope:folder", IncompleteListingRules.SecondFileListing,
+                        "Complete"),
+                    Row(scan, "pagination:first", "Pagination", "RequestPage", "scope:files:folder", "GET",
+                        AssessmentWebDiscovery.RecoveredStatus, "json_throttle_attempts_exhausted"),
+                })
+                .ToArray());
+        using ScanContext db = database.CreateContext();
+
+        ReportManager.IncompleteListings counted = await ReportManager.CountIncompleteListingsAsync(db, scan);
+        counted.Locations.Should().Be(0);
+        counted.ThrottledRequests.Should().Be(0);
+
+        DiscoveryEvidence[] recoveredEvidence =
+        [
+            new DiscoveryEvidence
+            {
+                SiteUrl = Site,
+                WebUrl = Web,
+                RecordKey = "scope:folder",
+                RowType = DiscoveryRowType.Scope,
+                ScopeType = "Folder",
+                DiscoveryStatus = "Complete",
+            },
+            new DiscoveryEvidence
+            {
+                SiteUrl = Site,
+                WebUrl = Web,
+                RecordKey = "surface:first",
+                ParentScopeKey = "scope:folder",
+                RowType = DiscoveryRowType.Scope,
+                ScopeType = "Surface",
+                ObservationMethod = "DocumentLibraryFilesAuthority",
+                DiscoveryStatus = AssessmentWebDiscovery.RecoveredStatus,
+            },
+            new DiscoveryEvidence
+            {
+                SiteUrl = Site,
+                WebUrl = Web,
+                RecordKey = "pagination:first",
+                RowType = DiscoveryRowType.Pagination,
+                DiscoveryStatus = AssessmentWebDiscovery.RecoveredStatus,
+                ErrorCodes = "json_throttle_attempts_exhausted",
+            },
+        ];
+        PnP.Scanning.Core.ClassicPages.Collection.Module.ClassicContentCollectionModule
+            .FileInventoryStatus(new(Site, Web, recoveredEvidence, []))
+            .Should()
+            .Be(PnP.Scanning.Core.Pipeline.Contracts.Module.AcquisitionStatus.Complete);
+
+        DiscoveryEvidence[] unrecoveredEvidence =
+        [
+            new DiscoveryEvidence
+            {
+                SiteUrl = Site,
+                WebUrl = Web,
+                RecordKey = "scope:folder",
+                RowType = DiscoveryRowType.Scope,
+                ScopeType = "Folder",
+                DiscoveryStatus = "Failed",
+            },
+            new DiscoveryEvidence
+            {
+                SiteUrl = Site,
+                WebUrl = Web,
+                RecordKey = "surface:first",
+                ParentScopeKey = "scope:folder",
+                RowType = DiscoveryRowType.Scope,
+                ScopeType = "Surface",
+                ObservationMethod = "DocumentLibraryFilesAuthority",
+                DiscoveryStatus = "Failed",
+            },
+            new DiscoveryEvidence
+            {
+                SiteUrl = Site,
+                WebUrl = Web,
+                RecordKey = "pagination:first",
+                RowType = DiscoveryRowType.Pagination,
+                DiscoveryStatus = "Failed",
+                ErrorCodes = "json_throttle_attempts_exhausted",
+            },
+        ];
+        PnP.Scanning.Core.ClassicPages.Collection.Module.ClassicContentCollectionModule
+            .FileInventoryStatus(new(Site, Web, unrecoveredEvidence, []))
+            .Should()
+            .Be(PnP.Scanning.Core.Pipeline.Contracts.Module.AcquisitionStatus.Partial);
+        PnP.Scanning.Core.ClassicPages.Collection.Module.ClassicContentCollectionModule
+            .FileInventoryError(new(Site, Web, unrecoveredEvidence, []))
+            .Should()
+            .Contain("json_throttle_attempts_exhausted");
     }
 
     /// <summary>Reads incompleteScopeCount from the Summary row of an assessment.</summary>

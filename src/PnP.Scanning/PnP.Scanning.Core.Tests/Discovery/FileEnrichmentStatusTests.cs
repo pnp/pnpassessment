@@ -94,6 +94,27 @@ public sealed class FileEnrichmentStatusTests
         ClassicContentCollectionModule.ListItemAbsenceConfirmed(unmatchedList).Should().BeFalse();
     }
 
+    /// <summary>
+    /// H4: A library page found only by a reduced listing that omitted ListItemAllFields has ListId matched and
+    /// ListItemId null, yet its backing item absence is NOT confirmed — it keeps its metadata read gap.
+    /// </summary>
+    [Fact]
+    public void A_list_owned_page_whose_list_item_metadata_was_omitted_keeps_its_read_gap()
+    {
+        FilePageEvidence omitted = Page(
+            true,
+            new SourceReadState("NotAttempted", "ListItemAllFields omitted"),
+            SourceReadState.Complete,
+            Guid.NewGuid(),
+            owningListMatched: true) with { ListItemMetadataOmitted = true };
+
+        ClassicContentCollectionModule.ListItemAbsenceConfirmed(omitted).Should().BeFalse();
+        ClassicContentCollectionModule.FileEnrichmentStatus(omitted).Should().Be(AcquisitionStatus.NotAttempted);
+        ClassicContentCollectionModule.FileEnrichmentStatus(omitted with { MetadataState = Failed })
+            .Should()
+            .Be(AcquisitionStatus.Failed);
+    }
+
     /// <summary>A page read with its list item keeps the status of that read, as before.</summary>
     [Fact]
     public void A_page_read_with_its_list_item_keeps_the_status_of_that_read()

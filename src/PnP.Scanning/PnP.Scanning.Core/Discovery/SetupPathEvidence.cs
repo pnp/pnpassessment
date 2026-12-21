@@ -24,6 +24,38 @@ internal static class SetupPathEvidence
     internal static (string Key, string Value) Requested(bool requested) =>
         (RequestedKey, requested ? "true" : "false");
 
+    /// <summary>Names the metadata entry that says whether a listing asked for ListItemAllFields of its files.</summary>
+    internal const string ListItemRequestedKey = "listItemMetadataRequested";
+
+    /// <summary>The error code of a list-owned file whose backing list item ID was omitted by a reduced listing.</summary>
+    internal const string ListItemNotReadCode = "list_item_id_not_read";
+
+    /// <summary>Explains <see cref="ListItemNotReadCode"/> to the person reading the report.</summary>
+    internal const string ListItemNotReadDetail =
+        "The reduced listing that found this file did not request ListItemAllFields, so whether it has a backing " +
+        "list item was not read.";
+
+    /// <summary>Records whether a listing asked for ListItemAllFields, as metadata of each file the listing returns.</summary>
+    internal static (string Key, string Value) ListItemRequested(bool requested) =>
+        (ListItemRequestedKey, requested ? "true" : "false");
+
+    /// <summary>
+    /// Says whether a list-owned file's backing list item ID was omitted because its listing did not request
+    /// ListItemAllFields. Files outside any list (ListId == null) are never flagged.
+    /// </summary>
+    internal static bool ListItemMetadataOmitted(RawDiscoveryRecord record) =>
+        record?.ListId != null &&
+        record.ListItemId == null &&
+        record.Metadata != null &&
+        record.Metadata.TryGetValue(ListItemRequestedKey, out string requested) &&
+        requested == "false";
+
+    /// <summary>Checks whether a semicolon-delimited discovery error code list contains the given code.</summary>
+    internal static bool HasCode(string errorCodes, string code) =>
+        !string.IsNullOrWhiteSpace(errorCodes) &&
+        errorCodes.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Contains(code, StringComparer.Ordinal);
+
     /// <summary>
     /// Says whether the setup path of a listed file is unknown: its listing did not ask for the property bag, it has no
     /// setup path, and its customization status is not None. A file SharePoint never served from a template has no

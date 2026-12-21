@@ -134,11 +134,18 @@ internal sealed class PnPContextSharePointAspxRestClient : ISharePointAspxRestCl
     }
 
     /// <summary>
-    /// Identifies a request that ended by a timeout (its budget ran out before its answer was read) or by a gateway
-    /// timeout (HTTP 504): both say nothing about what the request asks, so sending it again can answer it.
+    /// Identifies a request that ended by a transient transport or gateway error: a timeout (its budget ran out before
+    /// its answer was read), a gateway timeout (HTTP 504), a transport failure (connection reset/network error), or an
+    /// interrupted response stream. None of these say anything about what the request asks, so sending it again can
+    /// answer it.
     /// </summary>
     internal static bool IsTransientFailure(SharePointRestPage page) =>
-        page is { Outcome: DiscoveryTerminalOutcome.Truncated, ErrorCode: JsonReadErrors.Timeout } ||
+        page is
+        {
+            Outcome: DiscoveryTerminalOutcome.Truncated,
+            ErrorCode: JsonReadErrors.Timeout or JsonReadErrors.IncompleteStream
+        } ||
+        page is { Outcome: DiscoveryTerminalOutcome.Failed, ErrorCode: JsonReadErrors.TransportFailure } ||
         page is { Outcome: DiscoveryTerminalOutcome.Failed, StatusCode: HttpStatusCode.GatewayTimeout };
 
     /// <summary>

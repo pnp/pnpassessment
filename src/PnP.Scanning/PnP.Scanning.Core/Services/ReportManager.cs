@@ -661,7 +661,8 @@ namespace PnP.Scanning.Core.Services
                                    row.Url,
                                    row.ListId,
                                    row.ErrorCodes,
-                                   row.RowType))
+                                   row.RowType,
+                                   row.FolderUniqueId))
                                .AsAsyncEnumerable())
             {
                 // A lookup of metadata only (the identity of a web's root folder) leaves no file out.
@@ -677,6 +678,7 @@ namespace PnP.Scanning.Core.Services
 
             int throttled = await dbContext.ClassicPageDiscoveries.AsNoTracking()
                 .CountAsync(row => row.ScanId == scanId && row.RowType == "Pagination" &&
+                                   row.DiscoveryStatus != "Recovered" &&
                                    row.ErrorCodes != null && row.ErrorCodes.Contains("json_throttle_"));
             return new IncompleteListings(tally.Locations, throttled, tally.Lists, tally.SiteCollections);
         }
@@ -727,6 +729,9 @@ namespace PnP.Scanning.Core.Services
             // Physical inventory, scope coverage, references, pagination, gaps and the final verdict
             // share the assessment-owned discovery.csv report. Stream per distinct RowType in PK_ClassicPageDiscoveries
             // (ScanId, RecordKey) order so SQLite never spills EvidenceJson payloads into a temp B-tree sort.
+            // Note: for an already-materialized database collected by an earlier version (such as 1.17.1), this
+            // read-only export writes the stored Summary row verbatim while CountIncompleteListingsAsync recomputes
+            // the post-export report warning under CoverageGapRules.
             using (StreamWriter writer = new StreamWriter(Path.Join(exportPath, "discovery.csv")))
             using (CsvWriter csv = new CsvWriter(writer, config))
             {

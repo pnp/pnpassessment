@@ -567,15 +567,16 @@ namespace PnP.Scanning.Core.Scanners
                     classicSiteCollection.ClassicPublishingPages += web.ClassicPublishingPages;
 
                     // T9: page transformation readiness rollups. The count columns sum directly; the
-                    // AvgMappingPercentage field is used here as a running SUM of page percentages
-                    // (web.AvgMappingPercentage x web.PagesWithWebParts reconstructs each web's exact
-                    // page-percentage sum because the web average is stored unrounded) and is normalized
+                    // AvgMappingPercentage field is used here as a running SUM of page percentages over the
+                    // measurable population (MappableWebPartPages + UnmappedWebPartPages, since partial web-part
+                    // reads count in PagesWithWebParts while withholding MappingPercentage) and is normalized
                     // to the site-wide weighted mean in AddClassicSiteCollection.
                     classicSiteCollection.PagesWithWebParts += web.PagesWithWebParts;
                     classicSiteCollection.MappableWebPartPages += web.MappableWebPartPages;
                     classicSiteCollection.UnmappedWebPartPages += web.UnmappedWebPartPages;
                     classicSiteCollection.UncustomizedHomePages += web.UncustomizedHomePages;
-                    classicSiteCollection.AvgMappingPercentage += web.AvgMappingPercentage * web.PagesWithWebParts;
+                    classicSiteCollection.AvgMappingPercentage +=
+                        web.AvgMappingPercentage * (web.MappableWebPartPages + web.UnmappedWebPartPages);
 
                     classicSiteCollection.ClassicWorkflows += web.ClassicWorkflows;
 
@@ -691,10 +692,11 @@ namespace PnP.Scanning.Core.Scanners
                 classicSiteCollection.AggregatedRemediationCodes = string.Join(",", remediationCodes);
             }
 
-            // T9: normalize the accumulated page-percentage sum into the site-wide weighted mean.
-            if (classicSiteCollection.PagesWithWebParts > 0)
+            // T9: normalize the accumulated page-percentage sum into the site-wide weighted mean over measurable pages.
+            int measuredSitePages = classicSiteCollection.MappableWebPartPages + classicSiteCollection.UnmappedWebPartPages;
+            if (measuredSitePages > 0)
             {
-                classicSiteCollection.AvgMappingPercentage /= classicSiteCollection.PagesWithWebParts;
+                classicSiteCollection.AvgMappingPercentage /= measuredSitePages;
             }
 
             // Persist the previously collected site collection data
