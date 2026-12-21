@@ -813,6 +813,69 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             .NotContain(row => row.DiscoveryStatus == AssessmentWebDiscovery.RecoveredStatus);
     }
 
+    /// <summary>
+    /// R7 #1: When a threshold-triggered range read detects replacement GUID B for a readable sibling /Small
+    /// previously enumerated with GUID A (causing the aggregate range outcome to be Unknown), ordinary file/folder
+    /// listings for /Small still honor the range identity conflict without associating B's files with stale GUID A,
+    /// while unaffected sibling /Healthy remains discoverable via ordinary listing.
+    /// </summary>
+    [Fact]
+    public async Task Readable_sibling_with_detected_range_identity_conflict_cannot_bypass_via_ordinary_listing()
+    {
+        Guid largeId = Guid.Parse("11111111-aaaa-1111-1111-111111111111");
+        Guid smallIdA = Guid.Parse("22222222-aaaa-2222-2222-222222222222");
+        Guid smallIdB = Guid.Parse("22222222-bbbb-2222-2222-222222222222");
+        Guid healthyId = Guid.Parse("33333333-cccc-3333-3333-333333333333");
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.Folders[RootPath] = new[]
+        {
+            FolderRow(RootPath + "/Large", largeId),
+            FolderRow(RootPath + "/Small", smallIdA),
+            FolderRow(RootPath + "/Healthy", healthyId),
+        };
+        factory.Client.LargeFolders.Add(RootPath + "/Large");
+        factory.Client.Items.Add(ItemRow(1, RootPath + "/Large", folder: true, uniqueId: largeId));
+        factory.Client.Items.Add(ItemRow(2, RootPath + "/Large/large.aspx"));
+        factory.Client.Items.Add(ItemRow(3, RootPath + "/Small", folder: true, uniqueId: smallIdB));
+        factory.Client.Items.Add(ItemRow(4, RootPath + "/Small/replaced.aspx"));
+        factory.Client.Items.Add(ItemRow(5, RootPath + "/Healthy", folder: true, uniqueId: healthyId));
+        factory.Client.Files[RootPath + "/Small"] = new[] { FileRow(40, RootPath + "/Small/replaced.aspx") };
+        factory.Client.Files[RootPath + "/Healthy"] = new[] { FileRow(50, RootPath + "/Healthy/ok.aspx") };
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, files, counted) = await RunDiscoveryEngineAsync(provider);
+
+        rows.Where(row => row.RowType == "Page").Should().NotContain(row => row.FolderUniqueId == smallIdA);
+        files.Should().NotContain(file => file.FolderUniqueId == smallIdA);
+        rows.Where(row => row.RowType == "Page").Select(row => row.Url)
+            .Should()
+            .NotContain(RootPath + "/Small/replaced.aspx");
+        factory.Client.Requests.Should().NotContain(uri =>
+            IsFolderCollection(uri) &&
+            string.Equals(FolderPath(uri), RootPath + "/Small", StringComparison.OrdinalIgnoreCase));
+        ClassicPageDiscovery[] smallScopes = rows.Where(row =>
+            row.RowType == "Scope" &&
+            row.ScopeType == "Folder" &&
+            string.Equals(row.Url, RootPath + "/Small", StringComparison.OrdinalIgnoreCase)).ToArray();
+        smallScopes.Should().NotBeEmpty();
+        foreach (ClassicPageDiscovery smallScope in smallScopes)
+        {
+            rows.Should().Contain(row =>
+                row.RowType == "Gap" &&
+                (row.RecordKey.Contains(smallScope.RecordKey, StringComparison.Ordinal) ||
+                 row.ParentScopeKey == smallScope.RecordKey) &&
+                (row.ErrorCodes ?? string.Empty).Contains(DiscoveryGapCodes.ChangedDuringScan, StringComparison.Ordinal));
+        }
+        rows.Where(row => row.RowType == "Page").Select(row => row.Url)
+            .Should()
+            .Contain(RootPath + "/Healthy/ok.aspx");
+        files.Single(file => file.ServerRelativeUrl == RootPath + "/Healthy/ok.aspx")
+            .FolderUniqueId.Should().Be(healthyId);
+        BuildTestSummary(rows).DiscoveryStatus.Should().Be("Unknown");
+        counted.Locations.Should().BeGreaterThan(0);
+    }
+
     /// <summary>Builds a Summary row from RunDiscoveryEngineAsync rows with a SiteSelection root scope.</summary>
     private static DiscoveryEvidence BuildTestSummary(IReadOnlyList<ClassicPageDiscovery> rows)
     {

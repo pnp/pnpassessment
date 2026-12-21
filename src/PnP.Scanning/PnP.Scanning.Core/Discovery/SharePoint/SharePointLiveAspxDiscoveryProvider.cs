@@ -581,7 +581,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
 
         Guid? rangesList = RangesList(scope);
         if (rangesList is Guid switched && itemRanges.TryGetValue(switched, out ItemRanges cachedRanges) &&
-            IsComplete(cachedRanges.Outcome))
+            (IsComplete(cachedRanges.Outcome) || HasFolderRangeIdentityConflict(scope, cachedRanges)))
         {
             yield return await FilesFromRangesAsync(scope, switched, key, cancellationToken).ConfigureAwait(false);
             yield break;
@@ -1509,7 +1509,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
 
         Guid? rangesList = RangesList(scope);
         if (rangesList is Guid switched && itemRanges.TryGetValue(switched, out ItemRanges cachedRanges) &&
-            IsComplete(cachedRanges.Outcome))
+            (IsComplete(cachedRanges.Outcome) || HasFolderRangeIdentityConflict(scope, cachedRanges)))
             return await FoldersFromRangesAsync(scope, switched, key, cancellationToken).ConfigureAwait(false);
 
         Uri endpoint = FolderEndpoint(scope, "Folders", FoldersSelect);
