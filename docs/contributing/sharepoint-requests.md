@@ -4,7 +4,7 @@ SharePoint refuses a request that reads a list or folder holding more than 5,000
 
 Keep this file current. Every new or changed SharePoint request must get or update its entry here. The "SharePoint request checkpoint" in `AGENTS.md` points to this file.
 
-This inventory describes the code after 1.17.1, with the two requests Package 1 of the next release changes: the forms of the User Information List are no longer requested, and a folder outside any list is listed without the list item expand; and with the queries Package 2 drops: an assessment without pages asks the audit log for no page usage. Where 1.17.1 behaved differently, the entry says so. Paths are relative to `src/PnP.Scanning/PnP.Scanning.Core/` unless they say otherwise. "Where" names a class (its file has the same name) and a method.
+This inventory describes the code after 1.17.1, with the two requests Package 1 of the next release changes: the forms of the User Information List are no longer requested, and a folder outside any list is listed without the list item expand; with the queries Package 2 drops: an assessment without pages asks the audit log for no page usage; and with the requests Package 3 changes: a list one of whose folders the threshold refuses is read by item ID ranges, the web parts of a page are read so that one part SharePoint cannot read does not fail the page, the identity of a web's root folder is read by its decoded path, and timeouts and gateway timeouts of the listings are sent again. Where 1.17.1 behaved differently, the entry says so. Paths are relative to `src/PnP.Scanning/PnP.Scanning.Core/` unless they say otherwise. "Where" names a class (its file has the same name) and a method.
 
 ## How to read the entries
 
@@ -13,7 +13,7 @@ This inventory describes the code after 1.17.1, with the two requests Package 1 
 - **Requests**: how many requests one web, list, folder or page costs. Symbols: `L` is the number of lists in a web, `F` the number of files directly in a folder, `N` the number of items in a list.
 - `<web>` is the absolute URL of a web. `<folder path>` is a server-relative folder path.
 - **Test tenant result**: what we measured in December 2026, or "not measured".
-- **Later fix**: given only for requests that fail above 5,000 items.
+- **Later fix**: given only for requests that fail above 5,000 items. **Since Package 3** says what the next release does instead.
 
 ## What we measured
 
@@ -23,7 +23,7 @@ December 2026, one test site collection.
 - A folder holds 5,101 items directly, in a library of 5,129 items. Its `Files` are refused with HTTP 500 and the error code `-2147024860, Microsoft.SharePoint.SPQueryThrottledException` ("exceeds the list view threshold"). This happens with or without the expands, with `$orderby=Name asc&$skip=0&$top=1000`, and with only `$top=1000`. Its `Folders` are refused too, although it holds no folders. The `Folders` of a library root holding 5,101 items are refused as well. Each refusal takes about 0.3 s. A folder of 22 items in the same library answers.
 - Release 1.17.1 ran against three fixtures: a library folder with 5,101 items, a library root with 5,101 items, and a custom list with 5,100 items. On these fixtures the threshold refused DocumentLibraryFilesAuthority, ListRootFilesAuthority, PhysicalFolderFilesAuthorityFallback and RecursiveFolderAuthority. That is 18 refused requests in total, 6 per fixture. See [Folders reached twice](#folders-reached-twice) for how the code arrives at 6.
 - Reading the items of the same large library through the list items endpoint:
-  - `$orderby=Id desc&$top=1` answers.
+  - `$orderby=Id desc&$top=1` answers. Whenever the list holds more than one item, the answer also offers `odata.nextLink` (`$skiptoken=Paged=TRUE&p_ID=<id>` with the same `$top=1`); following it walks the list one item a request. A build of Package 3 that followed it sent about 2,700 requests on a list of 5,100 items before it was stopped.
   - `$filter=Id ge n and Id lt n+5000 and (File_x0020_Type eq 'aspx' or FSObjType eq 1)` with `$top=5000` returns every page and folder in 3 requests, in about 1.1 s.
   - The same ID ranges without the type filter return all 5,129 items in 3 requests.
   - `$expand=File` with `File/CustomizedPageStatus,File/UniqueId` inside an ID range answers.
@@ -40,6 +40,8 @@ December 2026, one test site collection.
 - An assessment of the pages of that site collection, with the Package 1 changes, read both webs to the end: the web enumeration, the web identity, the lists of each web, the enrichment list roles and list registrations (including those of the 5,100-item custom list), the page sources, the list-item metadata and the web parts of the pages (including pages in a small folder of the 5,129-item library) and the audit log query answered. Only the requests on the three large fixtures were refused.
 - The requests of the other Classic components that touch a list answered on the three large fixtures, in their REST form: the lists of the web with their content types, fields and custom actions (19 lists in one request, 0.7 s, 271,654 bytes: about 14 KB a list, 22 times the all-lists read of discovery, which loads no fields), the `PageRenderType` of the default view page of each fixture (100, `Modern`, 0.3 to 0.4 s each), and the property bag of the `Item` folder of the 5,100-item custom list (0.3 s).
 - An assessment with every Classic component (`--classicinclude Pages Lists InfoPath Workflow Extensibility`), with the Package 1 changes, printed that the Workflow 2013 assessment is retired, skipped it, and read both webs to the end. The Lists component counted 11 lists that render modern and stored none; InfoPath, extensibility and user custom actions wrote no rows, because the site collection has none. The pages gave the same results as an assessment of the pages alone.
+- The web parts of a page, read through CSOM: when SharePoint cannot read the properties of one web part (the list view web part of a list that no longer exists), it refuses the read of every web part with its properties, `Exception has been thrown by the target of an invocation.` (`-1, System.Reflection.TargetInvocationException`), and the read without the properties answers every part. The same read with the parts read in an exception handling scope, whose catch reads them without their properties, answered in one request; reading each part by its id with its properties in a scope of its own then kept every readable part whole and said the one that cannot be read. On the twenty pages of eight kinds tried, those SharePoint reads whole cost the requests the read costs without the scope (1, or 2 with an export), and the four with a part SharePoint cannot read cost 2.
+- The identity read of a web's root folder, by the path of the web's address as the PnP Core SDK sends it: a web whose address holds a space (`%20`) is found, and SharePoint answers the path with the space; a web whose address holds a letter outside ASCII (`%C3%A9`) is refused with HTTP 400, `-2147024809, System.ArgumentException` ("Server relative urls must start with SPWeb.ServerRelativeUrl"), because the SDK sends the escape as the characters of a name. By the decoded path, both are found.
 - The same assessment without pages (`--classicinclude Lists InfoPath Extensibility`) read both webs in 7 s, with 22 SharePoint requests as the engine log lists them: to find the webs, the web and the site of the site collection and the subwebs of each web (4), the web and the site of each web's context (4), the shared lists read of each web in one `$batch` (2), the `Item` folder of the custom list (1) and the `PageRenderType` of the default view page of each of the 11 lists (11). The components wrote what they wrote with pages. After the webs, version 1.17.1 still asked the audit log for page usage, although no page was assessed: 7 queries, which succeeded after about 3 minutes (see [Usage (audit log)](#usage-audit-log)). Since Package 2 an assessment without pages sends no usage query.
 
 ## Summary
@@ -57,17 +59,19 @@ December 2026, one test site collection.
 | [PhysicalListsAuthorityFallback](#physicallistsauthorityfallback) | `SharePointLiveAspxDiscoveryProvider.EnumerateWebAsync` | lists of the web (metadata) | passes | not measured (not sent) |
 | [AllListFormsAuthority](#alllistformsauthority) | `SharePointLiveAspxDiscoveryProvider.ReadReferencesAsync` | forms of one list | passes | answered on a 5,100-item list; User Information List refused (HTTP 400), now not sent |
 | [AllListViewsAuthority](#alllistviewsauthority) | `SharePointLiveAspxDiscoveryProvider.ReadReferencesAsync` | views of one list | passes | answered on a 5,100-item list |
-| [FolderIdentityMetadataLookup](#folderidentitymetadatalookup) | `SharePointLiveAspxDiscoveryProvider.ReadFolderIdentityAsync` | folder path | passes | answered |
-| [DocumentLibraryFilesAuthority](#documentlibraryfilesauthority) | `SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync` | the folder | fails | refused on all three fixtures; on folders outside lists refused with the list item expand ("does not belong to a list"), answered without it |
-| [ListRootFilesAuthority](#listrootfilesauthority) | `SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync` | the folder | fails | refused on the 5,100-item custom list |
+| [FolderIdentityMetadataLookup](#folderidentitymetadatalookup) | `SharePointLiveAspxDiscoveryProvider.ReadFolderIdentityAsync` | folder path | passes | answered; by the escaped address, a web with `%C3%A9` refused (HTTP 400), now sent by the decoded path |
+| [DocumentLibraryFilesAuthority](#documentlibraryfilesauthority) | `SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync` | the folder | fails (since Package 3 once per list, which is then read by item ID ranges) | refused on all three fixtures; on folders outside lists refused with the list item expand ("does not belong to a list"), answered without it |
+| [ListRootFilesAuthority](#listrootfilesauthority) | `SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync` | the folder | fails (since Package 3 once per list, which is then read by item ID ranges) | refused on the 5,100-item custom list |
 | [PhysicalFormsTreeAuthority](#physicalformstreeauthority) | `SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync` | the `Forms` folder | fails (only when the `Forms` folder itself holds more than 5,000 items) | answered |
-| [PhysicalFolderFilesAuthorityFallback](#physicalfolderfilesauthorityfallback) | `SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync` | the folder | fails | refused on all three fixtures; answered on folders outside lists (1.17.1) |
-| [RecursiveFolderAuthority](#recursivefolderauthority) | `SharePointLiveAspxDiscoveryProvider.ReadFolderCollectionAsync` | the folder | fails | refused on all three fixtures |
+| [PhysicalFolderFilesAuthorityFallback](#physicalfolderfilesauthorityfallback) | `SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync` | the folder | fails (since Package 3 not sent after a refusal by the threshold) | refused on all three fixtures; answered on folders outside lists (1.17.1) |
+| [RecursiveFolderAuthority](#recursivefolderauthority) | `SharePointLiveAspxDiscoveryProvider.ReadFolderCollectionAsync` | the folder | fails (since Package 3 not sent for a list read by item ID ranges) | refused on all three fixtures |
+| [ListItemRangesAuthority](#listitemrangesauthority) | `SharePointLiveAspxDiscoveryProvider.ReadItemRangesAsync` | item ID | passes | the same requests answered on the 5,129-item library and its 5,101-item root (Package 3) |
+| [Page details after item ID ranges](#page-details-after-item-id-ranges) | `SharePointLiveAspxDiscoveryProvider.ReadItemRangesAsync` | file path | passes | the property bag of a page in a 5,101-item folder answered (Package 3) |
 | [Enrichment list roles](#enrichment-list-roles) | `AspxPageEnricher.LoadRolesAsync` | lists of the web (metadata) | passes | answered |
 | [List registrations](#list-registrations) | `AspxPageEnricher.ReadListRegistrationsAsync` | views, content types and forms of one list | passes | answered, also on a 5,100-item list |
 | [Page source](#page-source) | `AspxSourceReader.ReadAsync` | file ID | passes | answered, also for a page in a 5,101-item folder |
 | [Page list-item metadata](#page-list-item-metadata) | `FilePageSourceReader.ReadFileItemMetadataAsync` | item ID | passes | answered, also for a page in a 5,101-item folder |
-| [Web parts](#web-parts) | `PageWebPartSourceReader.ReadAsync` | page file path | passes | answered; REST form answered for a page in a 5,101-item folder |
+| [Web parts](#web-parts) | `PageWebPartSourceReader.ReadAsync` | page file path | passes | answered; REST form answered for a page in a 5,101-item folder; refused whole when one part's properties cannot be read (1.17.1), kept part by part since Package 3 |
 | [Home page display form](#home-page-display-form) | `FilePageSourceReader.ReadFileEnrichmentInputsAsync` | page file path | passes | REST form answered for a page in a 5,101-item folder |
 | [Publishing layout status](#publishing-layout-status) | `ClassicContentReader.ReadFileEnrichmentAsync` | layout file path | passes | not measured |
 | [Posts lists read](#posts-lists-read) | `ListItemContentReader.ReadListsAsync` | lists of the web (metadata) | passes | not measured |
@@ -88,11 +92,13 @@ The discovery provider sends its list, form, view, file and folder listings with
 
 - Each request is one `GET` with `Accept: application/json;odata=nometadata`. Redirects are not followed.
 - A response may hold at most 16 MiB. A larger response ends as truncated (`json_response_size_limit`).
-- Each attempt has a 20 s deadline. A slower request ends as truncated (`json_response_timeout`) and is not repeated.
+- Each attempt has a 20 s deadline. A slower request ends as truncated (`json_response_timeout`). Version 1.17.1 did not repeat it. Since Package 3 the collection's policy sends it again, see below.
 - The Classic pages collection uses `SharePointRestThrottlePolicy.Collection` (set in `FileInventoryReader.ReadAsync`). HTTP 429 and 503 are retried, up to 5 attempts. The request waits as long as `Retry-After` says (1, 2, 4 and 8 s without the header), up to 10 minutes per wait. Meanwhile every other listing request to the same host waits too. A longer wait, or a fifth throttled answer, gives the request up (`json_throttle_delay_exceeds_budget`, `json_throttle_attempts_exhausted`).
 - When the PnP Core SDK reports a retry of its own for HTTP 429 or 503, the listing requests to that host wait as well. `CollectionEnvironment.OpenAsync` registers this with `SharePointRestThrottlePolicy.ListenForThrottling`.
-- HTTP 500, HTTP 504 and every other error status are not retried. The page ends as failed, with the error code from the response body or `http_<status>`. HTTP 401 and 403 end as denied. Transport errors end as failed.
-- Collections other than `Files` follow `odata.nextLink` (or `__next`) when SharePoint returns one. They add no `$top`, `$skip` or `$orderby` (`SharePointLiveAspxDiscoveryProvider.ReadCollectionPagesAsync`). A repeated continuation stops the read as unknown.
+- HTTP 500 and every other error status are not retried. The page ends as failed, with the error code from the response body or `http_<status>`. HTTP 401 and 403 end as denied. Transport errors end as failed.
+- Since Package 3, a request of the collection that ends by a timeout or by HTTP 504 is sent again, up to 3 times within its 5 attempts (`SharePointRestThrottlePolicy.TransientRetryLimit`, `PnPContextSharePointAspxRestClient.ReadBoundedPageAsync`). It waits the back-off of its attempt (1 s after the first, doubled after each), or the `Retry-After` of a 504 up to 1 minute, and each new attempt has its own 20 s deadline. No other request waits meanwhile. Each new attempt is logged with `[Retry]`. Version 1.17.1 retried neither.
+- A receipt without an HTTP status is accepted when its code says the request ended without a response (`transport_failure`, `json_transport_failure`, `json_response_timeout`, `json_response_incomplete_stream`; `AspxPaginationContract.Validate`). Version 1.17.1 accepted only `transport_failure`, so a transport failure of the client made its listing unknown.
+- Collections other than `Files` follow `odata.nextLink` (or `__next`) when SharePoint returns one. They add no `$top`, `$skip` or `$orderby` (`SharePointLiveAspxDiscoveryProvider.ReadCollectionPagesAsync`). A repeated continuation stops the read as unknown. Since Package 3, a read whose answer is its first page (`firstPageOnly`: the highest item ID of a list) does not follow the next page, and a read with a page limit (`pageLimit`: the ranges of a list) stops there as `Partial` with its gap code.
 - `Files` collections are paged by `SharePointFolderFilePageReader` (`Discovery/SharePoint/SharePointFolderFilePageReader.cs`). `OffsetEndpoint` adds `$orderby=Name asc`, `$skip=<rows read so far>` and `$top=1000`. `ReadAsync` reads until a page comes back empty. When a response exceeds 16 MiB, it reads the same offset again with `$top=500`, then `$top=200`. If SharePoint returns `odata.nextLink`, the reader follows it and sets `$orderby=Name asc` and `$top` again. It stops after 10,000 requests for one folder.
 - The listings, the welcome page read, the folder identity lookup and the file resolution all pass through `ClassicPageDiscoveryJournal` (`ClassicPages/Collection/Page/ClassicPageDiscoveryJournal.cs`). The journal keeps each answer under the web and the full request URL. When the same URL is requested again in the same assessment, the journal returns the kept answer and nothing is sent. A listing given up because of throttling is recorded as a partial read.
 
@@ -103,6 +109,7 @@ Discovery reaches most folders from two entrances: from the list (its root folde
 - A complete `Files` or `Folders` result is kept per folder and reused by the other entrance (`completedFileCollections`, `folderCollections`).
 - A failed result is not kept. The other entrance builds the same request URLs, and the journal answers them with the first answers.
 - So, from the code, a folder refused by the threshold costs 3 requests: the first `Files` listing, the reduced `Files` listing and the `Folders` listing. Each entrance records its own 3 refusals. The 6 refusals per fixture we measured match 3 requests seen from 2 entrances. We did not confirm that the second 3 were answered from the journal.
+- Since Package 3 the first refusal in a list switches the whole list to [ListItemRangesAuthority](#listitemrangesauthority): the reduced listing and the `Folders` listing of that folder are not sent, every other folder of the list on both entrances takes its files and subfolders from that read, and the refused listing is written `Recovered`. A large list costs 1 refused request, not 6.
 - The entrance decides the adapter name. Through the web root folder tree, every folder's files are listed as DocumentLibraryFilesAuthority, also the root folder of a custom list. This is why the custom list fixture shows both ListRootFilesAuthority and DocumentLibraryFilesAuthority.
 
 ### SDK, CSOM and other requests
@@ -187,7 +194,8 @@ Per web, a full inventory sends:
 - 1 context creation, 1 welcome page read and 1 all-lists read, plus 1 physical lists read when the all-lists read does not complete;
 - 2 per list: forms and views (only views for the User Information List);
 - 1 folder identity lookup, for the web root folder;
-- per folder: the `Files` listing (`ceil(F / 1000) + 1` requests, because the last page comes back empty; 1 for an empty folder), the reduced `Files` listing with the same count when the first listing fails, and 1 `Folders` listing.
+- per folder: the `Files` listing (`ceil(F / 1000) + 1` requests, because the last page comes back empty; 1 for an empty folder), the reduced `Files` listing with the same count when the first listing fails, is cut short or ends unknown (since Package 3; before, only when it failed), and 1 `Folders` listing;
+- since Package 3, for a list one of whose folders the threshold refuses, instead of the listings of its folders: the read by item ID ranges, `1 + ceil(highest ID / 5000)` requests (twice the ranges for a library), and 1 per page served from a template; the `Forms` folder is still listed.
 
 The folders are every list root folder, the `Forms` folder of every list, every subfolder, and the web root folder tree, including folders outside any list. Each folder is requested once (see [Folders reached twice](#folders-reached-twice)). When the lists of the web were read completely, a folder outside any list is listed without the list item expand and gets no reduced listing; otherwise its first listing keeps the expand, fails, and the reduced listing follows.
 
@@ -265,7 +273,7 @@ A home-page-only assessment sends only the context creation, the welcome page re
 ### FolderIdentityMetadataLookup
 
 - **Where**: `SharePointLiveAspxDiscoveryProvider.ReadFolderIdentityAsync`, which calls `PnPContextSharePointAspxRestClient.ReadFolderAsync`.
-- **Request**: SDK `IWeb.GetFolderByServerRelativeUrlAsync(<folder path>)` with `UniqueId, ServerRelativeUrl`. It reads the folder object only. Its children are not expanded.
+- **Request**: SDK `IWeb.GetFolderByServerRelativeUrlAsync(<folder path>)` with `UniqueId, ServerRelativeUrl`. It reads the folder object only. Its children are not expanded. Since Package 3 the path of the web root folder is the decoded path of the web's address, and the answer is compared with it; version 1.17.1 sent the path as escaped in the address, which SharePoint refuses for a letter outside ASCII (HTTP 400) and answers decoded for a space, so the identity of such webs was unknown.
 - **When**: only for folders of the web root folder tree whose ID is not known yet. In practice this is the web root folder. Other folders get their ID from the `Folders` listing of their parent.
 - **Paging**: none.
 - **Bound**: the folder path.
@@ -291,6 +299,7 @@ The first listing of the files of a folder.
   - A folder outside any list (the web root folder, folders at the root of a web, content type folders under `_cts`) listed with the list item expand: HTTP 500, `-2146232832, Microsoft.SharePoint.SPException` ("The object specified does not belong to a list."). That happens only when the lists of the web were not read completely (in 1.17.1, always). The reduced listing then answers; it does not select `Properties`, so a file it alone found that is served from a template carries `setup_path_not_read`, and the first listing is written `Recovered`.
 - **Test tenant result**: refused on all three fixtures (the library folder, the library root, and the custom list root reached through the web root folder tree). Each refusal took about 0.3 s. A 22-item folder in the same library answered. On folders outside lists: refused with the list item expand (1.17.1), answered without it.
 - **Later fix**: read by ID ranges.
+- **Since Package 3**: a refusal by the threshold of a folder of a list switches the list to [ListItemRangesAuthority](#listitemrangesauthority); the listing is written `Recovered` and names the files the folder took from that read (`ListItemRangesFilesAuthority`). A listing that is cut short or ends unknown gets the reduced listing too; in a list, one that ends unknown is read again by item ID ranges.
 
 ### ListRootFilesAuthority
 
@@ -307,6 +316,7 @@ The first listing of the files of a folder of a list that is not a document libr
 - **Known failures**: a list root holding more than 5,000 items is refused by the threshold. The view and form pages it would list are still declared by the forms and views reads.
 - **Test tenant result**: refused on the custom list with 5,100 items.
 - **Later fix**: read by ID ranges.
+- **Since Package 3**: as DocumentLibraryFilesAuthority. The list's item ID ranges are read without the type filter (the filter is not measured outside libraries) and its pages and folders are picked from each range.
 
 ### PhysicalFormsTreeAuthority
 
@@ -337,6 +347,7 @@ The reduced second listing of the files of a folder.
 - **Known failures**: refused by the threshold on folders above 5,000 items. Its rows have no list item ID, content type ID or setup path; a file served from a template that only it found carries `setup_path_not_read`. Pages found by it get no item metadata read and are treated as file-level pages. When it completes, the failed first listing of the folder is written `Recovered`.
 - **Test tenant result**: refused on all three fixtures. Answered on folders outside lists (1.17.1, where their first listing failed).
 - **Later fix**: read by ID ranges.
+- **Since Package 3**: not sent after a refusal by the threshold in a list, which is read by item ID ranges instead. Sent also after a first listing cut short or ended unknown; when it completes, that first listing is `Recovered` too.
 
 ### RecursiveFolderAuthority
 
@@ -352,6 +363,32 @@ The listing of the subfolders of a folder.
 - **Known failures**: a refusal leaves the folder's subfolders unknown. The folders below it are not reached from this entrance.
 - **Test tenant result**: refused on all three fixtures, also on the folder and the library root that hold no folders. Answered on small folders.
 - **Later fix**: read by ID ranges.
+- **Since Package 3**: not sent for a folder of a list read by item ID ranges; a refusal by the threshold switches the list to that read and is written `Recovered`, naming the subfolders the folder took from it (`ListItemRangesFoldersAuthority`).
+
+### ListItemRangesAuthority
+
+The read of a list by item ID ranges (Package 3).
+
+- **Where**: `SharePointLiveAspxDiscoveryProvider.ReadItemRangesAsync`, through `ReadCollectionAsync`. Run once per list, the first time the threshold refuses a listing of one of its folders (or a listing of one of its folders ends unknown).
+- **Request**: `GET <web>/_api/web/lists(guid'<list id>')/items?$select=Id&$orderby=Id desc&$top=1`, then for each range of 5,000 IDs, in a library `...?$select=Id,FileRef,FileDirRef,FileLeafRef,UniqueId,ContentTypeId,File/CustomizedPageStatus,File/Length&$expand=File&$filter=Id ge <n> and Id lt <n+5000> and File_x0020_Type eq 'aspx'&$top=5000` and `...?$select=Id,FileRef,FileDirRef,FileLeafRef,UniqueId&$filter=Id ge <n> and Id lt <n+5000> and FSObjType eq 1&$top=5000`; in another list `...?$select=Id,FileRef,FileDirRef,FileLeafRef,FSObjType,UniqueId,ContentTypeId&$filter=Id ge <n> and Id lt <n+5000>&$top=5000`.
+- **Paging**: the highest ID is the first page of its request; the next page SharePoint offers after it is not followed. A range follows `odata.nextLink` to its last page.
+- **Bound**: the item ID.
+- **Above 5,000 items**: passes.
+- **Requests**: per list, 1 plus 1 per range (2 in a library), plus 1 for each further page of a range, at most 1,000 with [Page details after item ID ranges](#page-details-after-item-id-ranges). Each page counts as it is sent; a list that needs more is read up to there and named a gap (`item_ranges_request_limit`).
+- **Retries**: see [Discovery listings (REST)](#discovery-listings-rest).
+- **Known failures**: files of a list's folder that are no list items (a list's views and forms) are not in this read; the forms and views reads declare them. A library's `Forms` folder is still listed.
+- **Test tenant result**: the highest ID, the ranges with the type filter, the ranges without it and `$expand=File` inside a range answered on the 5,129-item library (see [What we measured](#what-we-measured)).
+
+### Page details after item ID ranges
+
+- **Where**: `SharePointLiveAspxDiscoveryProvider.ReadItemRangesAsync` (Package 3), with `PnPContextSharePointAspxRestClient.GetPageAsync`.
+- **Request**: `GET <web>/_api/web/GetFileByServerRelativePath(decodedUrl=@u)?@u='<page path>'&$select=CustomizedPageStatus,Length,Properties&$expand=Properties`, for each page the item ID ranges found that is served from a template or whose customization status is unknown.
+- **Paging**: none.
+- **Bound**: the file path.
+- **Above 5,000 items**: passes.
+- **Requests**: 1 per such page, within the 1,000 of its list's read. A page left unread keeps `setup_path_not_read`.
+- **Retries**: see [Discovery listings (REST)](#discovery-listings-rest). No row is written for this request; a failure leaves the page's setup path unread.
+- **Test tenant result**: the property bag of a page in the 5,101-item folder answered, with its setup path.
 
 ## Page enrichment
 
@@ -412,11 +449,11 @@ After discovery, `FileInventoryReader.ReadAsync` opens one more PnP context and 
 ### Web parts
 
 - **Where**: `PageWebPartSourceReader.ReadAsync`, called from `FilePageSourceReader.ReadFileEnrichmentInputsAsync`.
-- **Request**: CSOM on the page file (`GetFileByServerRelativeUrl`, or `GetFileByServerRelativePath` when the path holds `#` or a literal `%`; `CsomFileLocator.GetFile`). It loads `LimitedWebPartManager(Shared).WebParts` with `Id, ZoneId, WebPart.ExportMode, WebPart.Title, WebPart.ZoneIndex, WebPart.IsClosed, WebPart.Hidden, WebPart.Properties`. Web part pages also load `File.Properties`. Publishing pages also load `File.ListItemAllFields`. Wiki pages load each web part by control ID from the placeholders in `WikiField`. A second batch exports each web part whose export mode is `All` (`ExportWebPart`), except title bar web parts of web part pages.
+- **Request**: CSOM on the page file (`GetFileByServerRelativeUrl`, or `GetFileByServerRelativePath` when the path holds `#` or a literal `%`; `CsomFileLocator.GetFile`). It loads `LimitedWebPartManager(Shared).WebParts` with `Id, ZoneId, WebPart.ExportMode, WebPart.Title, WebPart.ZoneIndex, WebPart.IsClosed, WebPart.Hidden, WebPart.Properties`. Web part pages also load `File.Properties`. Publishing pages also load `File.ListItemAllFields`. Wiki pages load each web part by control ID from the placeholders in `WikiField`. A second batch exports each web part whose export mode is `All` (`ExportWebPart`), except title bar web parts of web part pages. Since Package 3, the read of the web parts with their properties is in an exception handling scope whose catch reads them without their properties; when the scope caught, the second batch also reads each web part by its id with its properties, and every read and export of a part is in a scope of its own, so a part SharePoint cannot read is kept without its properties (`WebPartsReadState` `Partial`).
 - **Paging**: none.
 - **Bound**: the page file path.
 - **Above 5,000 items**: passes.
-- **Requests**: per wiki, web part or publishing page (and file-level pages whose setup path gives a page type), 1, plus 1 when a web part can be exported. 0 for a wiki page without web part placeholders.
+- **Requests**: per wiki, web part or publishing page (and file-level pages whose setup path gives a page type), 1, plus 1 when a web part can be exported, or since Package 3 when SharePoint could not read the properties of a part. 0 for a wiki page without web part placeholders.
 - **Retries**: see [SDK, CSOM and other requests](#sdk-csom-and-other-requests), and the repeat on a new connection.
 - **Test tenant result**: answered for every page it was sent for. The REST form of the read (`GetLimitedWebPartManager(1)/WebParts` of the file, by path) answered for a page in the folder of 5,101 items.
 
