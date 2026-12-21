@@ -28,4 +28,5 @@ internal sealed record FilePageEvidence(
     bool? OwningListMatched = null,
     ClassicPublishingLayoutSource? PublishingLayout = null,
     Dictionary<string, SourceField>[]? ReturnedItems = null,
-    bool ListItemMetadataOmitted = false);
+    bool ListItemMetadataOmitted = false,
+    bool MetadataFailureCarriedFromInventory = false);

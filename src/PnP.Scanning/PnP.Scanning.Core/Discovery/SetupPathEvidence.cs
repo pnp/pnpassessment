@@ -33,6 +33,44 @@ internal static class SetupPathEvidence
     /// <summary>The error code recorded when the single-file ListItemAllFields recovery lookup failed.</summary>
     internal const string ListItemLookupFailedCode = "list_item_id_lookup_failed";
 
+    /// <summary>Encodes the exact failure status (Denied, NotReturned, Failed) of an early ListItemAllFields lookup without colons.</summary>
+    internal static string LookupFailedCode(string status) =>
+        status switch
+        {
+            "Denied" => "list_item_id_lookup_failed_denied",
+            "NotReturned" => "list_item_id_lookup_failed_not_returned",
+            _ => ListItemLookupFailedCode,
+        };
+
+    /// <summary>Reads back the preserved failure status of an early ListItemAllFields lookup, if one was recorded.</summary>
+    internal static bool TryReadLookupFailureStatus(string errorCodes, out string status)
+    {
+        status = null;
+        if (string.IsNullOrWhiteSpace(errorCodes)) return false;
+        foreach (string token in errorCodes.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.Equals(token, "list_item_id_lookup_failed_denied", StringComparison.Ordinal))
+            {
+                status = "Denied";
+                return true;
+            }
+
+            if (string.Equals(token, "list_item_id_lookup_failed_not_returned", StringComparison.Ordinal))
+            {
+                status = "NotReturned";
+                return true;
+            }
+
+            if (string.Equals(token, ListItemLookupFailedCode, StringComparison.Ordinal))
+            {
+                status = "Failed";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Explains <see cref="ListItemNotReadCode"/> to the person reading the report.</summary>
     internal const string ListItemNotReadDetail =
         "The reduced listing that found this file did not request ListItemAllFields, so whether it has a backing " +

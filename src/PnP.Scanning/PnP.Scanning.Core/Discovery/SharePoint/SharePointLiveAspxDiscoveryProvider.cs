@@ -1786,7 +1786,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         {
             if (string.IsNullOrWhiteSpace(parent)) return false;
             string expected = ParentPath(url);
-            return expected == null || string.Equals(parent, expected, StringComparison.OrdinalIgnoreCase);
+            return expected != null && string.Equals(parent, expected, StringComparison.OrdinalIgnoreCase);
         }
 
         Uri RangeEndpoint(string select, string filter, string expand = null) =>
@@ -2047,6 +2047,80 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
 
             if (!IsComplete(nonLibraryOutcome))
                 requestOutcome = MergeOutcome(requestOutcome, nonLibraryOutcome);
+        }
+
+        // Verify every acquired folder and page has a reachable parent chain from the owning list root so a folder
+        // renamed or deleted between the page and folder range queries cannot strand pages under an unreachable parent
+        // while leaving the range read Complete/Recovered. Iterative memoized check guarantees O(folders + pages).
+        string listRootKey = FolderKey(owner?.FolderUrl ?? scope.FolderUrl);
+        if (!string.IsNullOrEmpty(listRootKey))
+        {
+            Dictionary<string, string> folderParents = new(StringComparer.OrdinalIgnoreCase);
+            foreach (RangeFolder f in folders)
+            {
+                string folderKey = FolderKey(f.Url);
+                if (!string.IsNullOrEmpty(folderKey))
+                    folderParents.TryAdd(folderKey, FolderKey(f.Parent));
+            }
+
+            Dictionary<string, bool> reachableCache = new(StringComparer.OrdinalIgnoreCase)
+            {
+                [listRootKey] = true,
+            };
+
+            bool IsReachableFromRoot(string folderKey)
+            {
+                if (string.IsNullOrEmpty(folderKey)) return false;
+                if (reachableCache.TryGetValue(folderKey, out bool cached)) return cached;
+                List<string> chain = new();
+                HashSet<string> visiting = new(StringComparer.OrdinalIgnoreCase);
+                string cursor = folderKey;
+                bool reached = false;
+                while (!string.IsNullOrEmpty(cursor))
+                {
+                    if (reachableCache.TryGetValue(cursor, out bool knownResult))
+                    {
+                        reached = knownResult;
+                        break;
+                    }
+
+                    if (!visiting.Add(cursor))
+                    {
+                        reached = false;
+                        break;
+                    }
+
+                    chain.Add(cursor);
+                    if (!folderParents.TryGetValue(cursor, out string parentKey))
+                    {
+                        reached = false;
+                        break;
+                    }
+
+                    cursor = parentKey;
+                }
+
+                foreach (string node in chain) reachableCache[node] = reached;
+                return reached;
+            }
+
+            foreach (RangeFolder f in folders)
+            {
+                if (!IsReachableFromRoot(FolderKey(f.Url)))
+                {
+                    RecordMalformed("folder_parent_unreachable");
+                    break;
+                }
+            }
+
+            foreach (RangePage p in pages)
+            {
+                if (!IsReachableFromRoot(FolderKey(p.Folder)))
+                {
+                    RecordMalformed("file_parent_unreachable");
+                    break;
+                }
+            }
         }
 
         DiscoveryTerminalOutcome outcome = MergeOutcome(requestOutcome, validationOutcome);

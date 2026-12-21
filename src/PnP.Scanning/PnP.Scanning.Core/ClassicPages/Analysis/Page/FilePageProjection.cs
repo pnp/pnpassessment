@@ -132,12 +132,15 @@ internal static class FilePageProjection
 
         if (source.FileLevelOnly)
         {
-            FileLevelPageProjection.ListAssociationState association = source.ListItemMetadataOmitted
-                ? FileLevelPageProjection.ListAssociationState.Unknown
-                : FileLevelPageProjection.ClassifyListAssociation(
-                    row,
-                    source.OwningListMatched == true,
-                    source.ListRootFolderUrls);
+            FileLevelPageProjection.ListAssociationState association =
+                row.ListId != null && source.OwningListMatched != true
+                    ? FileLevelPageProjection.ListAssociationState.OwningListUnresolved
+                    : source.ListItemMetadataOmitted
+                        ? FileLevelPageProjection.ListAssociationState.Unknown
+                        : FileLevelPageProjection.ClassifyListAssociation(
+                            row,
+                            source.OwningListMatched == true,
+                            source.ListRootFolderUrls);
             ClassicPageRow? filePage = FileLevelPageProjection.Project(
                 row,
                 association,

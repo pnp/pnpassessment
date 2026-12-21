@@ -135,6 +135,46 @@ internal static class FilePageSourceReader
         new(null, false, ClassicContentReader.Failure(error));
 
     /// <summary>
+    /// Decides whether file-level enrichment for a page may read web parts, returning false when an identity conflict
+    /// (changed_during_scan) was already observed so replacement-file parts can never be read from the original URL.
+    /// </summary>
+    internal static bool CanReadFileLevelWebParts(DiscoveryEvidence page, bool changedDuringScan) =>
+        !changedDuringScan && !SetupPathEvidence.HasCode(page.ErrorCodes, DiscoveryGapCodes.ChangedDuringScan);
+
+    /// <summary>
+    /// Builds the carried-forward MetadataState and omission flags for a file-level enrichment fallback, deriving
+    /// omission independently of owning-list availability and preserving the exact original failure status.
+    /// </summary>
+    internal static (bool ListItemMetadataOmitted, SourceReadState MetadataState, bool CarriedFromInventory)
+        BuildFileLevelOmissionState(
+            DiscoveryEvidence page,
+            bool listItemOmitted,
+            SourceReadState? itemLookupFailure,
+            bool carriedFromInventory)
+    {
+        if (!listItemOmitted) return (false, SourceReadState.NotAttempted, false);
+        if (itemLookupFailure != null) return (true, itemLookupFailure, carriedFromInventory);
+        if (SetupPathEvidence.TryReadLookupFailureStatus(page.ErrorCodes, out string preservedStatus))
+        {
+            return (
+                true,
+                new SourceReadState(
+                    preservedStatus,
+                    string.IsNullOrWhiteSpace(page.ErrorDetail)
+                        ? "ListItemAllFields recovery lookup failed during file inventory enrichment."
+                        : page.ErrorDetail),
+                true);
+        }
+
+        return (
+            true,
+            new SourceReadState(
+                "NotAttempted",
+                "ListItemAllFields was omitted by the reduced folder listing and the backing list item was not confirmed absent."),
+            false);
+    }
+
+    /// <summary>
     /// Captures physical page inputs without performing detached readiness analysis.
     /// </summary>
     internal static async Task<FilePageEvidence> ReadFileEnrichmentInputsAsync(
@@ -148,20 +188,26 @@ internal static class FilePageSourceReader
     {
         WebListIndex index = listIndex ?? new WebListIndex(pnp);
         SdkList? list = page.ListId is Guid listId ? index.FindById(listId) : null;
-        bool listItemOmitted = list != null && page.ListItemId == null &&
+        // Omission is a fact about the original discovery request and does not depend on whether the owning list
+        // remains visible in the enrichment context.
+        bool listItemOmitted = page.ListItemId == null &&
                                SetupPathEvidence.HasCode(page.ErrorCodes, SetupPathEvidence.ListItemNotReadCode);
+        bool changedDuringScan = SetupPathEvidence.HasCode(page.ErrorCodes, DiscoveryGapCodes.ChangedDuringScan);
+        bool carriedFromInventory = false;
         SourceReadState? itemLookupFailure = null;
-        if (listItemOmitted && SetupPathEvidence.HasCode(page.ErrorCodes, SetupPathEvidence.ListItemLookupFailedCode))
+        if (listItemOmitted && SetupPathEvidence.TryReadLookupFailureStatus(page.ErrorCodes, out string preservedStatus))
         {
-            // Early recovery during FileInventoryReader already tried and failed; reuse the recorded outcome instead
-            // of sending a duplicate CSOM lookup for the same page.
+            // Early recovery during FileInventoryReader already tried and failed; reuse the recorded status and error
+            // without sending a duplicate CSOM lookup or invalidating a healthy kept connection.
+            carriedFromInventory = true;
             itemLookupFailure = new SourceReadState(
-                "Failed",
+                preservedStatus,
                 string.IsNullOrWhiteSpace(page.ErrorDetail)
                     ? "ListItemAllFields recovery lookup failed during file inventory enrichment."
                     : page.ErrorDetail);
         }
-        else if (listItemOmitted && (!string.IsNullOrWhiteSpace(page.Url) || page.FileUniqueId is Guid fid && fid != Guid.Empty))
+        else if (listItemOmitted && list != null && !changedDuringScan &&
+                 (!string.IsNullOrWhiteSpace(page.Url) || page.FileUniqueId is Guid fid && fid != Guid.Empty))
         {
             ListItemIdLookupResult lookup = await TryResolveListItemIdAsync(
                 csom,
@@ -212,6 +258,7 @@ internal static class FilePageSourceReader
             }
             else
             {
+                changedDuringScan = lookup.ChangedDuringScan;
                 itemLookupFailure = lookup.Failure;
             }
         }
@@ -227,18 +274,29 @@ internal static class FilePageSourceReader
                 if (matchedRoot != null) roots = [matchedRoot];
             }
 
-            SourceReadState metadataState = itemLookupFailure ?? (listItemOmitted
-                ? new SourceReadState(
-                    "NotAttempted",
-                    "ListItemAllFields was omitted by the reduced folder listing and the backing list item was not confirmed absent.")
-                : SourceReadState.NotAttempted);
+            (bool omittedFlag, SourceReadState metadataState, bool carried) = BuildFileLevelOmissionState(
+                page,
+                listItemOmitted,
+                itemLookupFailure,
+                carriedFromInventory);
             FilePageEvidence? input = UnavailableFileEnrichment(web, page, metadataState) with
             {
                 FileLevelOnly = true,
                 ListRootFolderUrls = roots,
                 OwningListMatched = list != null,
-                ListItemMetadataOmitted = listItemOmitted,
+                ListItemMetadataOmitted = omittedFlag,
+                MetadataFailureCarriedFromInventory = carried,
             };
+            if (!CanReadFileLevelWebParts(page, changedDuringScan))
+            {
+                return input with
+                {
+                    WebPartsState = new SourceReadState(
+                        "Failed",
+                        itemLookupFailure?.Error ??
+                        "changed_during_scan: File identity changed; web parts were not read from the URL."),
+                };
+            }
             if (FileLevelPageProjection.FileLevelPageType(SetupPathClassifier.Classify(page.SetupPath)) == null)
                 return input;
             try
@@ -246,10 +304,11 @@ internal static class FilePageSourceReader
                 (Dictionary<string, SourceField>? fileProperties, ClassicPageWebPartSource[]? fileParts) =
                     await PageWebPartSourceReader.ReadAsync(
                         csom,
-                        page.Url,
+                        page.Url ?? string.Empty,
                         ClassicPageRules.WebPartPage,
                         input.Fields,
-                        token);
+                        token,
+                        expectedFileUniqueId: page.FileUniqueId);
                 return input with
                 {
                     FileProperties = fileProperties,
@@ -278,7 +337,13 @@ internal static class FilePageSourceReader
         {
             try
             {
-                (properties, parts) = await PageWebPartSourceReader.ReadAsync(csom, page.Url, type, fields, token);
+                (properties, parts) = await PageWebPartSourceReader.ReadAsync(
+                    csom,
+                    page.Url ?? string.Empty,
+                    type,
+                    fields,
+                    token,
+                    expectedFileUniqueId: page.FileUniqueId);
                 partsState = ClassicWebPartReadStates.Of(parts);
             }
             catch (Exception error) when (!token.IsCancellationRequested)

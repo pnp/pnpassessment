@@ -634,6 +634,31 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
                                      (row.ErrorCodes ?? string.Empty).Contains("file_url_missing", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// R4 #2: A range page whose parent folder was renamed or absent between the page and folder range queries fails
+    /// parent-chain reachability validation (file_parent_unreachable) instead of leaving a false-complete/Recovered read.
+    /// </summary>
+    [Fact]
+    public async Task Range_page_under_renamed_or_absent_parent_folder_retains_unreachable_hierarchy_gap()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.LargeFolders.Add(RootPath);
+        factory.Client.Items.Add(ItemRow(1, RootPath + "/OldFolder/report.aspx"));
+        factory.Client.Items.Add(ItemRow(2, RootPath + "/NewFolder", folder: true));
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(provider);
+
+        BuildTestSummary(rows).DiscoveryStatus.Should().Be("Unknown");
+        counted.Locations.Should().BeGreaterThan(0);
+        rows.Should().Contain(row => row.RowType == "Gap" &&
+                                     (row.ErrorCodes ?? string.Empty).Contains("file_parent_unreachable", StringComparison.Ordinal));
+        rows.Where(row => row.ObservationMethod == "DocumentLibraryFilesAuthority" && row.ScopeType == "Surface")
+            .Should()
+            .NotContain(row => row.DiscoveryStatus == AssessmentWebDiscovery.RecoveredStatus);
+    }
+
     /// <summary>Builds a Summary row from RunDiscoveryEngineAsync rows with a SiteSelection root scope.</summary>
     private static DiscoveryEvidence BuildTestSummary(IReadOnlyList<ClassicPageDiscovery> rows)
     {

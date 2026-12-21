@@ -169,7 +169,7 @@ internal sealed class FileInventoryReader(
                     AssessmentWebDiscovery.AddError(
                         candidate,
                         "PageItemMetadata",
-                        SetupPathEvidence.ListItemLookupFailedCode,
+                        SetupPathEvidence.LookupFailedCode(lookup.Failure?.Status ?? "Failed"),
                         lookup.Failure?.Error ?? lookup.Failure?.Status);
                     if (candidate.SiteCollectionId is Guid sid && candidate.FileUniqueId is Guid fid)
                     {

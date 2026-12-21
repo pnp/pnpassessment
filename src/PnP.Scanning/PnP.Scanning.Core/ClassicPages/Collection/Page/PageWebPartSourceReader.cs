@@ -29,7 +29,8 @@ internal static class PageWebPartSourceReader
             string pageType,
             Dictionary<string, SourceField> fields,
             CancellationToken token,
-            bool includeTitleBar = false)
+            bool includeTitleBar = false,
+            Guid? expectedFileUniqueId = null)
     {
         token.ThrowIfCancellationRequested();
         Dictionary<string, SourceField>? properties = new Dictionary<string, SourceField>();
@@ -39,7 +40,11 @@ internal static class PageWebPartSourceReader
             ? WikiContentParser.Parse(fields.GetValueOrDefault("WikiField")?.Text).Placeholders
             : null;
         if (placeholders?.Count == 0) return (properties, []);
-        Microsoft.SharePoint.Client.File? file = CsomFileLocator.GetFile(context.Web, pageUrl);
+        bool verifyFileId = expectedFileUniqueId is Guid expectedId && expectedId != Guid.Empty;
+        Microsoft.SharePoint.Client.File? file = verifyFileId
+            ? context.Web.GetFileById(expectedFileUniqueId!.Value)
+            : CsomFileLocator.GetFile(context.Web, pageUrl);
+        if (verifyFileId) context.Load(file, f => f.UniqueId);
         LimitedWebPartManager? manager = file.GetLimitedWebPartManager(PersonalizationScope.Shared);
         // Set when SharePoint refused the read of the parts with their properties and the catch read them without.
         bool partsWithoutProperties = false;
@@ -73,6 +78,11 @@ internal static class PageWebPartSourceReader
             }
 
             await context.ExecuteQueryAsync();
+            if (verifyFileId)
+                ValidateObservedFileIdentity(
+                    expectedFileUniqueId,
+                    file.ServerObjectIsNull != true,
+                    file.ServerObjectIsNull == true ? Guid.Empty : file.UniqueId);
         }
         else
         {
@@ -113,6 +123,11 @@ internal static class PageWebPartSourceReader
             }
 
             await context.ExecuteQueryAsync();
+            if (verifyFileId)
+                ValidateObservedFileIdentity(
+                    expectedFileUniqueId,
+                    file.ServerObjectIsNull != true,
+                    file.ServerObjectIsNull == true ? Guid.Empty : file.UniqueId);
             partsWithoutProperties = partsScope.HasException;
             IEnumerable<WebPartDefinition> parts =
                 (partsWithoutProperties ? bare : whole) ?? Enumerable.Empty<WebPartDefinition>();
@@ -246,6 +261,24 @@ internal static class PageWebPartSourceReader
         }
 
         return (properties, output);
+    }
+
+    /// <summary>
+    /// Verifies that the CSOM file loaded for web-part acquisition matches the originally discovered File.UniqueId so
+    /// a replacement file at the same URL can never donate its web parts or property bag to the original page.
+    /// </summary>
+    internal static void ValidateObservedFileIdentity(
+        Guid? expectedFileUniqueId,
+        bool fileExists,
+        Guid observedFileUniqueId)
+    {
+        if (expectedFileUniqueId is not Guid expected || expected == Guid.Empty) return;
+        if (!fileExists)
+            throw new InvalidDataException(
+                $"changed_during_scan: File {expected:D} no longer exists during web-part acquisition.");
+        if (observedFileUniqueId != expected)
+            throw new InvalidDataException(
+                $"changed_during_scan: File UniqueId changed between discovery ({expected:D}) and web-part read ({observedFileUniqueId:D}).");
     }
 
     /// <summary>What SharePoint said when a scope caught: the type of its exception, short, and its message.</summary>

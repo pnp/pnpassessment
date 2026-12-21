@@ -201,6 +201,167 @@ public sealed class FileEnrichmentStatusTests
         recovered.ListItemId.Should().Be(42);
         recovered.ConfirmedAbsent.Should().BeFalse();
         recovered.Failure.Should().BeNull();
+
+        // R4 #1: Web-part acquisition also rejects mismatched File.UniqueId and skips fallback reads after changed_during_scan.
+        Action mismatchWebPart = () => PageWebPartSourceReader.ValidateObservedFileIdentity(
+            originalFileId,
+            fileExists: true,
+            observedFileUniqueId: replacementFileId);
+        mismatchWebPart.Should().Throw<InvalidDataException>().WithMessage("*changed_during_scan*");
+        DiscoveryEvidence changedCandidate = new()
+        {
+            FileUniqueId = originalFileId,
+            ErrorCodes = PnP.Scanning.Core.Discovery.DiscoveryGapCodes.ChangedDuringScan,
+        };
+        FilePageSourceReader.CanReadFileLevelWebParts(changedCandidate, changedDuringScan: false).Should().BeFalse();
+        FilePageSourceReader.CanReadFileLevelWebParts(new DiscoveryEvidence(), changedDuringScan: true).Should().BeFalse();
+    }
+
+    /// <summary>
+    /// R4 #3: A MetadataState failure carried forward from inventory does not cause WebSessionPool to discard a healthy
+    /// kept connection or repeat a successful web-part read, while still retaining the metadata gap for Issues.
+    /// </summary>
+    [Fact]
+    public async Task Carried_forward_inventory_metadata_failure_does_not_discard_healthy_session()
+    {
+        int sessionsOpened = 0;
+        int sessionsDisposed = 0;
+        int enrichmentReads = 0;
+        using WebSessionPool<TrackingSession> pool = new(4);
+        FilePageEvidence carried = Page(
+            true,
+            new SourceReadState("Denied", "403 from early inventory lookup"),
+            SourceReadState.Complete,
+            Guid.NewGuid(),
+            owningListMatched: true) with
+        {
+            ListItemMetadataOmitted = true,
+            MetadataFailureCarriedFromInventory = true,
+        };
+
+        ClassicContentReader.IsAcceptedFromKeptConnection(carried).Should().BeTrue();
+        ClassicContentReader.IsReusableAfter(carried).Should().BeTrue();
+        ClassicContentCollectionModule.FileEnrichmentStatus(carried).Should().Be(AcquisitionStatus.Denied);
+
+        // Two sequential files on the same web reuse one session without opening a second connection or repeating reads.
+        for (int i = 0; i < 2; i++)
+        {
+            FilePageEvidence result = await pool.ReadAsync(
+                "web-1",
+                _ => true,
+                () =>
+                {
+                    sessionsOpened++;
+                    return Task.FromResult(new TrackingSession(() => sessionsDisposed++));
+                },
+                _ =>
+                {
+                    enrichmentReads++;
+                    return Task.FromResult(carried);
+                },
+                ClassicContentReader.IsAcceptedFromKeptConnection,
+                ClassicContentReader.IsReusableAfter,
+                CancellationToken.None);
+            result.MetadataState.Status.Should().Be("Denied");
+        }
+
+        sessionsOpened.Should().Be(1);
+        sessionsDisposed.Should().Be(0);
+        enrichmentReads.Should().Be(2);
+    }
+
+    /// <summary>
+    /// R4 #4: Omitted item metadata with an unmatched owning list derives ListItemMetadataOmitted independently of list
+    /// visibility, preserves the original failure status (e.g., Denied), emits owning_list_unresolved, and suppresses
+    /// contradictory list_item_absent.
+    /// </summary>
+    [Fact]
+    public void Omitted_item_metadata_with_unmatched_list_preserves_status_and_suppresses_list_item_absent()
+    {
+        Guid siteId = Guid.NewGuid();
+        Guid webId = Guid.NewGuid();
+        Guid listId = Guid.NewGuid();
+        Guid fileId = Guid.NewGuid();
+        DiscoveryEvidence candidate = new()
+        {
+            ScanId = Guid.NewGuid(),
+            SiteUrl = "https://contoso.sharepoint.com/sites/a",
+            WebUrl = "/",
+            RecordKey = "page:unmatched-omitted",
+            RowType = DiscoveryRowType.Page,
+            ScopeType = "File",
+            Url = "/sites/a/Pages/missing-list.aspx",
+            FileName = "missing-list.aspx",
+            SiteCollectionId = siteId,
+            WebId = webId,
+            ListId = listId,
+            FileUniqueId = fileId,
+            ListItemId = null,
+            SetupPath = @"SiteTemplates\STS\default.aspx",
+            DiscoveryStatus = "Discovered",
+            ErrorCodes = PnP.Scanning.Core.Discovery.SetupPathEvidence.ListItemNotReadCode + ";" +
+                         PnP.Scanning.Core.Discovery.SetupPathEvidence.LookupFailedCode("Denied"),
+            ErrorDetail = "Access denied during early item lookup",
+        };
+
+        var (omittedFlag, metadataState, carried) = FilePageSourceReader.BuildFileLevelOmissionState(
+            candidate,
+            listItemOmitted: true,
+            itemLookupFailure: null,
+            carriedFromInventory: false);
+
+        omittedFlag.Should().BeTrue();
+        metadataState.Status.Should().Be("Denied");
+        carried.Should().BeTrue();
+
+        FilePageEvidence input = Page(
+            true,
+            metadataState,
+            SourceReadState.Complete,
+            listId,
+            owningListMatched: false) with
+        {
+            ListItemMetadataOmitted = omittedFlag,
+            MetadataFailureCarriedFromInventory = carried,
+        };
+        ClassicContentCollectionModule.FileEnrichmentStatus(input).Should().Be(AcquisitionStatus.Denied);
+
+        PnP.Scanning.Core.ClassicPages.Contracts.Web.WebFacts web = new(
+            "https://contoso.sharepoint.com/sites/a",
+            "/",
+            "STS#0",
+            siteId,
+            webId,
+            default,
+            [],
+            [],
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            0,
+            null,
+            SourceReadState.NotAttempted,
+            SourceReadState.Complete);
+        var analyzed = PnP.Scanning.Core.ClassicPages.Analysis.Page.FilePageProjection.Analyze(
+            candidate.ScanId,
+            web,
+            candidate,
+            input,
+            new ClassicCollectionOptions(false, true, true, false, 14),
+            new PnP.Scanning.Core.Scanners.WebPartMapping.WebPartMappingManager());
+
+        analyzed.Discovery!.AssessmentStatus.Should().Be("Failed");
+        analyzed.Discovery.ErrorCodes.Should()
+            .Contain(PnP.Scanning.Core.ClassicPages.Analysis.Page.FileLevelPageProjection.OwningListUnresolvedCode)
+            .And.Contain("Denied")
+            .And.NotContain(PnP.Scanning.Core.ClassicPages.Analysis.Page.FileLevelPageProjection.ListItemAbsentCode);
+    }
+
+    private sealed class TrackingSession(Action onDispose) : IDisposable
+    {
+        public void Dispose() => onDispose();
     }
 
     /// <summary>A page read with its list item keeps the status of that read, as before.</summary>
