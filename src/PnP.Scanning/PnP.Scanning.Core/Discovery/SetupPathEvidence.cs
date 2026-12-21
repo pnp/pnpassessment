@@ -30,6 +30,9 @@ internal static class SetupPathEvidence
     /// <summary>The error code of a list-owned file whose backing list item ID was omitted by a reduced listing.</summary>
     internal const string ListItemNotReadCode = "list_item_id_not_read";
 
+    /// <summary>The error code recorded when the single-file ListItemAllFields recovery lookup failed.</summary>
+    internal const string ListItemLookupFailedCode = "list_item_id_lookup_failed";
+
     /// <summary>Explains <see cref="ListItemNotReadCode"/> to the person reading the report.</summary>
     internal const string ListItemNotReadDetail =
         "The reduced listing that found this file did not request ListItemAllFields, so whether it has a backing " +

@@ -128,10 +128,15 @@ public sealed class FileEnrichmentStatusTests
         Guid fileId = Guid.NewGuid();
         AspxPageEnricher.ViewRegistration[] hiddenOnOwner = [new(listId, Hidden: true)];
 
-        // Confirmed non-item (false) -> registered view; confirmed item (true) -> content page; omitted (null) -> NOT excluded.
-        AspxPageEnricher.IsListViewPage(hiddenOnOwner, listId, isListItem: false).Should().BeTrue();
-        AspxPageEnricher.IsListViewPage(hiddenOnOwner, listId, isListItem: true).Should().BeFalse();
+        // R3 #4: Confirmed non-item (false) -> true; confirmed item (true) -> false; omitted (null) -> undecided (null),
+        // never a definitive non-view classification.
+        AspxPageEnricher.ClassifyListViewPage(hiddenOnOwner, listId, isListItem: false).Should().BeTrue();
+        AspxPageEnricher.ClassifyListViewPage(hiddenOnOwner, listId, isListItem: true).Should().BeFalse();
+        AspxPageEnricher.ClassifyListViewPage(hiddenOnOwner, listId, isListItem: null).Should().BeNull();
         AspxPageEnricher.IsListViewPage(hiddenOnOwner, listId, isListItem: null).Should().BeFalse();
+        PnP.Scanning.Core.ClassicPages.Analysis.Page.AspxPageClassifier
+            .Classify("System.Web.UI.Page", null, null, false, false)
+            .Reason.Should().Be("RoleEvidenceIncomplete");
 
         DiscoveryEvidence omittedCandidate = new()
         {
@@ -146,25 +151,56 @@ public sealed class FileEnrichmentStatusTests
     }
 
     /// <summary>
-    /// R2 #3: Only the verified no-backing-item error code (-2146232832) confirms structural absence; any other generic
-    /// SPException stays an unresolved metadata failure.
+    /// R3 #1 &amp; #2: Structural item absence is confirmed ONLY on explicit ServerObjectIsNull; every exception
+    /// (including SPException / HRESULT -2146232832, which SharePoint also uses for unrelated errors) stays unresolved,
+    /// and a File.UniqueId mismatch during recovery is rejected as changed_during_scan.
     /// </summary>
     [Fact]
-    public void Generic_spexception_does_not_confirm_structural_item_absence()
+    public void Unrelated_server_error_and_file_replacement_never_confirm_absence_or_cross_link_items()
     {
-        var generic = PnP.Scanning.Core.ClassicPages.Collection.Page.FilePageSourceReader.ClassifyServerError(
-            -2130575322,
-            new InvalidOperationException("generic SPException"));
-        generic.ConfirmedAbsent.Should().BeFalse();
-        generic.ListItemId.Should().BeNull();
-        generic.Failure.Should().NotBeNull();
-        generic.Failure!.Succeeded.Should().BeFalse();
+        // R3 #1: -2146232832 (also standard ApplicationException / missing form digest HRESULT) stays unresolved.
+        Exception hresultCollision = new ApplicationException("The security validation for this page is invalid.");
+        var fromCollision = FilePageSourceReader.ClassifyLookupException(hresultCollision);
+        fromCollision.ConfirmedAbsent.Should().BeFalse();
+        fromCollision.ListItemId.Should().BeNull();
+        fromCollision.Failure.Should().NotBeNull();
+        fromCollision.Failure!.Succeeded.Should().BeFalse();
 
-        var verified = PnP.Scanning.Core.ClassicPages.Collection.Page.FilePageSourceReader.ClassifyServerError(
-            PnP.Scanning.Core.ClassicPages.Collection.Page.FilePageSourceReader.NoBackingListItemServerErrorCode,
-            new InvalidOperationException("The object specified does not belong to a list."));
-        verified.ConfirmedAbsent.Should().BeTrue();
-        verified.Failure.Should().BeNull();
+        // R3 #2: Replacement file at the same URL has a different File.UniqueId -> reject as changed_during_scan.
+        Guid originalFileId = Guid.NewGuid();
+        Guid replacementFileId = Guid.NewGuid();
+        var replaced = FilePageSourceReader.ValidateRecoveredFileIdentity(
+            originalFileId,
+            fileExists: true,
+            observedFileUniqueId: replacementFileId,
+            itemIsNull: false,
+            itemId: 99);
+        replaced.ListItemId.Should().BeNull();
+        replaced.ConfirmedAbsent.Should().BeFalse();
+        replaced.ChangedDuringScan.Should().BeTrue();
+        replaced.Failure.Should().NotBeNull();
+        replaced.Failure!.Error.Should().Contain("changed_during_scan");
+
+        // Matching GUID + explicit item ServerObjectIsNull confirms structural absence.
+        var confirmedAbsent = FilePageSourceReader.ValidateRecoveredFileIdentity(
+            originalFileId,
+            fileExists: true,
+            observedFileUniqueId: originalFileId,
+            itemIsNull: true,
+            itemId: null);
+        confirmedAbsent.ConfirmedAbsent.Should().BeTrue();
+        confirmedAbsent.Failure.Should().BeNull();
+
+        // Matching GUID + positive item ID returns the recovered item ID.
+        var recovered = FilePageSourceReader.ValidateRecoveredFileIdentity(
+            originalFileId,
+            fileExists: true,
+            observedFileUniqueId: originalFileId,
+            itemIsNull: false,
+            itemId: 42);
+        recovered.ListItemId.Should().Be(42);
+        recovered.ConfirmedAbsent.Should().BeFalse();
+        recovered.Failure.Should().BeNull();
     }
 
     /// <summary>A page read with its list item keeps the status of that read, as before.</summary>

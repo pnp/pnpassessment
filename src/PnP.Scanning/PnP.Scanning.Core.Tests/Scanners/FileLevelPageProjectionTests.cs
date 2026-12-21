@@ -458,6 +458,19 @@ public sealed class FileLevelPageProjectionTests
         (output.Discovery.ErrorCodes ?? string.Empty).Should()
             .NotContain(PnP.Scanning.Core.Discovery.SetupPathEvidence.ListItemNotReadCode);
         output.Parts.Should().ContainSingle(p => p.WebPartType.Contains("ImageWebPart", StringComparison.Ordinal));
+        // R3 #8: Omitted list item metadata never emits the contradictory list_item_absent code.
+        DiscoveryEvidence omittedRow = Row("SiteTemplates\\STS\\default.aspx");
+        omittedRow.ListId = listId;
+        omittedRow.ListItemId = null;
+        omittedRow.ErrorCodes = PnP.Scanning.Core.Discovery.SetupPathEvidence.ListItemNotReadCode;
+        ClassicPageRow omittedPage = FileLevelPageProjection.Project(
+            omittedRow,
+            FileLevelPageProjection.ListAssociationState.Unknown,
+            listItemMetadataOmitted: true);
+        omittedPage.Should().NotBeNull();
+        omittedRow.AssessmentStatus.Should().Be("Failed");
+        omittedRow.ErrorCodes.Should().Contain(FileLevelPageProjection.ListAssociationUnknownCode);
+        omittedRow.ErrorCodes.Should().NotContain(FileLevelPageProjection.ListItemAbsentCode);
     }
 
     /// <summary>

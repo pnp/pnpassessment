@@ -961,6 +961,7 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
 
         internal string ReferencePath { get; set; }
         internal bool DenyViews { get; set; }
+        internal bool FailSecondViewsPage { get; set; }
         internal string[] FormPaths { get; set; }
         internal string[] ViewPaths { get; set; }
         internal string WelcomePage { get; set; }
@@ -1098,13 +1099,19 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
                 string[] configured = isViews ? ViewPaths : FormPaths;
                 if (DenyReferences || (isViews && DenyViews))
                     outcome = DiscoveryTerminalOutcome.Denied;
+                else if (isViews && FailSecondViewsPage && secondPage)
+                    (outcome, code) = (DiscoveryTerminalOutcome.Failed, "views_page2_failed");
                 else if (configured != null)
+                {
                     items = configured.Select((url, idx) => JsonSerializer.SerializeToElement(
                         new
                         {
                             Id = Guid.Parse("dddddddd-dddd-dddd-dddd-" + (idx + 1).ToString("D12")),
                             ServerRelativeUrl = url,
                         })).ToArray();
+                    if (isViews && FailSecondViewsPage && !secondPage)
+                        next = requestUri.AbsoluteUri + "&$skiptoken=second";
+                }
                 else if (ReferencePath != null)
                     items = new[]
                     {

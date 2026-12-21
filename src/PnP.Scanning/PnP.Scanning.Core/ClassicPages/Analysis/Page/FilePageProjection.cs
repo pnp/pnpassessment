@@ -138,7 +138,10 @@ internal static class FilePageProjection
                     row,
                     source.OwningListMatched == true,
                     source.ListRootFolderUrls);
-            ClassicPageRow? filePage = FileLevelPageProjection.Project(row, association);
+            ClassicPageRow? filePage = FileLevelPageProjection.Project(
+                row,
+                association,
+                source.ListItemMetadataOmitted);
             if (filePage == null) return new(null, [], row, false);
             if (source.ListItemMetadataOmitted && !source.MetadataState.Succeeded)
                 AddError(row, "PageItemMetadata", source.MetadataState);

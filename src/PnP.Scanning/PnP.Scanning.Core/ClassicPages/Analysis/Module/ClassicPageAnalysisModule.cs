@@ -454,7 +454,9 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             auditBuffer.Clear();
         }
 
-        // Emit finalized scope & coverage row once all Webs have contributed to CoverageAccumulator.
+        // Emit finalized scope & coverage row once all Webs have contributed to CoverageAccumulator. When site-level
+        // scope discovery spilled into bounded DiscoveryKind chunks, publish a compact scope that drops already-chunked
+        // per-site Webs and enumeration Evidence arrays so the scope payload stays O(sites) metadata, not O(tenant) JSON.
         DiscoveryEvidence summaryRow = coverage.Build(assessmentId, scope.AuditWindowEnd);
         inlineScopeDiscoveries[("", "", summaryRow.RecordKey)] = summaryRow;
         DiscoveryEvidence[] orderedScopeDiscovery = inlineScopeDiscoveries.Values
@@ -462,8 +464,17 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             .ThenBy(x => x.WebUrl, StringComparer.Ordinal)
             .ThenBy(x => x.RecordKey, StringComparer.Ordinal)
             .ToArray();
+        ClassicCollectionScope publishedScope = scopeDiscoverySpilled
+            ? scope with
+            {
+                SiteCollections = scope.SiteCollections
+                    .Select(site => site with { Webs = [], Evidence = [] })
+                    .ToArray(),
+                Evidence = scope.Evidence.Where(row => string.IsNullOrEmpty(row.SiteUrl)).ToArray(),
+            }
+            : scope;
         yield return ClassicCompatibility.CreateScopeReportRow(
-            scope,
+            publishedScope,
             orderedScopeDiscovery,
             summary.AuditChunkObservationIds);
     }

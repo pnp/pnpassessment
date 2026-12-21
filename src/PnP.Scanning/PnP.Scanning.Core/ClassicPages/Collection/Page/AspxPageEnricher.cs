@@ -251,18 +251,43 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
     }
 
     /// <summary>
-    /// Separates a list's own view page from a content page that hosts a list view web part. SharePoint registers a
-    /// hidden view on the source list for every list view web part placed on a page, and that view names the hosting
-    /// page. A page is a list view page when a visible view names it, or when a hidden view of the list that owns
-    /// the file names it and the file is confirmed not to be a list item (<paramref name="isListItem"/> is false).
-    /// When item association is unknown (<c>null</c>, e.g., omitted by a reduced listing), a hidden view never
-    /// classifies the file as a registered view page.
+    /// Classifies whether a file registered by one or more SharePoint views is a list's own view page (<c>true</c>),
+    /// not a list view page (<c>false</c>), or undecided (<c>null</c>). A visible view always yields <c>true</c>; a
+    /// hidden view on the file's owning list yields <c>true</c> only when confirmed non-item (<c>isListItem == false</c>),
+    /// <c>false</c> when confirmed list item (<c>isListItem == true</c>), and <c>null</c> when item association is
+    /// unknown (<c>isListItem == null</c>, e.g., omitted by a reduced listing and not yet recovered).
+    /// </summary>
+    internal static bool? ClassifyListViewPage(
+        IEnumerable<ViewRegistration> registrations,
+        Guid? owningListId,
+        bool? isListItem)
+    {
+        bool hiddenOnOwner = false;
+        foreach (ViewRegistration view in registrations)
+        {
+            if (!view.Hidden) return true;
+            if (view.ListId == owningListId) hiddenOnOwner = true;
+        }
+
+        if (!hiddenOnOwner) return false;
+        return isListItem switch
+        {
+            false => true,
+            true => false,
+            null => null,
+        };
+    }
+
+    /// <summary>
+    /// Separates a list's own view page from a content page that hosts a list view web part. Returns <c>true</c> only
+    /// when definitively classified as a list view page; use <see cref="ClassifyListViewPage"/> when tri-state
+    /// uncertainty must be preserved.
     /// </summary>
     internal static bool IsListViewPage(
         IEnumerable<ViewRegistration> registrations,
         Guid? owningListId,
         bool? isListItem) =>
-        registrations.Any(view => !view.Hidden || (isListItem == false && view.ListId == owningListId));
+        ClassifyListViewPage(registrations, owningListId, isListItem) == true;
 
     /// <summary>
     /// Normalizes a declared role locator while rejecting foreign authorities.
@@ -370,9 +395,8 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
             : listItemIdOmitted
                 ? null
                 : false;
-        bool? view = normalized != null && views.TryGetValue(normalized, out var registered) &&
-                     IsListViewPage(registered, owner?.Id, isListItem)
-            ? true
+        bool? view = normalized != null && views.TryGetValue(normalized, out var registered)
+            ? ClassifyListViewPage(registered, owner?.Id, isListItem)
             : rolesComplete
                 ? false
                 : null;
@@ -384,7 +408,7 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
         bool? catalog = owner?.Catalog ?? (metadataComplete && file.ListId == null ? false : null);
         string? roleState = !rolesAttempted
             ? "NotAttempted"
-            : rolesComplete && catalog != null
+            : rolesComplete && catalog != null && view != null && form != null
                 ? "Complete"
                 : "Partial";
         if (PnP.Scanning.Core.ClassicPages.Analysis.Page.AspxPageClassifier.IsListFamily(view, form))

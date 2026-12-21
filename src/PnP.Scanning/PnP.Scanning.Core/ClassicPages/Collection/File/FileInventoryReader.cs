@@ -128,11 +128,15 @@ internal sealed class FileInventoryReader(
                          row.RowType == DiscoveryRowType.Page &&
                          row.ListId != null &&
                          row.ListItemId == null &&
-                         !string.IsNullOrWhiteSpace(row.Url) &&
+                         (!string.IsNullOrWhiteSpace(row.Url) || row.FileUniqueId is Guid fid && fid != Guid.Empty) &&
                          SetupPathEvidence.HasCode(row.ErrorCodes, SetupPathEvidence.ListItemNotReadCode)))
             {
                 FilePageSourceReader.ListItemIdLookupResult lookup =
-                    await FilePageSourceReader.TryResolveListItemIdAsync(csom.Context, candidate.Url!, token);
+                    await FilePageSourceReader.TryResolveListItemIdAsync(
+                        csom.Context,
+                        candidate.Url ?? string.Empty,
+                        candidate.FileUniqueId,
+                        token);
                 if (lookup.ListItemId is int foundId)
                 {
                     candidate.ListItemId = foundId;
@@ -151,9 +155,26 @@ internal sealed class FileInventoryReader(
                         candidate.ErrorCodes,
                         SetupPathEvidence.ListItemNotReadCode);
                 }
-                else if (candidate.SiteCollectionId is Guid sid && candidate.FileUniqueId is Guid fid)
+                else
                 {
-                    omittedItemFiles.Add((sid, fid));
+                    if (lookup.ChangedDuringScan)
+                    {
+                        AssessmentWebDiscovery.AddError(
+                            candidate,
+                            "PageItemMetadata",
+                            DiscoveryGapCodes.ChangedDuringScan,
+                            lookup.Failure?.Error ?? "File UniqueId changed between discovery and list-item recovery.");
+                    }
+
+                    AssessmentWebDiscovery.AddError(
+                        candidate,
+                        "PageItemMetadata",
+                        SetupPathEvidence.ListItemLookupFailedCode,
+                        lookup.Failure?.Error ?? lookup.Failure?.Status);
+                    if (candidate.SiteCollectionId is Guid sid && candidate.FileUniqueId is Guid fid)
+                    {
+                        omittedItemFiles.Add((sid, fid));
+                    }
                 }
             }
 

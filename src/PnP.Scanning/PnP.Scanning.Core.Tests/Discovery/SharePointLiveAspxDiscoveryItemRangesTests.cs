@@ -511,6 +511,129 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         doc.RootElement.GetProperty("incompleteScopeCount").GetInt32().Should().Be(1);
     }
 
+    /// <summary>
+    /// R3 #3: A range folder with valid FileRef and empty FileDirRef falls back to ParentPath(url) so nested ASPX
+    /// files are scheduled and emitted, while an inconsistent non-empty FileDirRef retains an explicit gap.
+    /// </summary>
+    [Fact]
+    public async Task Empty_file_dir_ref_falls_back_to_parent_path_and_inconsistent_parent_retains_gap()
+    {
+        using FolderFactory emptyParent = new FolderFactory();
+        emptyParent.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        emptyParent.Client.LargeFolders.Add(RootPath);
+        emptyParent.Client.Items.Add(JsonSerializer.SerializeToElement(new
+        {
+            Id = 1,
+            FileRef = RootPath + "/Child",
+            FileDirRef = "",
+            FileLeafRef = "Child",
+            FSObjType = 1,
+            UniqueId = Guid.Parse("cccccccc-0000-0000-0000-000000000010"),
+            ContentTypeId = "0x0120",
+        }));
+        emptyParent.Client.Items.Add(ItemRow(2, RootPath + "/Child/nested.aspx"));
+        using SharePointLiveAspxDiscoveryProvider emptyParentProvider = Provider(emptyParent);
+
+        var (okRows, _, okCounted) = await RunDiscoveryEngineAsync(emptyParentProvider);
+
+        okRows.Where(row => row.RowType == "Page").Select(row => row.Url)
+            .Should()
+            .Contain(RootPath + "/Child/nested.aspx");
+        okCounted.Locations.Should().Be(0);
+
+        using FolderFactory badParent = new FolderFactory();
+        badParent.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        badParent.Client.LargeFolders.Add(RootPath);
+        badParent.Client.Items.Add(JsonSerializer.SerializeToElement(new
+        {
+            Id = 1,
+            FileRef = RootPath + "/Child",
+            FileDirRef = "/sites/a/WrongParent",
+            FileLeafRef = "Child",
+            FSObjType = 1,
+            UniqueId = Guid.Parse("cccccccc-0000-0000-0000-000000000011"),
+            ContentTypeId = "0x0120",
+        }));
+        using SharePointLiveAspxDiscoveryProvider badParentProvider = Provider(badParent);
+
+        var (badRows, _, badCounted) = await RunDiscoveryEngineAsync(badParentProvider);
+
+        BuildTestSummary(badRows).DiscoveryStatus.Should().Be("Unknown");
+        badCounted.Locations.Should().BeGreaterThan(0);
+        badRows.Should().Contain(row => row.RowType == "Gap" &&
+                                        (row.ErrorCodes ?? string.Empty).Contains("folder_parent_invalid", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// R3 #5: When page 1 of a non-library list's /Views declarations succeeds and page 2 fails, physical pages
+    /// declared on page 1 are still resolved and emitted while preserving the incomplete gap.
+    /// </summary>
+    [Fact]
+    public async Task Partial_views_continuation_still_acquires_declarations_from_earlier_pages()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.LargeFolders.Add(RootPath);
+        factory.Client.ViewPaths = new[] { RootPath + "/Page1View.aspx" };
+        factory.Client.FailSecondViewsPage = true;
+        factory.Client.Items.Add(ItemRow(1, RootPath + "/1_.000"));
+        factory.Client.FileDetails[RootPath + "/Page1View.aspx"] = JsonSerializer.SerializeToElement(
+            new
+            {
+                UniqueId = Guid.Parse("eeeeeeee-0000-0000-0000-000000000001"),
+                Name = "Page1View.aspx",
+                ServerRelativeUrl = RootPath + "/Page1View.aspx",
+                CustomizedPageStatus = 1,
+                Length = "48",
+                Properties = new Dictionary<string, string> { ["vti_x005f_setuppath"] = @"pages\viewpage.aspx" },
+            });
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(provider);
+
+        rows.Where(row => row.RowType == "Page").Select(row => row.Url)
+            .Should()
+            .Contain(RootPath + "/Page1View.aspx");
+        counted.Locations.Should().BeGreaterThan(0);
+    }
+
+    /// <summary>
+    /// R3 #6: One malformed record in range 1 retains the Unknown verdict and explicit gap without aborting range 1's
+    /// folder query or valid subsequent ID ranges.
+    /// </summary>
+    [Fact]
+    public async Task Malformed_first_range_record_does_not_abort_folders_or_subsequent_ranges()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.LargeFolders.Add(RootPath);
+        factory.Client.LargeFolders.Add(RootPath + "/sub");
+        factory.Client.Items.Add(JsonSerializer.SerializeToElement(new
+        {
+            Id = 1,
+            FileRef = (string)null,
+            FileDirRef = RootPath,
+            FileLeafRef = "broken.aspx",
+            FSObjType = 0,
+            UniqueId = Guid.Parse("ffffffff-0000-0000-0000-000000000001"),
+            ContentTypeId = "0x0101",
+            File = new { CustomizedPageStatus = 0, Length = "10" },
+        }));
+        factory.Client.Items.Add(ItemRow(2, RootPath + "/sub", folder: true));
+        factory.Client.Items.Add(ItemRow(5001, RootPath + "/range2.aspx"));
+        factory.Client.Items.Add(ItemRow(5002, RootPath + "/sub/nested.aspx"));
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(provider);
+
+        rows.Where(row => row.RowType == "Page").Select(row => row.Url)
+            .Should()
+            .Contain(new[] { RootPath + "/range2.aspx", RootPath + "/sub/nested.aspx" });
+        BuildTestSummary(rows).DiscoveryStatus.Should().Be("Unknown");
+        counted.Locations.Should().BeGreaterThan(0);
+        rows.Should().Contain(row => row.RowType == "Gap" &&
+                                     (row.ErrorCodes ?? string.Empty).Contains("file_url_missing", StringComparison.Ordinal));
+    }
+
     /// <summary>Builds a Summary row from RunDiscoveryEngineAsync rows with a SiteSelection root scope.</summary>
     private static DiscoveryEvidence BuildTestSummary(IReadOnlyList<ClassicPageDiscovery> rows)
     {

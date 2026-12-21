@@ -1728,14 +1728,17 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         List<AspxSurfaceDenominatorRow> surfaces = new List<AspxSurfaceDenominatorRow>();
         List<RangePage> pages = new List<RangePage>();
         List<RangeFolder> folders = new List<RangeFolder>();
-        DiscoveryTerminalOutcome outcome = DiscoveryTerminalOutcome.Complete;
+        // Track transport/budget outcome separately from per-record validation outcome so a single malformed record
+        // retains an Unknown verdict without aborting subsequent independent ranges, folder reads or non-library lookups.
+        DiscoveryTerminalOutcome requestOutcome = DiscoveryTerminalOutcome.Complete;
+        DiscoveryTerminalOutcome validationOutcome = DiscoveryTerminalOutcome.Complete;
         string gapCode = null;
         int requests = 0;
         Uri first = Endpoint(scope.WebUrl, items + "?$select=Id&$orderby=Id%20desc&$top=1");
 
         void Capped()
         {
-            outcome = DiscoveryTerminalOutcome.Truncated;
+            requestOutcome = DiscoveryTerminalOutcome.Truncated;
             gapCode = PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesCappedCode;
             ReferenceCollector.AddGap(read + ":" + gapCode);
         }
@@ -1767,9 +1770,23 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesCappedCode,
                     StringComparer.Ordinal))
                 Capped();
-            else if (!IsComplete(collection.Validation.Outcome) && IsComplete(outcome))
-                outcome = collection.Validation.Outcome;
+            else if (!IsComplete(collection.Validation.Outcome) && IsComplete(requestOutcome))
+                requestOutcome = collection.Validation.Outcome;
             return collection;
+        }
+
+        void RecordMalformed(string code)
+        {
+            validationOutcome = MergeOutcome(validationOutcome, DiscoveryTerminalOutcome.Unknown);
+            gapCode ??= code;
+            ReferenceCollector.AddGap(read + ":" + code);
+        }
+
+        static bool HasConsistentParent(string url, string parent)
+        {
+            if (string.IsNullOrWhiteSpace(parent)) return false;
+            string expected = ParentPath(url);
+            return expected == null || string.Equals(parent, expected, StringComparison.OrdinalIgnoreCase);
         }
 
         Uri RangeEndpoint(string select, string filter, string expand = null) =>
@@ -1781,14 +1798,14 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         LiveCollectionResult highest = await ReadAsync(read + ":highest", first, "Id", string.Empty, firstPageOnly: true)
             .ConfigureAwait(false);
         int top = 0;
-        if (IsComplete(outcome) && highest.Items.Count > 0)
+        if (IsComplete(requestOutcome) && highest.Items.Count > 0)
         {
             int? parsedTop = highest.Items.Select(item => PropertyInt(item, "Id"))
                 .Where(id => id is > 0)
                 .Max();
             if (parsedTop == null)
             {
-                outcome = DiscoveryTerminalOutcome.Unknown;
+                requestOutcome = DiscoveryTerminalOutcome.Unknown;
                 gapCode ??= "item_ranges_invalid_highest_id";
                 ReferenceCollector.AddGap(read + ":" + gapCode);
             }
@@ -1797,7 +1814,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 top = parsedTop.Value;
             }
         }
-        for (int start = 1; IsComplete(outcome) && start <= top; start += ItemRangeSize)
+        for (int start = 1; IsComplete(requestOutcome) && start <= top; start += ItemRangeSize)
         {
             if (requests + (library ? 2 : 1) > MaximumItemRangeRequests)
             {
@@ -1818,18 +1835,14 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 {
                     RangePage page = RangePage.From(item, pagesEndpoint, RangePagesSelect, pagesFilter,
                         NestedString(item, "File", "CustomizedPageStatus"), NestedString(item, "File", "Length"));
-                    if (string.IsNullOrWhiteSpace(page.Url) || string.IsNullOrWhiteSpace(page.Folder))
-                    {
-                        outcome = MergeOutcome(outcome, DiscoveryTerminalOutcome.Unknown);
-                        gapCode ??= "file_url_missing";
-                        ReferenceCollector.AddGap(read + ":file_url_missing");
-                    }
+                    if (string.IsNullOrWhiteSpace(page.Url))
+                        RecordMalformed("file_url_missing");
+                    else if (!HasConsistentParent(page.Url, page.Folder))
+                        RecordMalformed("file_parent_invalid");
                     else
-                    {
                         pages.Add(page);
-                    }
                 }
-                if (!IsComplete(outcome)) break;
+                if (!IsComplete(requestOutcome)) break;
                 if (requests >= MaximumItemRangeRequests)
                 {
                     Capped();
@@ -1847,15 +1860,11 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 {
                     RangeFolder folder = RangeFolder.From(item);
                     if (string.IsNullOrWhiteSpace(folder.Url))
-                    {
-                        outcome = MergeOutcome(outcome, DiscoveryTerminalOutcome.Unknown);
-                        gapCode ??= "folder_url_missing";
-                        ReferenceCollector.AddGap(read + ":folder_url_missing");
-                    }
+                        RecordMalformed("folder_url_missing");
+                    else if (!HasConsistentParent(folder.Url, folder.Parent))
+                        RecordMalformed("folder_parent_invalid");
                     else
-                    {
                         folders.Add(folder);
-                    }
                 }
             }
             else
@@ -1869,15 +1878,11 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     {
                         RangeFolder folder = RangeFolder.From(item);
                         if (string.IsNullOrWhiteSpace(folder.Url))
-                        {
-                            outcome = MergeOutcome(outcome, DiscoveryTerminalOutcome.Unknown);
-                            gapCode ??= "folder_url_missing";
-                            ReferenceCollector.AddGap(read + ":folder_url_missing");
-                        }
+                            RecordMalformed("folder_url_missing");
+                        else if (!HasConsistentParent(folder.Url, folder.Parent))
+                            RecordMalformed("folder_parent_invalid");
                         else
-                        {
                             folders.Add(folder);
-                        }
                     }
                     else if (string.Equals(
                                  Path.GetExtension(PropertyString(item, "FileLeafRef") ?? PropertyString(item, "FileRef")),
@@ -1885,16 +1890,12 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                                  StringComparison.OrdinalIgnoreCase))
                     {
                         RangePage page = RangePage.From(item, itemsEndpoint, RangeItemsSelect, range, null, null);
-                        if (string.IsNullOrWhiteSpace(page.Url) || string.IsNullOrWhiteSpace(page.Folder))
-                        {
-                            outcome = MergeOutcome(outcome, DiscoveryTerminalOutcome.Unknown);
-                            gapCode ??= "file_url_missing";
-                            ReferenceCollector.AddGap(read + ":file_url_missing");
-                        }
+                        if (string.IsNullOrWhiteSpace(page.Url))
+                            RecordMalformed("file_url_missing");
+                        else if (!HasConsistentParent(page.Url, page.Folder))
+                            RecordMalformed("file_parent_invalid");
                         else
-                        {
                             pages.Add(page);
-                        }
                     }
                 }
             }
@@ -1903,9 +1904,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         // Non-library lists store their view and form .aspx files directly in the list root (outside /Forms) and not
         // as list items. Resolve declared view/form ASPX files authoritatively via GetFileByServerRelativePath so they
         // enter physical inventory instead of being silently omitted. Each declaration collection and individual file
-        // lookup runs independently within the request budget so one failure never drops unrelated readable pages.
+        // lookup runs independently within the request budget, and partial results received before a continuation
+        // failure are still resolved while preserving the incomplete verdict.
         ISharePointAspxRestClient client = null;
-        if (!library && IsComplete(outcome))
+        if (!library && IsComplete(requestOutcome))
         {
             string listRootPath = FolderKey(owner?.FolderUrl ?? scope.FolderUrl);
             HashSet<string> knownUrls = new(
@@ -1962,7 +1964,6 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     {
                         Capped();
                         capped = true;
-                        return;
                     }
                 }
 
@@ -1970,9 +1971,9 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 {
                     nonLibraryOutcome = MergeOutcome(nonLibraryOutcome, refs.Validation.Outcome);
                     gapCode ??= "non_library_" + name.ToLowerInvariant() + "_unreadable";
-                    return;
                 }
 
+                // Process all declarations already acquired on successful pages even when a continuation page failed.
                 foreach (JsonElement item in refs.Items)
                 {
                     string raw = PropertyString(item, "ServerRelativeUrl");
@@ -2045,8 +2046,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             }
 
             if (!IsComplete(nonLibraryOutcome))
-                outcome = MergeOutcome(outcome, nonLibraryOutcome);
+                requestOutcome = MergeOutcome(requestOutcome, nonLibraryOutcome);
         }
+
+        DiscoveryTerminalOutcome outcome = MergeOutcome(requestOutcome, validationOutcome);
 
         // The setup path of a page served from a template, or whose customization status is unknown, is in its
         // property bag, which the ranges do not read: each such page is read on its own while requests are left.
@@ -3053,12 +3056,16 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             string length)
         {
             string url = NormalizeServerRelativePath(PropertyString(item, "FileRef"));
+            string rawParent = PropertyString(item, "FileDirRef");
+            string parent = string.IsNullOrWhiteSpace(rawParent)
+                ? ParentPath(url)
+                : NormalizeServerRelativePath(rawParent)?.TrimEnd('/');
             return new RangePage(
                 PropertyInt(item, "Id"),
                 PropertyString(item, "UniqueId"),
                 PropertyString(item, "FileLeafRef") ?? url?[(url.LastIndexOf('/') + 1)..],
                 url,
-                PropertyString(item, "FileDirRef") ?? ParentPath(url),
+                parent,
                 PropertyString(item, "ContentTypeId"),
                 status,
                 length,
@@ -3076,11 +3083,15 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         internal static RangeFolder From(JsonElement item)
         {
             string url = NormalizeServerRelativePath(PropertyString(item, "FileRef"))?.TrimEnd('/');
+            string rawParent = PropertyString(item, "FileDirRef");
+            string parent = string.IsNullOrWhiteSpace(rawParent)
+                ? ParentPath(url)
+                : NormalizeServerRelativePath(rawParent)?.TrimEnd('/');
             return new RangeFolder(
                 PropertyString(item, "UniqueId"),
                 PropertyString(item, "FileLeafRef") ?? url?[(url.LastIndexOf('/') + 1)..],
                 url,
-                PropertyString(item, "FileDirRef") ?? ParentPath(url));
+                parent);
         }
     }
 

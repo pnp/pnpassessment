@@ -100,8 +100,45 @@ public sealed class ClassicPagesRefactorEquivalenceTests
             .Select(i => $"https://contoso.sharepoint.com/sites/many-{i:D4}")
             .ToArray();
         SiteCollectionScope[] sites = siteUrls
-            .Select(url => new SiteCollectionScope(url, [], new SourceReadState("Denied", "403"), []))
+            .Select((url, idx) => new SiteCollectionScope(
+                url,
+                idx == 0 ? [new(url, "/", "STS#0")] : [],
+                idx == 0 ? SourceReadState.Complete : new SourceReadState("Denied", "403"),
+                [
+                    new DiscoveryEvidence
+                    {
+                        ScanId = Assessment,
+                        SiteUrl = url,
+                        WebUrl = "",
+                        RecordKey = $"template-policy:{idx:D4}",
+                        RowType = DiscoveryRowType.Scope,
+                        ScopeType = "WebTemplate",
+                        ObservationMethod = "SiteEnumeration",
+                        DiscoveryStatus = "Complete",
+                        EvidenceJson = "{\"template\":\"STS#0\",\"policy\":\"enumerated\"}",
+                        ObservedAtUtc = Observed,
+                    },
+                ]))
             .ToArray();
+        string firstWebKey = CollectionJson.WebKey(siteUrls[0], "/");
+        WebFacts firstWeb = new(
+            siteUrls[0],
+            "/",
+            "STS#0",
+            SiteId,
+            WebId,
+            Observed,
+            [],
+            [],
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            0,
+            null,
+            SourceReadState.NotAttempted,
+            SourceReadState.Complete);
         DiscoveryEvidence selection = new()
         {
             ScanId = Assessment,
@@ -125,7 +162,13 @@ public sealed class ClassicPagesRefactorEquivalenceTests
             Observed,
             [selection],
             ClassicComponentsRequested: false);
-        MemorySnapshot snapshot = new([Record(1, "CollectionScope", "assessment", scope)]);
+        MemorySnapshot snapshot = new(
+        [
+            Record(1, "CollectionScope", "assessment", scope),
+            Record(2, "WebFacts", firstWebKey, firstWeb),
+            Record(3, "FileInventory", firstWebKey, new WebFileInventory(siteUrls[0], "/", [], [])),
+            Record(4, "ListItemQueries", firstWebKey, new WebListItemQueries(siteUrls[0], "/", [], SourceReadState.Complete)),
+        ]);
 
         ClassicPageAnalysisModule module = new();
         await module.PrepareAsync(snapshot, default);
@@ -143,20 +186,29 @@ public sealed class ClassicPagesRefactorEquivalenceTests
             chunkedRows += count;
         }
 
-        Assert.Equal(siteCount, chunkedRows);
+        Assert.Equal(siteCount * 2, chunkedRows);
         AnalysisReportRow scopeReport = Assert.Single(snapshot.Reports, r => r.Kind == "ClassicCompatibilityScope");
         JsonElement[] inlineDiscovery = scopeReport.Payload.Value
             .GetProperty("ScopeDiscovery")
             .EnumerateArray()
             .ToArray();
         Assert.True(inlineDiscovery.Length <= 5, "Scope payload should retain only assessment-level rows after spill.");
+        // R3 #7: Verify the compacted Scope itself drops per-site Webs and enumeration Evidence arrays after spill.
+        foreach (JsonElement serializedSite in scopeReport.Payload.Value
+                     .GetProperty("Scope")
+                     .GetProperty("SiteCollections")
+                     .EnumerateArray())
+        {
+            Assert.Equal(0, serializedSite.GetProperty("Webs").GetArrayLength());
+            Assert.Equal(0, serializedSite.GetProperty("Evidence").GetArrayLength());
+        }
         JsonElement summaryRow = Assert.Single(
             inlineDiscovery,
             row => row.GetProperty("RecordKey").GetString() == "summary:coverage");
         Assert.Equal("Incomplete", summaryRow.GetProperty("DiscoveryStatus").GetString());
         using JsonDocument evidence = JsonDocument.Parse(summaryRow.GetProperty("EvidenceJson").GetString()!);
-        Assert.Equal(siteCount, evidence.RootElement.GetProperty("incompleteScopeCount").GetInt32());
-        Assert.Equal(siteCount, evidence.RootElement.GetProperty("incompleteSiteCollectionCount").GetInt32());
+        Assert.Equal(siteCount - 1, evidence.RootElement.GetProperty("incompleteScopeCount").GetInt32());
+        Assert.Equal(siteCount - 1, evidence.RootElement.GetProperty("incompleteSiteCollectionCount").GetInt32());
     }
 
     /// <summary>Preserves null, omitted, failed, conflicting, multiline and time evidence through one pure consolidation algorithm.</summary>

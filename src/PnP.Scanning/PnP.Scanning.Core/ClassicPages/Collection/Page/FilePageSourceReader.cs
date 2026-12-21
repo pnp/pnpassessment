@@ -59,53 +59,80 @@ internal static class FilePageSourceReader
     internal readonly record struct ListItemIdLookupResult(
         int? ListItemId,
         bool ConfirmedAbsent,
-        SourceReadState? Failure);
-
-    /// <summary>SharePoint server error code returned when a file genuinely does not belong to a list / has no list item.</summary>
-    internal const int NoBackingListItemServerErrorCode = -2146232832;
+        SourceReadState? Failure,
+        bool ChangedDuringScan = false);
 
     /// <summary>
     /// Attempts one bounded single-file CSOM lookup for a list-owned file whose ListItemAllFields was omitted by a
-    /// reduced folder listing. Structural absence is confirmed ONLY from an explicit ServerObjectIsNull result or the
-    /// verified SharePoint error code (-2146232832); any other SPException or transport failure stays unresolved.
+    /// reduced folder listing. Resolves by immutable FileUniqueId when known and verifies File.UniqueId in the same
+    /// CSOM query so a file replaced at the same URL cannot donate its list item to the originally discovered file.
+    /// Structural absence is confirmed ONLY from an explicit ServerObjectIsNull result; all server exceptions
+    /// (including generic SPException / HRESULT -2146232832, which is not unique to item absence) remain unresolved.
     /// </summary>
     internal static async Task<ListItemIdLookupResult> TryResolveListItemIdAsync(
         ClientContext csom,
         string pageUrl,
+        Guid? expectedFileUniqueId,
         CancellationToken token)
     {
-        if (string.IsNullOrWhiteSpace(pageUrl))
+        if (string.IsNullOrWhiteSpace(pageUrl) && (expectedFileUniqueId == null || expectedFileUniqueId == Guid.Empty))
             return new(null, false, null);
         try
         {
-            Microsoft.SharePoint.Client.File csomFile = CsomFileLocator.GetFile(csom.Web, pageUrl);
+            Microsoft.SharePoint.Client.File csomFile = expectedFileUniqueId is Guid expectedId && expectedId != Guid.Empty
+                ? csom.Web.GetFileById(expectedId)
+                : CsomFileLocator.GetFile(csom.Web, pageUrl);
             Microsoft.SharePoint.Client.ListItem csomItem = csomFile.ListItemAllFields;
+            csom.Load(csomFile, f => f.UniqueId);
             csom.Load(csomItem, item => item.Id);
             await csom.ExecuteQueryAsync();
-            if (csomItem.ServerObjectIsNull == true)
-                return new(null, true, null);
-            if (csomItem.Id > 0)
-                return new(csomItem.Id, false, null);
-            return new(null, false, new SourceReadState("NotReturned", "ListItemAllFields lookup returned no positive item ID."));
-        }
-        catch (ServerException error) when (!token.IsCancellationRequested)
-        {
-            return ClassifyServerError(error.ServerErrorCode, error);
+            return ValidateRecoveredFileIdentity(
+                expectedFileUniqueId,
+                fileExists: csomFile.ServerObjectIsNull != true,
+                observedFileUniqueId: csomFile.ServerObjectIsNull == true ? Guid.Empty : csomFile.UniqueId,
+                itemIsNull: csomItem.ServerObjectIsNull == true,
+                itemId: csomItem.ServerObjectIsNull == true ? null : csomItem.Id);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
-            return new(null, false, ClassicContentReader.Failure(error));
+            return ClassifyLookupException(error);
         }
     }
 
     /// <summary>
-    /// Classifies a SharePoint server error from the single-file ListItemAllFields lookup: only the verified
-    /// no-backing-item error code (-2146232832) confirms structural absence; any other SPException stays unresolved.
+    /// Validates the file identity and list-item ID returned by a single-file CSOM recovery lookup. Only explicit
+    /// item ServerObjectIsNull confirms structural absence; a mismatched File.UniqueId is rejected as changed_during_scan.
     /// </summary>
-    internal static ListItemIdLookupResult ClassifyServerError(int serverErrorCode, Exception error) =>
-        serverErrorCode == NoBackingListItemServerErrorCode
-            ? new(null, true, null)
-            : new(null, false, ClassicContentReader.Failure(error));
+    internal static ListItemIdLookupResult ValidateRecoveredFileIdentity(
+        Guid? expectedFileUniqueId,
+        bool fileExists,
+        Guid observedFileUniqueId,
+        bool itemIsNull,
+        int? itemId)
+    {
+        if (!fileExists)
+            return new(null, false, new SourceReadState("NotReturned", "The discovered file was not found during list-item recovery."));
+        if (expectedFileUniqueId is Guid expected && expected != Guid.Empty && observedFileUniqueId != expected)
+            return new(
+                null,
+                false,
+                new SourceReadState(
+                    "Failed",
+                    $"changed_during_scan: File UniqueId changed between discovery ({expected:D}) and list-item recovery ({observedFileUniqueId:D})."),
+                ChangedDuringScan: true);
+        if (itemIsNull)
+            return new(null, true, null);
+        if (itemId is > 0)
+            return new(itemId, false, null);
+        return new(null, false, new SourceReadState("NotReturned", "ListItemAllFields lookup returned no positive item ID."));
+    }
+
+    /// <summary>
+    /// Treats every server or transport exception from ListItemAllFields recovery (including SPException / -2146232832,
+    /// which SharePoint also uses for unrelated errors such as missing form digests) as an unresolved metadata failure.
+    /// </summary>
+    internal static ListItemIdLookupResult ClassifyLookupException(Exception error) =>
+        new(null, false, ClassicContentReader.Failure(error));
 
     /// <summary>
     /// Captures physical page inputs without performing detached readiness analysis.
@@ -124,9 +151,23 @@ internal static class FilePageSourceReader
         bool listItemOmitted = list != null && page.ListItemId == null &&
                                SetupPathEvidence.HasCode(page.ErrorCodes, SetupPathEvidence.ListItemNotReadCode);
         SourceReadState? itemLookupFailure = null;
-        if (listItemOmitted && !string.IsNullOrWhiteSpace(page.Url))
+        if (listItemOmitted && SetupPathEvidence.HasCode(page.ErrorCodes, SetupPathEvidence.ListItemLookupFailedCode))
         {
-            ListItemIdLookupResult lookup = await TryResolveListItemIdAsync(csom, page.Url, token);
+            // Early recovery during FileInventoryReader already tried and failed; reuse the recorded outcome instead
+            // of sending a duplicate CSOM lookup for the same page.
+            itemLookupFailure = new SourceReadState(
+                "Failed",
+                string.IsNullOrWhiteSpace(page.ErrorDetail)
+                    ? "ListItemAllFields recovery lookup failed during file inventory enrichment."
+                    : page.ErrorDetail);
+        }
+        else if (listItemOmitted && (!string.IsNullOrWhiteSpace(page.Url) || page.FileUniqueId is Guid fid && fid != Guid.Empty))
+        {
+            ListItemIdLookupResult lookup = await TryResolveListItemIdAsync(
+                csom,
+                page.Url ?? string.Empty,
+                page.FileUniqueId,
+                token);
             if (lookup.ConfirmedAbsent)
             {
                 listItemOmitted = false;
