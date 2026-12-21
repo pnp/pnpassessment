@@ -6,6 +6,7 @@ using Serilog;
 using System.Globalization;
 using System.IO.Compression;
 using System.Text;
+using CoverageGapRules = PnP.Scanning.Core.ClassicPages.Analysis.Page.CoverageGapRules;
 
 namespace PnP.Scanning.Core.Services
 {
@@ -591,18 +592,19 @@ namespace PnP.Scanning.Core.Services
         }
 
         /// <summary>
-        /// Counts the locations whose content could not be listed completely and the listing requests that
-        /// throttling stopped. A location is a coverage row of <c>discovery.csv</c> with a status other than
-        /// Complete, Empty, PolicyExcluded or Recovered that <see cref="IncompleteListingRules"/> keeps.
+        /// Counts the locations whose content could not be listed completely, the lists and site collections they
+        /// belong to, and the listing requests that throttling stopped. The locations are those the shared rule
+        /// (<see cref="CoverageGapRules"/>) keeps among the coverage rows of <c>discovery.csv</c> with a status
+        /// other than Complete, Empty, PolicyExcluded or Recovered; the Summary row counts the same ones.
         /// </summary>
         internal static async Task<IncompleteListings> CountIncompleteListingsAsync(ScanContext dbContext, Guid scanId)
         {
             // Stream incomplete discovery rows ordered by (SiteUrl, WebUrl) using IX_ClassicPageDiscoveries_ScanId_SiteUrl_WebUrl
             // so memory stays O(1 Web) instead of buffering all EvidenceJson across the entire tenant.
-            int locations = 0;
+            CoverageGapRules.LocationTally tally = new();
             string currentSite = null;
             string currentWeb = null;
-            List<IncompleteListingRules.OpenRow> webOpen = [];
+            List<CoverageGapRules.OpenRow> webOpen = [];
 
             async Task FlushWebAsync()
             {
@@ -624,27 +626,32 @@ namespace PnP.Scanning.Core.Services
                     secondListingCompleted.Add((site, web, parentKey));
                 }
 
-                locations += IncompleteListingRules.CountLocations(webOpen, secondListingCompleted);
+                tally.Add(webOpen, secondListingCompleted);
                 webOpen.Clear();
             }
 
-            await foreach (IncompleteListingRules.OpenRow row in dbContext.ClassicPageDiscoveries.AsNoTracking()
-                               .Where(row => row.ScanId == scanId && (row.RowType == "Scope" || row.RowType == "Gap") &&
-                                             row.DiscoveryStatus != "Complete" && row.DiscoveryStatus != "Empty" &&
-                                             row.DiscoveryStatus != "PolicyExcluded" &&
-                                             row.DiscoveryStatus != "Recovered")
+            await foreach (CoverageGapRules.OpenRow row in dbContext.ClassicPageDiscoveries.AsNoTracking()
+                               .Where(row => row.ScanId == scanId)
+                               .Where(IncompleteListingRules.NotSucceededCoverageRow)
                                .OrderBy(row => row.SiteUrl)
                                .ThenBy(row => row.WebUrl)
-                               .Select(row => new IncompleteListingRules.OpenRow(
+                               .Select(row => new CoverageGapRules.OpenRow(
                                    row.SiteUrl,
                                    row.WebUrl,
                                    row.RecordKey,
                                    row.ParentScopeKey,
                                    row.ScopeType,
                                    row.ObservationMethod,
-                                   row.EvidenceJson))
+                                   row.EvidenceJson,
+                                   row.DiscoveryStatus,
+                                   row.Url,
+                                   row.ListId,
+                                   row.ErrorCodes,
+                                   row.RowType))
                                .AsAsyncEnumerable())
             {
+                // A lookup of metadata only (the identity of a web's root folder) leaves no file out.
+                if (CoverageGapRules.MetadataOnly(row.RowType, row.ObservationMethod, row.ErrorCodes)) continue;
                 if (webOpen.Count > 0 && (row.SiteUrl != currentSite || row.WebUrl != currentWeb))
                     await FlushWebAsync();
                 currentSite = row.SiteUrl;
@@ -657,13 +664,14 @@ namespace PnP.Scanning.Core.Services
             int throttled = await dbContext.ClassicPageDiscoveries.AsNoTracking()
                 .CountAsync(row => row.ScanId == scanId && row.RowType == "Pagination" &&
                                    row.ErrorCodes != null && row.ErrorCodes.Contains("json_throttle_"));
-            return new IncompleteListings(locations, throttled);
+            return new IncompleteListings(tally.Locations, throttled, tally.Lists, tally.SiteCollections);
         }
 
         /// <summary>
-        /// States how many locations stayed incompletely listed and how many listing requests throttling stopped.
+        /// States how many locations stayed incompletely listed, in how many lists and site collections, and how many
+        /// listing requests throttling stopped.
         /// </summary>
-        internal sealed record IncompleteListings(int Locations, int ThrottledRequests)
+        internal sealed record IncompleteListings(int Locations, int ThrottledRequests, int Lists = 0, int SiteCollections = 0)
         {
             /// <summary>
             /// Words the counts for the person reading the report. There is a message only while a location is
@@ -672,8 +680,10 @@ namespace PnP.Scanning.Core.Services
             internal string Message =>
                 Locations == 0
                     ? null
-                    : $"{Locations} location(s) could not be listed completely, so files in them may be missing " +
-                      $"from the report. Throttling stopped {ThrottledRequests} listing request(s). " +
+                    : $"{Locations} location(s) could not be listed completely in {SiteCollections} site collection(s)" +
+                      (Lists > 0 ? $" and {Lists} list(s)" : "") +
+                      ", so files in them may be missing from the report. " +
+                      $"Throttling stopped {ThrottledRequests} listing request(s). " +
                       "discovery.csv holds these locations among its rows with a DiscoveryStatus other than " +
                       "Complete, Empty, PolicyExcluded or Recovered";
         }

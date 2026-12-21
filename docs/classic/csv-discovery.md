@@ -17,10 +17,30 @@ The `Summary` row stores the scan-wide coverage verdict in `DiscoveryStatus`. Ve
 
 Verdict | Condition
 --------|----------
-`Unknown` | No Scope rows were recorded, `assessment:site-selection` is absent or unrecognized, a coverage row remains `Pending` or `Unknown`, or an acquisition gap prevents the scanner from establishing the observed denominator or identity.
-`Incomplete` | A coverage row is `Denied`, `Failed`, `Partial` or `Cancelled`, or an expected child scope was not observed.
+`Unknown` | No Scope rows were recorded, `assessment:site-selection` is absent or unrecognized, a coverage row that is a gap remains `Pending` or `Unknown`, or an acquisition gap prevents the scanner from establishing the observed denominator or identity. Which coverage rows are gaps is described in [Gaps, locations and informational codes](#gaps-locations-and-informational-codes).
+`Incomplete` | A coverage row that is a gap is `Denied`, `Failed`, `Partial` or `Cancelled`, a `Reference` row or a `Pagination` row is `Denied` or `Failed`, or an expected child scope was not observed.
 `CompleteDeclaredSubset` | All recorded coverage succeeded and the assessment used an explicit site selection or `HomePageOnly` page selection.
 `CompleteTenantVerified` | All recorded coverage succeeded and `assessment:site-selection` records a completed `Tenant` enumeration.
+
+## Gaps, locations and informational codes
+
+One rule decides which coverage rows (`Scope` and `Gap`) are gaps, that is, locations whose files may be missing from the report. The `report` warning, the Summary verdict and its `incompleteScopeCount`, and the Issues column of `status` and `list` all use it, so they agree.
+
+- A row is a gap when its `DiscoveryStatus` is not `Complete`, `Empty`, `PolicyExcluded` or `Recovered`.
+- The lookup of the identity of a web's root folder (`ObservationMethod` `FolderIdentityMetadataLookup`), and the `Gap` row whose only code is `folder_identity_unavailable`, read metadata only. The files of that folder are listed by requests of their own, so such a row is no gap even when it is `Failed` or `Unknown`. It keeps its status, and its codes are informational.
+- A failed first file listing that the second listing of the same folder completed, and a request that SharePoint refuses on every site collection, are no gap either, see [Listing under throttling](#listing-under-throttling).
+- The gaps are counted by location: the folder (or other scope) a row stands for. A request (`Surface` row) counts as the scope it was sent for, and a folder reached by two routes, from the root folder of its web and from its list, is one location, because both scopes have the same address. The `report` warning also says how many site collections and lists these locations belong to.
+
+The Summary row keeps the codes behind its verdict in `ErrorCodes`: the codes of the gaps and of the `Reference` and `Pagination` rows that were refused, together with every code that makes the verdict `Unknown` or `Incomplete` by itself. Its `EvidenceJson` holds:
+
+Field | Meaning
+------|--------
+`incompleteScopeCount` | The number of locations with a gap, the number the `report` warning prints.
+`incompleteListCount` | The number of lists those locations belong to, written when there is a location.
+`incompleteSiteCollectionCount` | The number of site collections those locations belong to, written when there is a location.
+`informationalCodes` | Every other code of the assessment's rows, written when there is one: the codes of pages (for example `list_item_absent` or `system_page_template`), of lookups of metadata only, and of rows that are no gap (for example `surface_recovered`). They describe the inventory; they do not change the verdict.
+
+A page that has no list item (`list_association_absent` or `list_item_absent`) has no item metadata to read. The Issues column counts its read as incomplete only when its web parts could not be read. A page inside a list whose list association was not observed (`list_association_unknown`), or that names a list the web does not hold (`owning_list_unresolved`), is still counted.
 
 ## Listing under throttling
 
@@ -35,12 +55,12 @@ Code | Meaning
 
 Each request given up this way counts as an incomplete read in the Issues column of `status` and `list`. The `report` command prints how many locations stayed incompletely listed and how many listing requests throttling stopped, as long as at least one location is counted. A new assessment lists those locations again.
 
-The count holds the `Scope` and `Gap` rows with a `DiscoveryStatus` other than `Complete`, `Empty`, `PolicyExcluded` or `Recovered`, with two kinds of rows left out because no file is missing behind them:
+The count holds the locations of the `Scope` and `Gap` rows that are gaps, see [Gaps, locations and informational codes](#gaps-locations-and-informational-codes). Besides the lookups of metadata only, two kinds of rows are left out because no file is missing behind them:
 
 - A file listing that failed while the second, reduced listing of the same folder finished. The second listing is the `Surface` row with `ObservationMethod` `PhysicalFolderFilesAuthorityFallback` and the same `ParentScopeKey`. It returns every file of the folder. Newer assessments write such a listing as `Recovered`, see [Listings the second listing recovered](#listings-the-second-listing-recovered); this rule matters for assessments collected by version 1.17.1 or earlier.
 - A request that SharePoint refuses on every site collection, together with the scope that failed only because of it. The `EvidenceJson` of such a row names the rule in `applicabilityRuleId`. Assessments collected by version 1.17.1 or earlier hold such rows for the forms of the User Information List.
 
-`incompleteScopeCount` in the Summary evidence and the Summary verdict count those rows as well, so a `Summary` row can read `Incomplete` while the `report` command prints no warning.
+`incompleteScopeCount` in the Summary evidence and the Summary verdict follow the same rule, so `incompleteScopeCount` is the number of locations the `report` command prints. A Summary written by version 1.17.1 or earlier counted rows, not locations, and counted these rows too.
 
 ## Requests not sent
 
@@ -78,14 +98,14 @@ SetupPath | The file's `vti_setuppath`: the on-disk template a ghosted file was 
 HomePage | True or False when the web's welcome page could be resolved and compared with this page. Empty means the home-page state is unknown.
 LibraryHidden | True when the owning library is hidden, False when it is visible, or empty when this could not be determined.
 ObservationMethod | API surface or adapter that observed the page or scope.
-DiscoveryStatus | Page existence, scope completion, reference disposition, pagination completion, gap state or the final scan-wide coverage verdict, depending on `RowType`. The Summary values and their conditions are defined in Summary coverage verdicts. `Recovered` marks a first file listing, and its refused pages, that the second listing of the same folder completed; it counts as success, as `Complete`, `Empty` and `PolicyExcluded` do.
+DiscoveryStatus | Page existence, scope completion, reference disposition, pagination completion, gap state or the final scan-wide coverage verdict, depending on `RowType`. The Summary values and their conditions are defined in Summary coverage verdicts. `Recovered` marks a first file listing, and its refused pages, that the second listing of the same folder completed; it counts as success, as `Complete`, `Empty` and `PolicyExcluded` do. A `Pagination` row is `Complete` for the last page of a listing and `Continued` for a page that SharePoint answered with another page to follow; assessments collected by version 1.17.1 or earlier wrote `Pending` for such a page.
 AssessmentStatus | Page enrichment result: `Complete`, `NotSelected`, `NotApplicable` or `Failed`. Empty for Scope rows. A home-page-only run discovers only the selected welcome pages rather than emitting every other page as `NotSelected`. A file whose list item could not be read is still assessed from the file alone, with the inapplicable item-dependent operations recorded in `ErrorCodes`: `list_association_absent` when the file belongs to no list, which is the normal state of a web-root file; `list_item_absent` for a confirmed absence of any backing item; `owning_list_unresolved` when the file names an owning list that was not matched in the web; `list_association_unknown` when the file lies inside a loaded list, so it is list-backed, but no observation of it reported a list association — the identity is unknown rather than absent; and `system_page_template` when `SetupPath` proves the file ghosts from the stock list view or list form template and therefore carries no page content of its own. The first two are confirmed structural absences and do not make the page a failure. The next two are read gaps and leave the assessment `Failed`, because the item metadata may exist and was simply unreachable. `registered_list_view_or_form` marks a file without a backing item that is a registered list view or list form: its web parts are left unread and it is `NotApplicable`.
 ExpectedChildCount | Number of child scopes or objects expected when the source can provide a reliable count.
 ObservedChildCount | Number of child scopes or objects that were observed.
 ErrorStage | Discovery or assessment stage that produced an error or coverage gap.
 ErrorCodes | One or more error or coverage-gap codes.
 ErrorDetail | Details associated with `ErrorCodes`.
-EvidenceJson | Structured surface, reference, pagination or summary evidence. Continuation values are represented by hashes rather than raw tokens.
+EvidenceJson | Structured surface, reference, pagination or summary evidence. Continuation values are represented by hashes rather than raw tokens. The fields of the Summary evidence are described in [Gaps, locations and informational codes](#gaps-locations-and-informational-codes).
 ObservedAtUtc | UTC timestamp at which the page or scope was recorded.
 ScanId | Id of the assessment.
 SiteUrl | Fully qualified site collection URL associated with the row.

@@ -67,7 +67,8 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
                                      row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded" or
                                          "Recovered"));
         open.Should().BeGreaterThan(0);
-        counted.Locations.Should().Be(open);
+        // Each location is counted once, however many of its rows stayed open.
+        counted.Locations.Should().BeInRange(1, open);
 
         // The second listing did not ask for the property bag: a file served from a template says its setup path was
         // not read; a file SharePoint never served from a template has none to read.
@@ -105,6 +106,8 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             .ContainSingle()
             .Which.DiscoveryStatus.Should()
             .Be("Complete");
+        // A page of a listing followed by another page is Continued, never Pending: nothing is left to do for it.
+        rows.Should().NotContain(row => row.RowType == "Pagination" && row.DiscoveryStatus == "Pending");
         ClassicPageDiscovery page = rows.Single(row => row.RowType == "Page" && row.Url == WebPath + "/default.aspx");
         page.SetupPath.Should().Be(@"SiteTemplates\STS\default.aspx");
         (page.ErrorCodes ?? string.Empty).Should().NotContain(SetupPathEvidence.NotReadCode);

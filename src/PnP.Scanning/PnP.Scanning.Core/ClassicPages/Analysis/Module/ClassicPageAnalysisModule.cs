@@ -125,8 +125,9 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                 .ThenBy(item => item.DiscoveryStatus, StringComparer.Ordinal)
                 .Select(item => new { item.RowType, item.DiscoveryStatus })
                 .ToArray();
-            bool incomplete =
-                coverage.Any(row => row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded" or "Recovered"));
+            // The shared rule decides, as for the report warning and the Summary: a lookup of metadata only, a
+            // listing the second listing recovered and a refusal a reviewed rule expects are no gap.
+            bool incomplete = CoverageGapRules.AnyGap(input.Evidence);
             return new AnalysisResult(
                 source.ObservationId,
                 incomplete || files.Any(file => file.Classification?.Experience == "Unknown")

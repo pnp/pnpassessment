@@ -1345,7 +1345,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 DiscoveryHash.Of(result.Provider, result.Operation, result.FolderUniqueId),
                 0,
                 new[] { result.EvidenceRef, "provider=" + result.Provider, "operation=" + result.Operation },
-                "FolderIdentityMetadataLookup",
+                PnP.Scanning.Core.Services.IncompleteListingRules.FolderIdentityLookup,
                 null,
                 null) with
             {
@@ -1357,7 +1357,9 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         ReferenceCollector.AddSurface(
             surface,
             Array.Empty<AspxPaginationPageReceipt>(),
-            known ? Array.Empty<string>() : new[] { surfaceId + ":folder_identity_unavailable" });
+            known
+                ? Array.Empty<string>()
+                : new[] { surfaceId + ":" + PnP.Scanning.Core.Services.IncompleteListingRules.FolderIdentityUnavailableCode });
         return PhysicalScope(scope);
     }
 

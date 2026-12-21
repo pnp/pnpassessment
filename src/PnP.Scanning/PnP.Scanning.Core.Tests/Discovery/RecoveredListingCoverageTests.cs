@@ -72,22 +72,130 @@ public sealed class RecoveredListingCoverageTests : IClassFixture<ScanContextFix
 
         ReportManager.IncompleteListings counted = await ReportManager.CountIncompleteListingsAsync(db, scan);
 
-        counted.Locations.Should().Be(4);
-        counted.Message.Should().StartWith("4 location(s) could not be listed completely");
+        // Folder c (its scope and its two listings) and the denied site collection.
+        counted.Locations.Should().Be(2);
+        counted.Message.Should().StartWith("2 location(s) could not be listed completely in 1 site collection(s)");
         (await writer.ReadWebCoverageAsync(scan, Site, Web)).Should().Be("Partial");
         (await writer.FinalizeScanAsync(scan)).Should().Be(DiscoveryVerdict.Incomplete);
-        IncompleteScopeCount(scan).Should().Be(4);
+        IncompleteScopeCount(scan).Should().Be(2);
+        // The codes behind the verdict are its ErrorCodes; the recovered listing's code is informational.
+        Summary(scan).ErrorCodes.Split(';').Should()
+            .Contain(new[] { threshold, "scope_denied", "surface_failed" })
+            .And.NotContain(AssessmentWebDiscovery.RecoveredCode);
+        Evidence(scan).GetProperty("informationalCodes").EnumerateArray().Select(code => code.GetString())
+            .Should()
+            .Contain(AssessmentWebDiscovery.RecoveredCode);
+        Evidence(scan).GetProperty("incompleteSiteCollectionCount").GetInt32().Should().Be(1);
+    }
+
+    /// <summary>
+    /// The identity lookup of a web's root folder reads metadata only: when it fails, the files of the folder are
+    /// still listed, so it is no location, does not make the verdict Unknown, and its codes are informational, as are
+    /// the codes of pages that have no list item.
+    /// </summary>
+    [Fact]
+    public async Task A_failed_identity_lookup_and_pages_without_a_list_item_are_no_gap()
+    {
+        Guid scan = Guid.NewGuid();
+        AssessmentDiscoveryWriter writer = new AssessmentDiscoveryWriter(database.CreateContext);
+        ClassicPageDiscovery page = Row(scan, "page:outside", "Page", "File", "scope:root", "WebRootFiles", "Discovered",
+            "list_association_absent;list_item_absent");
+        page.AssessmentStatus = "Complete";
+        await writer.WriteAsync(
+            Selection(scan)
+                .Concat(
+                    new[]
+                    {
+                        Row(scan, "scope:root", "Scope", "Folder", "scope:web", "WebRootFiles", "Complete"),
+                        Row(scan, "surface:identity", "Scope", "Surface", "scope:root",
+                            IncompleteListingRules.FolderIdentityLookup, "Unknown", "surface_unknown"),
+                        Row(scan, "gap:identity", "Gap", "Evidence", null, null, "Unknown",
+                            "folder-identity:root:" + IncompleteListingRules.FolderIdentityUnavailableCode),
+                        page,
+                    })
+                .ToArray());
+        using ScanContext db = database.CreateContext();
+
+        ReportManager.IncompleteListings counted = await ReportManager.CountIncompleteListingsAsync(db, scan);
+
+        counted.Locations.Should().Be(0);
+        counted.Message.Should().BeNull();
+        (await writer.ReadWebCoverageAsync(scan, Site, Web)).Should().Be("Complete");
+        (await writer.FinalizeScanAsync(scan)).Should().Be(DiscoveryVerdict.CompleteDeclaredSubset);
+        IncompleteScopeCount(scan).Should().Be(0);
+        Summary(scan).ErrorCodes.Should().BeNullOrEmpty();
+        Evidence(scan).GetProperty("informationalCodes").EnumerateArray().Select(code => code.GetString())
+            .Should()
+            .BeEquivalentTo(
+                IncompleteListingRules.FolderIdentityUnavailableCode,
+                "list_association_absent",
+                "list_item_absent",
+                "surface_unknown");
+        // The rows keep the status the lookup ended with.
+        db.ClassicPageDiscoveries.Single(row => row.ScanId == scan && row.RecordKey == "surface:identity")
+            .DiscoveryStatus.Should()
+            .Be("Unknown");
+    }
+
+    /// <summary>
+    /// One folder reached by two routes, from the web's root folder and from its library, is one location of one list,
+    /// for the report warning and for the Summary alike.
+    /// </summary>
+    [Fact]
+    public async Task One_folder_reached_by_two_routes_is_one_location()
+    {
+        Guid scan = Guid.NewGuid();
+        Guid library = Guid.NewGuid();
+        AssessmentDiscoveryWriter writer = new AssessmentDiscoveryWriter(database.CreateContext);
+        ClassicPageDiscovery Folder(string key, string method, string url)
+        {
+            ClassicPageDiscovery folder = Row(scan, key, "Scope", "Folder", "scope:web", method, "Failed", "scope_failed");
+            folder.Url = url;
+            folder.ListId = library;
+            return folder;
+        }
+
+        await writer.WriteAsync(
+            Selection(scan)
+                .Concat(
+                    new[]
+                    {
+                        Folder("scope:big-from-root", "WebRootFiles", "/sites/recovered/Shared Documents/big"),
+                        Folder("scope:big-from-list", "RawListLibraryFiles", "/sites/recovered/Shared%20Documents/big"),
+                        Row(scan, "surface:big-files", "Scope", "Surface", "scope:big-from-list",
+                            "DocumentLibraryFilesAuthority", "Failed", "surface_failed"),
+                        Row(scan, "surface:big-folders", "Scope", "Surface", "scope:big-from-root",
+                            "RecursiveFolderAuthority", "Failed", "surface_failed"),
+                    })
+                .ToArray());
+        using ScanContext db = database.CreateContext();
+
+        ReportManager.IncompleteListings counted = await ReportManager.CountIncompleteListingsAsync(db, scan);
+
+        counted.Locations.Should().Be(1);
+        counted.Lists.Should().Be(1);
+        counted.Message.Should()
+            .StartWith("1 location(s) could not be listed completely in 1 site collection(s) and 1 list(s)");
+        (await writer.FinalizeScanAsync(scan)).Should().Be(DiscoveryVerdict.Incomplete);
+        IncompleteScopeCount(scan).Should().Be(1);
+        Evidence(scan).GetProperty("incompleteListCount").GetInt32().Should().Be(1);
     }
 
     /// <summary>Reads incompleteScopeCount from the Summary row of an assessment.</summary>
-    private int IncompleteScopeCount(Guid scan)
+    private int IncompleteScopeCount(Guid scan) => Evidence(scan).GetProperty("incompleteScopeCount").GetInt32();
+
+    /// <summary>Reads the Summary row of an assessment.</summary>
+    private ClassicPageDiscovery Summary(Guid scan)
     {
         using ScanContext read = database.CreateContext();
-        string evidence = read.ClassicPageDiscoveries
-            .Single(row => row.ScanId == scan && row.RecordKey == "summary:coverage")
-            .EvidenceJson;
-        using JsonDocument document = JsonDocument.Parse(evidence);
-        return document.RootElement.GetProperty("incompleteScopeCount").GetInt32();
+        return read.ClassicPageDiscoveries.Single(row => row.ScanId == scan && row.RecordKey == "summary:coverage");
+    }
+
+    /// <summary>Reads the evidence of the Summary row of an assessment.</summary>
+    private JsonElement Evidence(Guid scan)
+    {
+        using JsonDocument document = JsonDocument.Parse(Summary(scan).EvidenceJson);
+        return document.RootElement.Clone();
     }
 
     /// <summary>Declares the selected sites, as an assessment of a site list does.</summary>

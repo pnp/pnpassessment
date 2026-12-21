@@ -6,6 +6,7 @@ using PnP.Scanning.Core.ClassicPages.Analysis.Page;
 using PnP.Scanning.Core.ClassicPages.Collection.File;
 using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
+using IncompleteListingRules = PnP.Scanning.Core.Services.IncompleteListingRules;
 
 
 namespace PnP.Scanning.Core.ClassicPages.Compatibility;
@@ -276,15 +277,45 @@ internal sealed class AssessmentDiscoveryWriter
         }
     }
 
+    /// <summary>
+    /// Says whether a web's discovery holds a gap (Partial) or not (Complete), as the shared rule
+    /// (<see cref="CoverageGapRules"/>) decides it for the report warning and the Summary.
+    /// </summary>
     internal async Task<string> ReadWebCoverageAsync(Guid scanId, string siteUrl, string webUrl)
     {
         using var db = createContext();
-        var incomplete = await db.ClassicPageDiscoveries.AsNoTracking()
-            .AnyAsync(row => row.ScanId == scanId && row.SiteUrl == siteUrl && row.WebUrl == webUrl &&
-                             (row.RowType == "Scope" || row.RowType == "Gap") &&
-                             (row.ObservationMethod == null || row.ObservationMethod != "WebScan") &&
-                             row.DiscoveryStatus != "Complete" && row.DiscoveryStatus != "Empty" &&
-                             row.DiscoveryStatus != "PolicyExcluded" && row.DiscoveryStatus != "Recovered");
+        List<CoverageGapRules.OpenRow> open = await db.ClassicPageDiscoveries.AsNoTracking()
+            .Where(row => row.ScanId == scanId && row.SiteUrl == siteUrl && row.WebUrl == webUrl &&
+                          (row.ObservationMethod == null || row.ObservationMethod != "WebScan"))
+            .Where(IncompleteListingRules.NotSucceededCoverageRow)
+            .Select(row => new CoverageGapRules.OpenRow(
+                row.SiteUrl,
+                row.WebUrl,
+                row.RecordKey,
+                row.ParentScopeKey,
+                row.ScopeType,
+                row.ObservationMethod,
+                row.EvidenceJson,
+                row.DiscoveryStatus,
+                row.Url,
+                row.ListId,
+                row.ErrorCodes,
+                row.RowType))
+            .ToListAsync()
+            .ConfigureAwait(false);
+        open.RemoveAll(row => CoverageGapRules.MetadataOnly(row.RowType, row.ObservationMethod, row.ErrorCodes));
+        if (open.Count == 0) return "Complete";
+        List<string> recovered = await db.ClassicPageDiscoveries.AsNoTracking()
+            .Where(row => row.ScanId == scanId && row.SiteUrl == siteUrl && row.WebUrl == webUrl &&
+                          row.RowType == "Scope" && row.ObservationMethod == IncompleteListingRules.SecondFileListing &&
+                          row.ParentScopeKey != null &&
+                          (row.DiscoveryStatus == "Complete" || row.DiscoveryStatus == "Empty"))
+            .Select(row => row.ParentScopeKey)
+            .ToListAsync()
+            .ConfigureAwait(false);
+        HashSet<(string SiteUrl, string WebUrl, string ParentScopeKey)> secondListingCompleted = new();
+        foreach (string parent in recovered) secondListingCompleted.Add((siteUrl, webUrl, parent));
+        bool incomplete = new CoverageGapRules.LocationTally().Add(open, secondListingCompleted).Count > 0;
         return incomplete ? "Partial" : "Complete";
     }
 }

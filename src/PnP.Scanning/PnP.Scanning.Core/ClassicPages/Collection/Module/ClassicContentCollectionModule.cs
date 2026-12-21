@@ -369,17 +369,32 @@ internal sealed class ClassicContentCollectionModule(
 
     /// <summary>
     /// Retains failed metadata and partial web-part acquisition without implying unread page content is complete.
-    /// A registered list view or list form recorded without a second read is complete as recorded.
+    /// A registered list view or list form recorded without a second read is complete as recorded. A file that has no
+    /// list item has no item metadata to read, so only its web parts can leave its read incomplete; a file whose list
+    /// association was not observed, or that names a list this web does not hold, keeps its metadata read gap.
     /// </summary>
     internal static AcquisitionStatus FileEnrichmentStatus(FilePageEvidence source)
     {
         if (source.FileLevelOnly && source.WebPartsState.Status == ClassicAspxReadStates.NotRequested)
             return AcquisitionStatus.Complete;
+        bool partsIncomplete = source.WebPartsState.Status is "Failed" or "Denied";
+        if (source.FileLevelOnly && ListItemAbsenceConfirmed(source))
+            return partsIncomplete ? AcquisitionStatus.Partial : AcquisitionStatus.Complete;
         if (!source.MetadataState.Succeeded) return AcquisitionJournal.Status(source.MetadataState);
-        return source.WebPartsState.Status is "Failed" or "Denied"
+        return partsIncomplete
             ? AcquisitionStatus.Partial
             : AcquisitionStatus.Complete;
     }
+
+    /// <summary>
+    /// Checks whether a file read at file level has no list item by its nature, as the page assessment decides it
+    /// (<c>list_association_absent</c> or <c>list_item_absent</c>): it names a list this web holds and has no item
+    /// there, or it names no list and lies outside every list's root folder.
+    /// </summary>
+    internal static bool ListItemAbsenceConfirmed(FilePageEvidence source) =>
+        source.ListId != null
+            ? source.OwningListMatched == true
+            : source.ListRootFolderUrls is not { Length: > 0 };
 
     /// <summary>
     /// Validates relationships across the exact committed object receipts one Web at a time without loading the tenant into RAM.

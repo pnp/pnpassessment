@@ -25,6 +25,12 @@ internal sealed class AssessmentWebDiscovery
     /// <summary>The error code of a recovered first file listing.</summary>
     internal const string RecoveredCode = "surface_recovered";
 
+    /// <summary>
+    /// The status of a page of a listing that SharePoint answered with another page to follow. The page was read; the
+    /// listing goes on in the next one, whose row ends the chain. Nothing is left to do for it, so it is not Pending.
+    /// </summary>
+    internal const string ContinuedStatus = "Continued";
+
     private readonly Guid scanId;
     private readonly string siteUrl;
     private readonly string webUrl;
@@ -497,7 +503,10 @@ internal sealed class AssessmentWebDiscovery
         };
     }
 
-    /// <summary>Retains request-level paging identities, continuations and validation as native evidence.</summary>
+    /// <summary>
+    /// Retains request-level paging identities, continuations and validation as native evidence: a page refused is
+    /// Denied or Failed, the last page of a listing Complete, and every page before it Continued.
+    /// </summary>
     private DiscoveryEvidence PaginationEvidence(AspxPaginationPageReceipt page)
     {
         bool denied = page.HttpStatusCode is 401 or 403 ||
@@ -510,7 +519,7 @@ internal sealed class AssessmentWebDiscovery
                 ? "Failed"
                 : page.TerminalFlag
                     ? "Complete"
-                    : "Pending";
+                    : ContinuedStatus;
         return new()
         {
             ScanId = scanId,
