@@ -56,6 +56,17 @@ internal static class SetupPathEvidence
         errorCodes.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Contains(code, StringComparer.Ordinal);
 
+    /// <summary>Removes a code from a semicolon-delimited discovery error code list, returning null when none remain.</summary>
+    internal static string RemoveCode(string errorCodes, string code)
+    {
+        if (string.IsNullOrWhiteSpace(errorCodes)) return errorCodes;
+        string[] remaining = errorCodes
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(item => !string.Equals(item, code, StringComparison.Ordinal))
+            .ToArray();
+        return remaining.Length == 0 ? null : string.Join(';', remaining);
+    }
+
     /// <summary>
     /// Says whether the setup path of a listed file is unknown: its listing did not ask for the property bag, it has no
     /// setup path, and its customization status is not None. A file SharePoint never served from a template has no

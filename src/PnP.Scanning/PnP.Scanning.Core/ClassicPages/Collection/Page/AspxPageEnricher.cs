@@ -254,13 +254,15 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
     /// Separates a list's own view page from a content page that hosts a list view web part. SharePoint registers a
     /// hidden view on the source list for every list view web part placed on a page, and that view names the hosting
     /// page. A page is a list view page when a visible view names it, or when a hidden view of the list that owns
-    /// the file names it and the file is one of that list's own pages rather than one of its items.
+    /// the file names it and the file is confirmed not to be a list item (<paramref name="isListItem"/> is false).
+    /// When item association is unknown (<c>null</c>, e.g., omitted by a reduced listing), a hidden view never
+    /// classifies the file as a registered view page.
     /// </summary>
     internal static bool IsListViewPage(
         IEnumerable<ViewRegistration> registrations,
         Guid? owningListId,
-        bool isListItem) =>
-        registrations.Any(view => !view.Hidden || (!isListItem && view.ListId == owningListId));
+        bool? isListItem) =>
+        registrations.Any(view => !view.Hidden || (isListItem == false && view.ListId == owningListId));
 
     /// <summary>
     /// Normalizes a declared role locator while rejecting foreign authorities.
@@ -350,7 +352,10 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
         return deepest;
     }
 
-    internal async Task<string> ReadAsync(PhysicalFileFacts file, CancellationToken token)
+    internal async Task<string> ReadAsync(
+        PhysicalFileFacts file,
+        CancellationToken token,
+        bool listItemIdOmitted = false)
     {
         token.ThrowIfCancellationRequested();
         ListContext? owner = null;
@@ -360,8 +365,13 @@ internal sealed class AspxPageEnricher(PnPContext pnp, ClientContext csom, Uri s
         string? normalized = urls.TryNormalizeDecodedPhysicalPath(file.ServerRelativeUrl, out string? path)
             ? path
             : null;
+        bool? isListItem = file.ListItemId != null
+            ? true
+            : listItemIdOmitted
+                ? null
+                : false;
         bool? view = normalized != null && views.TryGetValue(normalized, out var registered) &&
-                     IsListViewPage(registered, owner?.Id, file.ListItemId != null)
+                     IsListViewPage(registered, owner?.Id, isListItem)
             ? true
             : rolesComplete
                 ? false

@@ -55,6 +55,58 @@ internal static class FilePageSourceReader
         }
     }
 
+    /// <summary>Outcome of a bounded single-file ListItemAllFields.Id recovery lookup for a reduced-listing page.</summary>
+    internal readonly record struct ListItemIdLookupResult(
+        int? ListItemId,
+        bool ConfirmedAbsent,
+        SourceReadState? Failure);
+
+    /// <summary>SharePoint server error code returned when a file genuinely does not belong to a list / has no list item.</summary>
+    internal const int NoBackingListItemServerErrorCode = -2146232832;
+
+    /// <summary>
+    /// Attempts one bounded single-file CSOM lookup for a list-owned file whose ListItemAllFields was omitted by a
+    /// reduced folder listing. Structural absence is confirmed ONLY from an explicit ServerObjectIsNull result or the
+    /// verified SharePoint error code (-2146232832); any other SPException or transport failure stays unresolved.
+    /// </summary>
+    internal static async Task<ListItemIdLookupResult> TryResolveListItemIdAsync(
+        ClientContext csom,
+        string pageUrl,
+        CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(pageUrl))
+            return new(null, false, null);
+        try
+        {
+            Microsoft.SharePoint.Client.File csomFile = CsomFileLocator.GetFile(csom.Web, pageUrl);
+            Microsoft.SharePoint.Client.ListItem csomItem = csomFile.ListItemAllFields;
+            csom.Load(csomItem, item => item.Id);
+            await csom.ExecuteQueryAsync();
+            if (csomItem.ServerObjectIsNull == true)
+                return new(null, true, null);
+            if (csomItem.Id > 0)
+                return new(csomItem.Id, false, null);
+            return new(null, false, new SourceReadState("NotReturned", "ListItemAllFields lookup returned no positive item ID."));
+        }
+        catch (ServerException error) when (!token.IsCancellationRequested)
+        {
+            return ClassifyServerError(error.ServerErrorCode, error);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested)
+        {
+            return new(null, false, ClassicContentReader.Failure(error));
+        }
+    }
+
+    /// <summary>
+    /// Classifies a SharePoint server error from the single-file ListItemAllFields lookup: only the verified
+    /// no-backing-item error code (-2146232832) confirms structural absence; any other SPException stays unresolved.
+    /// </summary>
+    internal static ListItemIdLookupResult ClassifyServerError(int serverErrorCode, Exception error) =>
+        serverErrorCode == NoBackingListItemServerErrorCode
+            ? new(null, true, null)
+            : new(null, false, ClassicContentReader.Failure(error));
+
     /// <summary>
     /// Captures physical page inputs without performing detached readiness analysis.
     /// </summary>
@@ -74,65 +126,52 @@ internal static class FilePageSourceReader
         SourceReadState? itemLookupFailure = null;
         if (listItemOmitted && !string.IsNullOrWhiteSpace(page.Url))
         {
-            // The reduced folder listing omitted ListItemAllFields. Attempt one bounded single-file lookup to recover
-            // the backing list item ID (or confirm structural absence) before falling back to file-level assessment.
-            try
-            {
-                Microsoft.SharePoint.Client.File csomFile = CsomFileLocator.GetFile(csom.Web, page.Url);
-                Microsoft.SharePoint.Client.ListItem csomItem = csomFile.ListItemAllFields;
-                csom.Load(csomItem, item => item.Id);
-                await csom.ExecuteQueryAsync();
-                if (csomItem.ServerObjectIsNull == true)
-                {
-                    listItemOmitted = false;
-                }
-                else if (csomItem.Id > 0)
-                {
-                    page = new DiscoveryEvidence
-                    {
-                        ScanId = page.ScanId,
-                        SiteUrl = page.SiteUrl,
-                        WebUrl = page.WebUrl,
-                        RecordKey = page.RecordKey,
-                        RowType = page.RowType,
-                        ScopeType = page.ScopeType,
-                        ParentScopeKey = page.ParentScopeKey,
-                        Url = page.Url,
-                        SiteCollectionId = page.SiteCollectionId,
-                        WebId = page.WebId,
-                        ListId = page.ListId,
-                        FolderUniqueId = page.FolderUniqueId,
-                        FileUniqueId = page.FileUniqueId,
-                        ListItemId = csomItem.Id,
-                        FileName = page.FileName,
-                        ContentTypeId = page.ContentTypeId,
-                        PageType = page.PageType,
-                        CustomizedPageStatus = page.CustomizedPageStatus,
-                        SetupPath = page.SetupPath,
-                        HomePage = page.HomePage,
-                        LibraryHidden = page.LibraryHidden,
-                        ObservationMethod = page.ObservationMethod,
-                        DiscoveryStatus = page.DiscoveryStatus,
-                        AssessmentStatus = page.AssessmentStatus,
-                        ExpectedChildCount = page.ExpectedChildCount,
-                        ObservedChildCount = page.ObservedChildCount,
-                        ErrorStage = page.ErrorStage,
-                        ErrorCodes = page.ErrorCodes,
-                        ErrorDetail = page.ErrorDetail,
-                        EvidenceJson = page.EvidenceJson,
-                        ObservedAtUtc = page.ObservedAtUtc,
-                    };
-                    listItemOmitted = false;
-                }
-            }
-            catch (ServerException error) when (!token.IsCancellationRequested &&
-                                                error.ServerErrorTypeName == "Microsoft.SharePoint.SPException")
+            ListItemIdLookupResult lookup = await TryResolveListItemIdAsync(csom, page.Url, token);
+            if (lookup.ConfirmedAbsent)
             {
                 listItemOmitted = false;
             }
-            catch (Exception error) when (!token.IsCancellationRequested)
+            else if (lookup.ListItemId is int foundId)
             {
-                itemLookupFailure = ClassicContentReader.Failure(error);
+                page = new DiscoveryEvidence
+                {
+                    ScanId = page.ScanId,
+                    SiteUrl = page.SiteUrl,
+                    WebUrl = page.WebUrl,
+                    RecordKey = page.RecordKey,
+                    RowType = page.RowType,
+                    ScopeType = page.ScopeType,
+                    ParentScopeKey = page.ParentScopeKey,
+                    Url = page.Url,
+                    SiteCollectionId = page.SiteCollectionId,
+                    WebId = page.WebId,
+                    ListId = page.ListId,
+                    FolderUniqueId = page.FolderUniqueId,
+                    FileUniqueId = page.FileUniqueId,
+                    ListItemId = foundId,
+                    FileName = page.FileName,
+                    ContentTypeId = page.ContentTypeId,
+                    PageType = page.PageType,
+                    CustomizedPageStatus = page.CustomizedPageStatus,
+                    SetupPath = page.SetupPath,
+                    HomePage = page.HomePage,
+                    LibraryHidden = page.LibraryHidden,
+                    ObservationMethod = page.ObservationMethod,
+                    DiscoveryStatus = page.DiscoveryStatus,
+                    AssessmentStatus = page.AssessmentStatus,
+                    ExpectedChildCount = page.ExpectedChildCount,
+                    ObservedChildCount = page.ObservedChildCount,
+                    ErrorStage = page.ErrorStage,
+                    ErrorCodes = SetupPathEvidence.RemoveCode(page.ErrorCodes, SetupPathEvidence.ListItemNotReadCode),
+                    ErrorDetail = page.ErrorDetail,
+                    EvidenceJson = page.EvidenceJson,
+                    ObservedAtUtc = page.ObservedAtUtc,
+                };
+                listItemOmitted = false;
+            }
+            else
+            {
+                itemLookupFailure = lookup.Failure;
             }
         }
 

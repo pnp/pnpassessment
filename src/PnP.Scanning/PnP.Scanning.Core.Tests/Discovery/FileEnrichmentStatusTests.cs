@@ -1,5 +1,6 @@
 using FluentAssertions;
 using PnP.Scanning.Core.ClassicPages.Collection.Module;
+using PnP.Scanning.Core.ClassicPages.Collection.Page;
 using PnP.Scanning.Core.ClassicPages.Contracts.Module;
 using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 using PnP.Scanning.Core.ClassicPages.Contracts.Shared;
@@ -113,6 +114,57 @@ public sealed class FileEnrichmentStatusTests
         ClassicContentCollectionModule.FileEnrichmentStatus(omitted with { MetadataState = Failed })
             .Should()
             .Be(AcquisitionStatus.Failed);
+    }
+
+    /// <summary>
+    /// R2 #2: A reduced-listing item-backed page whose item ID is still omitted is never classified as a registered
+    /// list view solely due to a hidden view registration, and IsListViewOrFormWithoutItem does not bypass recovery.
+    /// </summary>
+    [Fact]
+    public void Hidden_list_view_does_not_exclude_a_page_with_omitted_list_item_id()
+    {
+        Guid listId = Guid.NewGuid();
+        Guid siteId = Guid.NewGuid();
+        Guid fileId = Guid.NewGuid();
+        AspxPageEnricher.ViewRegistration[] hiddenOnOwner = [new(listId, Hidden: true)];
+
+        // Confirmed non-item (false) -> registered view; confirmed item (true) -> content page; omitted (null) -> NOT excluded.
+        AspxPageEnricher.IsListViewPage(hiddenOnOwner, listId, isListItem: false).Should().BeTrue();
+        AspxPageEnricher.IsListViewPage(hiddenOnOwner, listId, isListItem: true).Should().BeFalse();
+        AspxPageEnricher.IsListViewPage(hiddenOnOwner, listId, isListItem: null).Should().BeFalse();
+
+        DiscoveryEvidence omittedCandidate = new()
+        {
+            SiteCollectionId = siteId,
+            FileUniqueId = fileId,
+            ListId = listId,
+            ListItemId = null,
+            ErrorCodes = PnP.Scanning.Core.Discovery.SetupPathEvidence.ListItemNotReadCode,
+        };
+        HashSet<(Guid, Guid)> viewsAndForms = [(siteId, fileId)];
+        ClassicContentCollectionModule.IsListViewOrFormWithoutItem(omittedCandidate, viewsAndForms).Should().BeFalse();
+    }
+
+    /// <summary>
+    /// R2 #3: Only the verified no-backing-item error code (-2146232832) confirms structural absence; any other generic
+    /// SPException stays an unresolved metadata failure.
+    /// </summary>
+    [Fact]
+    public void Generic_spexception_does_not_confirm_structural_item_absence()
+    {
+        var generic = PnP.Scanning.Core.ClassicPages.Collection.Page.FilePageSourceReader.ClassifyServerError(
+            -2130575322,
+            new InvalidOperationException("generic SPException"));
+        generic.ConfirmedAbsent.Should().BeFalse();
+        generic.ListItemId.Should().BeNull();
+        generic.Failure.Should().NotBeNull();
+        generic.Failure!.Succeeded.Should().BeFalse();
+
+        var verified = PnP.Scanning.Core.ClassicPages.Collection.Page.FilePageSourceReader.ClassifyServerError(
+            PnP.Scanning.Core.ClassicPages.Collection.Page.FilePageSourceReader.NoBackingListItemServerErrorCode,
+            new InvalidOperationException("The object specified does not belong to a list."));
+        verified.ConfirmedAbsent.Should().BeTrue();
+        verified.Failure.Should().BeNull();
     }
 
     /// <summary>A page read with its list item keeps the status of that read, as before.</summary>

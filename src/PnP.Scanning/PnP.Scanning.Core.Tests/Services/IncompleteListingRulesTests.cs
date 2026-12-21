@@ -192,6 +192,31 @@ public sealed class IncompleteListingRulesTests
     }
 
     /// <summary>
+    /// R2 #9: Two observations of the same folder where only one carries FolderUniqueId (e.g., physical Forms with an
+    /// empty GUID vs RecursiveFolderAuthority with a real GUID) deduplicate to 1 location in either arrival order.
+    /// </summary>
+    [Fact]
+    public void GuidAndPathRoutesForSameFolderDeduplicateInEitherOrder()
+    {
+        Guid library = Guid.NewGuid();
+        Guid formsGuid = Guid.NewGuid();
+        CoverageGapRules.OpenRow withoutGuid = new(
+            Site, Web, "scope:forms-explicit", "scope:list", "Folder", "RawListLibraryFiles",
+            null, "Failed", "/sites/a/Shared Documents/Forms", library, null, "Scope", null);
+        CoverageGapRules.OpenRow withGuid = new(
+            Site, Web, "scope:forms-recursive", "scope:root", "Folder", "RawListLibraryFiles",
+            null, "Failed", "/sites/a/Shared Documents/Forms", library, null, "Scope", formsGuid);
+
+        CoverageGapRules.LocationTally pathFirst = new();
+        pathFirst.Add(new[] { withoutGuid, withGuid }, Completed());
+        pathFirst.Locations.Should().Be(1);
+
+        CoverageGapRules.LocationTally guidFirst = new();
+        guidFirst.Add(new[] { withGuid, withoutGuid }, Completed());
+        guidFirst.Locations.Should().Be(1);
+    }
+
+    /// <summary>
     /// Checks that LocationTally and CoverageAccumulator stream in O(1 Web / 1 Site) memory across many sites and webs
     /// rather than retaining every open row or location tenant-wide.
     /// </summary>

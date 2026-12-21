@@ -332,6 +332,18 @@ public sealed class RecoveredListingCoverageTests : IClassFixture<ScanContextFix
             .FileInventoryError(new(Site, Web, unrecoveredEvidence, []))
             .Should()
             .Contain("json_throttle_attempts_exhausted");
+
+        // R2 #11: Duplicate throttled Pagination rows for the exact same request URL count as one stopped request.
+        Guid dupScan = Guid.NewGuid();
+        ClassicPageDiscovery p1 = Row(dupScan, "pagination:range-forms", "Pagination", "RequestPage", "scope:range", "GET",
+            "Failed", "json_throttle_attempts_exhausted");
+        p1.Url = Site + "/_api/web/lists(guid'11111111-1111-1111-1111-111111111111')/Forms?$select=Id";
+        ClassicPageDiscovery p2 = Row(dupScan, "pagination:ref-forms", "Pagination", "RequestPage", "scope:forms", "GET",
+            "Failed", "json_throttle_attempts_exhausted");
+        p2.Url = p1.Url;
+        await writer.WriteAsync(Selection(dupScan).Concat(new[] { p1, p2 }).ToArray());
+        ReportManager.IncompleteListings dupCounted = await ReportManager.CountIncompleteListingsAsync(db, dupScan);
+        dupCounted.ThrottledRequests.Should().Be(1);
     }
 
     /// <summary>Reads incompleteScopeCount from the Summary row of an assessment.</summary>

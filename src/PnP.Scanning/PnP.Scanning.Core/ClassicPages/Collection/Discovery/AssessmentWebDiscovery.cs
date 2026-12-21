@@ -167,9 +167,30 @@ internal sealed class AssessmentWebDiscovery
                 IEnumerable<DiscoveryEvidence> references = collector.ReadReferenceEvidence().Select(ReferenceEvidence);
                 IEnumerable<DiscoveryEvidence> pagination = collector.ReadPaginationEvidence()
                     .Select(page => RecoverPage(PaginationEvidence(page), page, recovered));
+                // Build O(1) lookup indices once per web so gap ownership and recovery scale O(gaps + surfaces)
+                // instead of O(gaps x surfaces).
+                Dictionary<string, AspxSurfaceDenominatorRow> surfacesById =
+                    new(observed.Length, StringComparer.Ordinal);
+                Dictionary<string, AspxSurfaceDenominatorRow> rangeSurfaceByListPrefix = new(StringComparer.Ordinal);
+                foreach (AspxSurfaceDenominatorRow surface in observed)
+                {
+                    if (string.IsNullOrEmpty(surface.SurfaceId)) continue;
+                    surfacesById.TryAdd(surface.SurfaceId, surface);
+                    if (surface.SurfaceId.StartsWith("item-ranges:", StringComparison.Ordinal))
+                    {
+                        int secondColon = surface.SurfaceId.IndexOf(':', "item-ranges:".Length);
+                        if (secondColon > "item-ranges:".Length)
+                            rangeSurfaceByListPrefix.TryAdd(surface.SurfaceId[..secondColon], surface);
+                    }
+                }
+
                 IEnumerable<DiscoveryEvidence> gaps =
                     collector.ReadGaps()
-                        .Select(gap => RecoverGap(GapEvidence(gap, observed, registeredScopes), gap, recovered));
+                        .Select(gap => RecoverGap(
+                            GapEvidence(gap, surfacesById, rangeSurfaceByListPrefix, registeredScopes, out string matchedSurfaceId),
+                            gap,
+                            matchedSurfaceId,
+                            recovered));
                 await writer.WriteAsync(
                         surfaces.Concat(references).Concat(pagination).Concat(gaps),
                         CancellationToken.None)
@@ -490,16 +511,18 @@ internal sealed class AssessmentWebDiscovery
     /// <summary>
     /// Writes the gap a recovered listing left (its paging token repeated or was lost, its pages did not chain) as
     /// Recovered: another read of the folder completed, so nothing is missing behind it. Missing physical file identity
-    /// gaps are never recovered. Its code stays.
+    /// gaps are never recovered. Its code stays. Uses O(1) dictionary lookup on the resolved surface ID.
     /// </summary>
     private static DiscoveryEvidence RecoverGap(
         DiscoveryEvidence row,
         string gap,
+        string matchedSurfaceId,
         IReadOnlyDictionary<string, Recovery> recovered)
     {
         if (gap != null &&
             !gap.EndsWith(":file_unique_id_missing_or_invalid", StringComparison.Ordinal) &&
-            recovered.Keys.Any(surfaceId => gap.StartsWith(surfaceId + ":", StringComparison.Ordinal)))
+            matchedSurfaceId != null &&
+            recovered.ContainsKey(matchedSurfaceId))
             row.DiscoveryStatus = RecoveredStatus;
         return row;
     }
@@ -603,14 +626,18 @@ internal sealed class AssessmentWebDiscovery
     }
 
     /// <summary>
-    /// Retains an acquisition gap independently of any discovered physical Page, binding it to its owning scope when
-    /// known so request-level diagnostics do not count as extra locations beside their folder or list.
+    /// Retains an acquisition gap independently of any discovered physical Page, binding it to its owning surface or
+    /// registered scope in O(1) via indexed prefix lookup so request-level diagnostics do not count as extra locations
+    /// beside their folder or list and finalization avoids O(gaps x surfaces) scans.
     /// </summary>
     private DiscoveryEvidence GapEvidence(
         string gap,
-        IReadOnlyCollection<AspxSurfaceDenominatorRow> observed,
-        IReadOnlyDictionary<string, DiscoveryScopeRegistration> registeredScopes)
+        IReadOnlyDictionary<string, AspxSurfaceDenominatorRow> surfacesById,
+        IReadOnlyDictionary<string, AspxSurfaceDenominatorRow> rangeSurfaceByListPrefix,
+        IReadOnlyDictionary<string, DiscoveryScopeRegistration> registeredScopes,
+        out string matchedSurfaceId)
     {
+        matchedSurfaceId = null;
         string parentScopeKey = null;
         string url = null;
         Guid? listId = null;
@@ -618,15 +645,19 @@ internal sealed class AssessmentWebDiscovery
 
         if (!string.IsNullOrEmpty(gap))
         {
+            // Scan backwards across ':' boundaries in the structured gap key for the longest observed surface ID.
             AspxSurfaceDenominatorRow matchedSurface = null;
-            foreach (AspxSurfaceDenominatorRow surface in observed)
+            int colon = gap.LastIndexOf(':');
+            while (colon > 0)
             {
-                if (!string.IsNullOrEmpty(surface.SurfaceId) &&
-                    gap.StartsWith(surface.SurfaceId + ":", StringComparison.Ordinal) &&
-                    (matchedSurface == null || surface.SurfaceId.Length > matchedSurface.SurfaceId.Length))
+                string candidate = gap[..colon];
+                if (surfacesById.TryGetValue(candidate, out matchedSurface))
                 {
-                    matchedSurface = surface;
+                    matchedSurfaceId = candidate;
+                    break;
                 }
+
+                colon = gap.LastIndexOf(':', colon - 1);
             }
 
             if (matchedSurface?.ScopeKey != null)
@@ -641,18 +672,16 @@ internal sealed class AssessmentWebDiscovery
             }
             else if (gap.StartsWith("item-ranges:", StringComparison.Ordinal))
             {
-                // Associate list-level range gaps ("item-ranges:<listGuid>:<code...>") with the owning range scope.
                 int secondColon = gap.IndexOf(':', "item-ranges:".Length);
-                if (secondColon > "item-ranges:".Length &&
-                    Guid.TryParse(gap.AsSpan("item-ranges:".Length, secondColon - "item-ranges:".Length), out Guid parsedList))
+                if (secondColon > "item-ranges:".Length)
                 {
-                    listId = parsedList;
-                    string prefix = "item-ranges:" + parsedList.ToString("D") + ":";
-                    AspxSurfaceDenominatorRow rangeSurface = observed.FirstOrDefault(s =>
-                        s.ScopeKey != null &&
-                        s.SurfaceId != null &&
-                        s.SurfaceId.StartsWith(prefix, StringComparison.Ordinal));
-                    if (rangeSurface?.ScopeKey != null)
+                    string listPrefix = gap[..secondColon];
+                    if (Guid.TryParse(
+                            gap.AsSpan("item-ranges:".Length, secondColon - "item-ranges:".Length),
+                            out Guid parsedList))
+                        listId = parsedList;
+                    if (rangeSurfaceByListPrefix.TryGetValue(listPrefix, out AspxSurfaceDenominatorRow rangeSurface) &&
+                        rangeSurface.ScopeKey != null)
                     {
                         parentScopeKey = "scope:" + rangeSurface.ScopeKey;
                         if (registeredScopes.TryGetValue(rangeSurface.ScopeKey, out DiscoveryScopeRegistration ownerScope))
@@ -660,6 +689,24 @@ internal sealed class AssessmentWebDiscovery
                             url = ownerScope.Locator;
                             folderUniqueId = MetadataGuid(ownerScope, "folderUniqueId");
                         }
+                    }
+                }
+            }
+            else
+            {
+                // Fallback: if a gap carries "<prefix>:<scopeKey>:<code...>" for a registered scope without a matching
+                // surface row, still bind directly to that registered scope.
+                int firstColon = gap.IndexOf(':');
+                int secondColon = firstColon > 0 ? gap.IndexOf(':', firstColon + 1) : -1;
+                if (secondColon > firstColon + 1)
+                {
+                    string scopeKey = gap[(firstColon + 1)..secondColon];
+                    if (registeredScopes.TryGetValue(scopeKey, out DiscoveryScopeRegistration ownerScope))
+                    {
+                        parentScopeKey = "scope:" + scopeKey;
+                        url = ownerScope.Locator;
+                        listId = MetadataGuid(ownerScope, "listId");
+                        folderUniqueId = MetadataGuid(ownerScope, "folderUniqueId");
                     }
                 }
             }

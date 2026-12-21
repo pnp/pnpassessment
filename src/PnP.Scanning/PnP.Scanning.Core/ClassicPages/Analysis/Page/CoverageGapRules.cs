@@ -185,7 +185,12 @@ internal static class CoverageGapRules
         private string? currentSite;
         private string? currentWeb;
         private bool currentSiteCounted;
-        private readonly HashSet<string> currentWebLocations = new(StringComparer.Ordinal);
+        // Maps every observed location alias in the current web (e.g., "folder:<guid>" and "path:<canonical>") to a
+        // canonical group ID so two observations of the same folder—one with a FolderUniqueId and one without—merge
+        // into a single location regardless of arrival order while staying strictly O(1 Web) in memory.
+        private readonly Dictionary<string, int> currentWebAliases = new(StringComparer.Ordinal);
+        private readonly HashSet<int> currentWebActiveGroups = new();
+        private int nextWebGroupId;
         private readonly HashSet<Guid> currentSiteLists = new();
 
         /// <summary>The number of locations whose files the inventory may lack.</summary>
@@ -197,8 +202,8 @@ internal static class CoverageGapRules
         /// <summary>The number of site collections those locations belong to.</summary>
         internal int SiteCollections => siteCollectionCount;
 
-        /// <summary>Current in-memory location entries retained (bounded to one Web).</summary>
-        internal int RetainedLocationEntries => currentWebLocations.Count;
+        /// <summary>Current in-memory location groups retained (bounded to one Web).</summary>
+        internal int RetainedLocationEntries => currentWebActiveGroups.Count;
 
         /// <summary>Current in-memory list entries retained (bounded to one Site).</summary>
         internal int RetainedListEntries => currentSiteLists.Count;
@@ -298,7 +303,7 @@ internal static class CoverageGapRules
 
                 counted.Add(row);
                 AdvanceScope(row.SiteUrl, row.WebUrl);
-                if (currentWebLocations.Add(LocationOf(place))) locationCount++;
+                RecordLocation(place);
                 if (place.ListId is Guid list && list != Guid.Empty && currentSiteLists.Add(list)) listCount++;
                 string normalizedSite = NormalizeSiteKey(row.SiteUrl);
                 if (!string.IsNullOrEmpty(normalizedSite) && !currentSiteCounted)
@@ -316,6 +321,50 @@ internal static class CoverageGapRules
                     hasExpectedFormsRefusal));
         }
 
+        /// <summary>
+        /// Records a counted location in the current web, aliasing FolderUniqueId and canonical path when both are
+        /// present so GUID-bearing and path-only observations of the same folder deduplicate in any arrival order.
+        /// </summary>
+        private void RecordLocation(OpenRow place)
+        {
+            (string primary, string? secondary) = LocationAliasesOf(place);
+            bool hasPrimary = currentWebAliases.TryGetValue(primary, out int primaryGroup);
+            int secondaryGroup = 0;
+            bool hasSecondary = secondary != null && currentWebAliases.TryGetValue(secondary, out secondaryGroup);
+
+            if (!hasPrimary && !hasSecondary)
+            {
+                int group = nextWebGroupId++;
+                currentWebAliases[primary] = group;
+                if (secondary != null) currentWebAliases[secondary] = group;
+                currentWebActiveGroups.Add(group);
+                locationCount++;
+                return;
+            }
+
+            if (hasPrimary && !hasSecondary)
+            {
+                if (secondary != null) currentWebAliases[secondary] = primaryGroup;
+                return;
+            }
+
+            if (!hasPrimary && hasSecondary)
+            {
+                currentWebAliases[primary] = secondaryGroup;
+                return;
+            }
+
+            // Both aliases already existed under different groups (e.g., GUID-only then path-only then GUID+path):
+            // merge the two groups into one location.
+            if (primaryGroup != secondaryGroup)
+            {
+                foreach (string key in currentWebAliases.Where(kv => kv.Value == secondaryGroup).Select(kv => kv.Key).ToArray())
+                    currentWebAliases[key] = primaryGroup;
+                if (currentWebActiveGroups.Remove(secondaryGroup))
+                    locationCount--;
+            }
+        }
+
         /// <summary>Advances the streaming (SiteUrl, WebUrl) window, releasing prior web/site sets immediately.</summary>
         private void AdvanceScope(string siteUrl, string webUrl)
         {
@@ -327,12 +376,16 @@ internal static class CoverageGapRules
                 currentWeb = web;
                 currentSiteCounted = false;
                 currentSiteLists.Clear();
-                currentWebLocations.Clear();
+                currentWebAliases.Clear();
+                currentWebActiveGroups.Clear();
+                nextWebGroupId = 0;
             }
             else if (!string.Equals(currentWeb, web, StringComparison.Ordinal))
             {
                 currentWeb = web;
-                currentWebLocations.Clear();
+                currentWebAliases.Clear();
+                currentWebActiveGroups.Clear();
+                nextWebGroupId = 0;
             }
         }
 
@@ -363,29 +416,34 @@ internal static class CoverageGapRules
         }
 
         /// <summary>
-        /// Names the location of a counted row: prefers stable observed FolderUniqueId; otherwise normalizes URI-derived
-        /// paths once while preserving literal percent sequences in SharePoint-returned server-relative paths; falls
-        /// back to parent scope key for Surface/Gap rows or record key.
+        /// Produces primary (and optional secondary alias) location keys for a counted row: prefers stable observed
+        /// FolderUniqueId while also emitting the normalized path alias when present so GUID-bearing and path-only
+        /// observations of the same folder deduplicate without merging literal percent folder names.
         /// </summary>
-        private static string LocationOf(OpenRow place)
+        private static (string Primary, string? Secondary) LocationAliasesOf(OpenRow place)
         {
-            if (place.ScopeType != Surface && place.FolderUniqueId is Guid folderId && folderId != Guid.Empty)
-                return "folder:" + folderId.ToString("D");
+            string? guidKey = place.ScopeType != Surface && place.FolderUniqueId is Guid folderId && folderId != Guid.Empty
+                ? "folder:" + folderId.ToString("D")
+                : null;
+            string? pathKey = null;
             if (place.ScopeType != Surface && !string.IsNullOrWhiteSpace(place.Url))
             {
                 if (Uri.TryCreate(place.Url, UriKind.Absolute, out Uri? abs) &&
                     (abs.Scheme == Uri.UriSchemeHttps || abs.Scheme == Uri.UriSchemeHttp))
-                    return (abs.GetLeftPart(UriPartial.Authority) + Uri.UnescapeDataString(abs.AbsolutePath))
+                    pathKey = "path:" + (abs.GetLeftPart(UriPartial.Authority) + Uri.UnescapeDataString(abs.AbsolutePath))
                         .TrimEnd('/')
                         .ToLowerInvariant();
-                if (string.Equals(place.ObservationMethod, "WebRootFiles", StringComparison.Ordinal))
-                    return Uri.UnescapeDataString(place.Url).TrimEnd('/').ToLowerInvariant();
-                return place.Url.TrimEnd('/').ToLowerInvariant();
+                else if (string.Equals(place.ObservationMethod, "WebRootFiles", StringComparison.Ordinal))
+                    pathKey = "path:" + Uri.UnescapeDataString(place.Url).TrimEnd('/').ToLowerInvariant();
+                else
+                    pathKey = "path:" + place.Url.TrimEnd('/').ToLowerInvariant();
             }
 
+            if (guidKey != null) return (guidKey, pathKey);
+            if (pathKey != null) return (pathKey, null);
             if ((place.ScopeType == Surface || place.RowType == "Gap") && place.ParentScopeKey != null)
-                return place.ParentScopeKey;
-            return place.RecordKey;
+                return (place.ParentScopeKey, null);
+            return (place.RecordKey, null);
         }
 
         /// <summary>Extracts the surfaceId property from a Surface row's EvidenceJson, if present.</summary>

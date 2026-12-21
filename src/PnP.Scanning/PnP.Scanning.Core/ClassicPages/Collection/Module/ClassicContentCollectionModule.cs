@@ -391,7 +391,11 @@ internal sealed class ClassicContentCollectionModule(
     internal static bool IsListViewOrFormWithoutItem(
         DiscoveryEvidence candidate,
         HashSet<(Guid SiteCollectionId, Guid FileUniqueId)> listViewsAndForms) =>
-        candidate.ListItemId == null && candidate.SiteCollectionId is Guid site &&
+        candidate.ListItemId == null &&
+        !PnP.Scanning.Core.Discovery.SetupPathEvidence.HasCode(
+            candidate.ErrorCodes,
+            PnP.Scanning.Core.Discovery.SetupPathEvidence.ListItemNotReadCode) &&
+        candidate.SiteCollectionId is Guid site &&
         candidate.FileUniqueId is Guid file && listViewsAndForms.Contains((site, file));
 
     /// <summary>

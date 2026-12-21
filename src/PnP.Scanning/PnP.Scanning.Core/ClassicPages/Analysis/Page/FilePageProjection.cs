@@ -57,7 +57,7 @@ internal static class FilePageProjection
                     SiteUrl = web.SiteUrl,
                     WebUrl = web.WebUrl,
                     ListId = source.ListId,
-                    ListItemId = discovered.ListItemId,
+                    ListItemId = result.Discovery?.ListItemId ?? discovered.ListItemId,
                     ListTitle = source.ListTitle,
                     ListUrl = source.ListUrl,
                     PageUrl = discovered.Url,
@@ -91,6 +91,20 @@ internal static class FilePageProjection
     {
         // The analysis mutates only a detached projection, never the source facts.
         DiscoveryEvidence? row = JsonSerializer.Deserialize<DiscoveryEvidence>(JsonSerializer.Serialize(discovered))!;
+        // When enrichment recovered a backing list item ID that a reduced folder listing had omitted, reconcile it
+        // onto the detached discovery row after validating site, file and list identities so item-backed analysis runs.
+        if (row.ListItemId == null &&
+            !source.FileLevelOnly &&
+            source.FileFacts is { ListItemId: > 0 } recoveredFacts &&
+            recoveredFacts.SiteCollectionId == row.SiteCollectionId &&
+            recoveredFacts.FileUniqueId == row.FileUniqueId &&
+            (row.ListId == null || recoveredFacts.ListId == null || recoveredFacts.ListId == row.ListId))
+        {
+            row.ListItemId = recoveredFacts.ListItemId;
+            row.ListId ??= recoveredFacts.ListId;
+            row.ErrorCodes = RemoveErrorCode(row.ErrorCodes, "list_item_id_not_read");
+        }
+
         row.HomePage = SnapshotHomePage.ResolveHomePageState(
             row.Url,
             web.WelcomePage,
@@ -156,7 +170,10 @@ internal static class FilePageProjection
                         if (partErrors.Count > 0)
                         {
                             fileError = string.Join("; ", partErrors);
-                            AddError(row, "WebPartAssessment", new("Partial", fileError));
+                            AddError(
+                                row,
+                                ClassicWebPartReadStates.ExportXmlStage,
+                                new(ClassicWebPartReadStates.ExportXmlUnreadableCode, fileError));
                         }
                     }
                 }
@@ -269,7 +286,10 @@ internal static class FilePageProjection
                         if (partErrors.Count > 0)
                         {
                             error = string.Join("; ", partErrors);
-                            AddError(row, "WebPartAssessment", new("Partial", error));
+                            AddError(
+                                row,
+                                ClassicWebPartReadStates.ExportXmlStage,
+                                new(ClassicWebPartReadStates.ExportXmlUnreadableCode, error));
                         }
                     }
                     if (page.HomePage == true)
@@ -328,6 +348,17 @@ internal static class FilePageProjection
             source.Fields.GetValueOrDefault("WikiField")?.Text,
             parts.Select(x => new WebPartEntity { Type = x.WebPartType }).ToArray(),
             source.ContentTypeDisplayFormTemplateName);
+    }
+
+    /// <summary>Removes one code from a semicolon-delimited discovery error code list without referencing Discovery.</summary>
+    private static string? RemoveErrorCode(string? errorCodes, string code)
+    {
+        if (string.IsNullOrWhiteSpace(errorCodes)) return errorCodes;
+        string[] remaining = errorCodes
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(item => !string.Equals(item, code, StringComparison.Ordinal))
+            .ToArray();
+        return remaining.Length == 0 ? null : string.Join(';', remaining);
     }
 
     /// <summary>

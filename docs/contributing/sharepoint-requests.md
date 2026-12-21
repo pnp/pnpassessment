@@ -344,7 +344,7 @@ The reduced second listing of the files of a folder.
 - **Above 5,000 items**: fails.
 - **Requests**: per folder whose first listing failed, `ceil(F / 1000) + 1`, or 1 for an empty folder.
 - **Retries**: see [Discovery listings (REST)](#discovery-listings-rest). There is no third listing.
-- **Known failures**: refused by the threshold on folders above 5,000 items. Its rows have no list item ID, content type ID or setup path; a file served from a template that only it found carries `setup_path_not_read`. Pages found by it get no item metadata read and are treated as file-level pages. When it completes, the failed first listing of the folder is written `Recovered`.
+- **Known failures**: refused by the threshold on folders above 5,000 items. Its rows have no list item ID, content type ID or setup path; a file served from a template that only it found carries `setup_path_not_read`, and a list-owned file carries `list_item_id_not_read`. List-owned pages found only by it get one bounded single-file `ListItemAllFields` lookup to recover their backing list item ID (falling back to a file-level read with an explicit metadata gap if the lookup cannot confirm absence). When it completes, the failed first listing of the folder is written `Recovered`.
 - **Test tenant result**: refused on all three fixtures. Answered on folders outside lists (1.17.1, where their first listing failed).
 - **Later fix**: read by ID ranges.
 - **Since Package 3**: not sent after a refusal by the threshold in a list, which is read by item ID ranges instead. Sent also after a first listing cut short or ended unknown; when it completes, that first listing is `Recovered` too.
@@ -376,7 +376,7 @@ The read of a list by item ID ranges (Package 3).
 - **Above 5,000 items**: passes.
 - **Requests**: per list, 1 plus 1 per range (2 in a library), plus 1 for each further page of a range, at most 1,000 with [Page details after item ID ranges](#page-details-after-item-id-ranges). Each page counts as it is sent; a list that needs more is read up to there and named a gap (`item_ranges_request_limit`).
 - **Retries**: see [Discovery listings (REST)](#discovery-listings-rest).
-- **Known failures**: files of a list's folder that are no list items (a list's views and forms) are not in this read; the forms and views reads declare them. A library's `Forms` folder is still listed.
+- **Known failures**: files of a list's folder that are not list items (such as a list's views and forms) are not returned by `/items`. A library's `Forms` folder is still listed normally; on non-library lists, declared view and form `.aspx` files from `/Forms` and `/Views` are resolved authoritatively via `GetFileByServerRelativePath` within the same 1,000-request cap (and any failure retains an explicit gap).
 - **Test tenant result**: the highest ID, the ranges with the type filter, the ranges without it and `$expand=File` inside a range answered on the 5,129-item library (see [What we measured](#what-we-measured)).
 
 ### Page details after item ID ranges
@@ -441,7 +441,7 @@ After discovery, `FileInventoryReader.ReadAsync` opens one more PnP context and 
 - **Paging**: none. Two rows are allowed so that a duplicate shows.
 - **Bound**: the item ID.
 - **Above 5,000 items**: passes. The filter and the order are on the item ID.
-- **Requests**: 1 per page that has a list and a list item ID. 0 for file-level pages.
+- **Requests**: 1 per page that has a list and a list item ID; 1 bounded single-file CSOM `ListItemAllFields` lookup for a list-owned page whose item ID was omitted by the reduced folder listing (`list_item_id_not_read`), followed by the normal item metadata read if an ID is recovered; 0 for confirmed file-level pages.
 - **Retries**: SDK defaults, and the repeat on a new connection.
 - **Known failures**: an item that is not returned exactly once is recorded as `NotReturned`.
 - **Test tenant result**: answered for every page that has a list item, including pages in a small folder of the library with 5,129 items. The same request returned its one row for a page in the folder of 5,101 items and for a page in the library root of 5,101 items.

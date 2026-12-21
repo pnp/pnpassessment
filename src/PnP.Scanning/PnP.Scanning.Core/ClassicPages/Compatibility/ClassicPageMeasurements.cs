@@ -26,23 +26,27 @@ internal sealed record ClassicPageMeasurements(
         WebFacts web,
         int publishedParts)
     {
-        bool partFailure = disposition.ErrorStage?.Split(';', StringSplitOptions.RemoveEmptyEntries)
-            .Contains("WebPartAssessment", StringComparer.Ordinal) == true;
+        string[] stages = disposition.ErrorStage?.Split(';', StringSplitOptions.RemoveEmptyEntries) ?? [];
+        bool partFailure = stages.Contains("WebPartAssessment", StringComparer.Ordinal);
+        bool partialExportXmlFailure = stages.Contains(ClassicWebPartReadStates.ExportXmlStage, StringComparer.Ordinal);
         bool assessed = input.FileLevelOnly || input.MetadataState.Succeeded;
-        // Web parts read in part (a part whose properties SharePoint could not read) are counted; their mapping is not
-        // known, since a part without its properties has no type.
+        // Web parts read in part (a part whose properties SharePoint could not read, or whose export XML could not be
+        // parsed while sibling parts succeeded) are counted; their mapping is withheld since an unread part has unknown type.
         bool partsKnown = assessed && ClassicWebPartReadStates.Read(input.WebPartsState) && !partFailure;
         bool readinessType =
             (page.AssessmentPageType ?? page.PageType) is "WikiPage" or "WebPartPage" or "PublishingPage";
-        bool mappingKnown = partsKnown && input.WebPartsState.Succeeded &&
+        bool mappingKnown = partsKnown && input.WebPartsState.Succeeded && !partialExportXmlFailure &&
                             (input.FileLevelOnly ? publishedParts > 0 : readinessType);
         bool fallbackKnown = page.HomePage == true && !input.FileLevelOnly && readinessType && partsKnown &&
                              web.HomeFallbackState.Succeeded && input.HomeFallbackState.Succeeded;
+        string webPartsReadState = partsKnown && partialExportXmlFailure && input.WebPartsState.Succeeded
+            ? ClassicWebPartReadStates.Partial
+            : input.WebPartsState.Status;
         return new(
             partsKnown,
             mappingKnown,
             fallbackKnown,
-            input.WebPartsState.Status,
+            webPartsReadState,
             mappingKnown
                 ? "Computed"
                 : partsKnown && input.FileLevelOnly && publishedParts == 0

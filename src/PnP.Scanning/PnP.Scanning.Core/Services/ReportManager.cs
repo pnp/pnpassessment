@@ -677,9 +677,12 @@ namespace PnP.Scanning.Core.Services
             await FlushWebAsync();
 
             int throttled = await dbContext.ClassicPageDiscoveries.AsNoTracking()
-                .CountAsync(row => row.ScanId == scanId && row.RowType == "Pagination" &&
-                                   row.DiscoveryStatus != "Recovered" &&
-                                   row.ErrorCodes != null && row.ErrorCodes.Contains("json_throttle_"));
+                .Where(row => row.ScanId == scanId && row.RowType == "Pagination" &&
+                              row.DiscoveryStatus != "Recovered" &&
+                              row.ErrorCodes != null && row.ErrorCodes.Contains("json_throttle_"))
+                .Select(row => row.Url ?? row.RecordKey)
+                .Distinct()
+                .CountAsync();
             return new IncompleteListings(tally.Locations, throttled, tally.Lists, tally.SiteCollections);
         }
 

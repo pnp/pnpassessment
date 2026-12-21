@@ -22,6 +22,12 @@ internal static class ClassicWebPartReadStates
     /// <summary>The assessment stage that names such a web part.</summary>
     internal const string PropertiesStage = "WebPartProperties";
 
+    /// <summary>The code of a page where at least one web part's export XML could not be parsed while sibling parts were kept.</summary>
+    internal const string ExportXmlUnreadableCode = "web_part_export_xml_unreadable";
+
+    /// <summary>The assessment stage for a partial web-part export XML parse failure that preserves known part count.</summary>
+    internal const string ExportXmlStage = "WebPartExportXml";
+
     /// <summary>Whether the web parts of a page were read, whole or in part.</summary>
     internal static bool Read(SourceReadState state) => state.Succeeded || IsPartial(state);
 

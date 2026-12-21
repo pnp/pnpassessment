@@ -83,6 +83,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     // threshold is read once that way, and every other folder of it is served from that read.
     private readonly Dictionary<Guid, ItemRanges> itemRanges = new();
 
+    // Cached Forms/Views collection results per list so non-library range recovery and ReadReferencesAsync share one
+    // acquisition surface/pagination trail instead of emitting duplicate pagination rows for the same endpoint.
+    private readonly Dictionary<(Guid ListId, bool IsForm), LiveCollectionResult> listReferenceCollections = new();
+
     // Why each list was read by item ID ranges, for the log line of that read: the listing the threshold refused, or
     // the listing that ended without a known result.
     private readonly Dictionary<Guid, string> rangesCauses = new();
@@ -533,12 +537,17 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         }
 
         LiveScope owner = PhysicalOwner(parent, folderUrl);
+        // Descendant folders come from SharePoint's decoded /Folders ServerRelativeUrl, never from URI AbsolutePath;
+        // do not inherit WebRootFiles (URI-derived) onto descendants so literal percent sequences stay preserved.
+        DiscoverySourceKind? childSourceKind = parent.SourceKind == DiscoverySourceKind.WebRootFiles
+            ? DiscoverySourceKind.RawListLibraryFiles
+            : parent.SourceKind;
         return Add(
             new LiveScope(
                 Key("folder", parent.ScopeKey, folderUrl),
                 parent.ScopeKey,
                 DiscoveryScopeKind.Folder,
-                parent.SourceKind,
+                childSourceKind,
                 folderUrl,
                 "folder",
                 parent.WebUrl,
@@ -654,7 +663,8 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                         WelcomePageStatus: HomePageStatus(scope, PropertyString(item, "ServerRelativeUrl")),
                         SiteUrl: MetadataString(scope.Metadata, "siteUrl") ??
                                  scope.WebUrl?.GetLeftPart(UriPartial.Authority),
-                        WebUrl: scope.WebUrl?.AbsoluteUri)));
+                        WebUrl: scope.WebUrl?.AbsoluteUri)),
+                    surfaceId);
                 DiscoveryTerminalOutcome outcome =
                     page.Completion?.Validation.Outcome ?? DiscoveryTerminalOutcome.Pending;
                 RawDiscoveryBatch batch = ToRawBatch(page, records, outcome);
@@ -729,8 +739,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     /// <summary>Retains missing-identity gaps and suppresses duplicate physical file facts without deriving GUIDs from locators.</summary>
     private IReadOnlyList<RawDiscoveryRecord> ObservePhysicalRecords(
         LiveScope scope,
-        IEnumerable<RawDiscoveryRecord> records)
+        IEnumerable<RawDiscoveryRecord> records,
+        string authoritySurfaceId = null)
     {
+        string gapPrefix = authoritySurfaceId ?? ("files:" + scope.ScopeKey);
         var observed = new List<RawDiscoveryRecord>();
         foreach (var record in records)
         {
@@ -739,7 +751,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 if (AspxAdmission.Evaluate(record).IsAspx)
                 {
                     invalidFileIdentityScopes.Add(scope.ScopeKey);
-                    ReferenceCollector.AddGap("files:" + scope.ScopeKey + ":" + MissingFileIdentity);
+                    ReferenceCollector.AddGap(gapPrefix + ":" + MissingFileIdentity);
                 }
 
                 continue;
@@ -799,6 +811,38 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         string select = isForm ? FormsSelect : ViewsSelect;
         string name = isForm ? "Forms" : "Views";
         Uri endpoint = Endpoint(scope.WebUrl, $"_api/web/lists(guid'{scope.ListId:D}')/{name}?$select={select}");
+        if (scope.ListId is Guid refListId &&
+            listReferenceCollections.TryGetValue((refListId, isForm), out LiveCollectionResult cached))
+        {
+            // Reuse the Forms/Views acquisition already captured by non-library range recovery without emitting
+            // duplicate pagination rows for the same endpoint.
+            RecordCacheSurface(cached.Surface, scope, name.ToLowerInvariant());
+            foreach (LivePage page in cached.Pages)
+            {
+                foreach (JsonElement item in page.Page.Items)
+                {
+                    string objectId = PropertyString(item, "Id") ?? DiscoveryHash.Of(item.GetRawText());
+                    ReferenceCollector.AddReference(
+                        DeclaredReference(
+                            scope,
+                            isForm ? AspxReferenceSourceKinds.ListForm : AspxReferenceSourceKinds.ListView,
+                            objectId,
+                            PropertyString(item, "ServerRelativeUrl"),
+                            "SharePoint REST List." + name,
+                            EvidenceRef(endpoint, page.Page, select)));
+                }
+            }
+
+            yield return new RawDiscoveryBatch(
+                0,
+                DiscoveryHash.Of("cached-" + name.ToLowerInvariant(), scope.ScopeKey),
+                cached.Surface.PaginationChainHash,
+                Array.Empty<RawDiscoveryRecord>(),
+                true,
+                cached.Validation.Outcome);
+            yield break;
+        }
+
         LiveCollectionResult result = await ReadCollectionAsync(
                 scope.ScopeKey,
                 scope.ParentScopeKey,
@@ -812,6 +856,8 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 isForm ? "AllListFormsAuthority" : "AllListViewsAuthority",
                 cancellationToken)
             .ConfigureAwait(false);
+        if (scope.ListId is Guid acquiredListId)
+            listReferenceCollections.TryAdd((acquiredListId, isForm), result);
         foreach (LivePage page in result.Pages)
         {
             foreach (JsonElement item in page.Page.Items)
@@ -1555,7 +1601,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         RawDiscoveryRecord[] candidates = ranges.Pages[FolderKey(scope.FolderUrl)]
             .Select(page => RangeRecord(scope, page))
             .ToArray();
-        IReadOnlyList<RawDiscoveryRecord> records = ObservePhysicalRecords(scope, candidates);
+        IReadOnlyList<RawDiscoveryRecord> records = ObservePhysicalRecords(
+            scope,
+            candidates,
+            "item-ranges-files:" + scope.ScopeKey);
         bool missingIdentity = invalidFileIdentityScopes.Contains(scope.ScopeKey);
         int found = candidates.Count(record => Guid.TryParse(record.FileUniqueId, out Guid id) && id != Guid.Empty);
         AspxSurfaceDenominatorRow surface = RangesSurface(
@@ -1731,7 +1780,23 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
 
         LiveCollectionResult highest = await ReadAsync(read + ":highest", first, "Id", string.Empty, firstPageOnly: true)
             .ConfigureAwait(false);
-        int top = highest.Items.Select(item => PropertyInt(item, "Id") ?? 0).DefaultIfEmpty(0).Max();
+        int top = 0;
+        if (IsComplete(outcome) && highest.Items.Count > 0)
+        {
+            int? parsedTop = highest.Items.Select(item => PropertyInt(item, "Id"))
+                .Where(id => id is > 0)
+                .Max();
+            if (parsedTop == null)
+            {
+                outcome = DiscoveryTerminalOutcome.Unknown;
+                gapCode ??= "item_ranges_invalid_highest_id";
+                ReferenceCollector.AddGap(read + ":" + gapCode);
+            }
+            else
+            {
+                top = parsedTop.Value;
+            }
+        }
         for (int start = 1; IsComplete(outcome) && start <= top; start += ItemRangeSize)
         {
             if (requests + (library ? 2 : 1) > MaximumItemRangeRequests)
@@ -1749,8 +1814,21 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 Uri pagesEndpoint = RangeEndpoint(RangePagesSelect, pagesFilter, "File");
                 LiveCollectionResult found = await ReadAsync(read + ":pages:" + id, pagesEndpoint, RangePagesSelect, pagesFilter)
                     .ConfigureAwait(false);
-                pages.AddRange(found.Items.Select(item => RangePage.From(item, pagesEndpoint, RangePagesSelect, pagesFilter,
-                    NestedString(item, "File", "CustomizedPageStatus"), NestedString(item, "File", "Length"))));
+                foreach (JsonElement item in found.Items)
+                {
+                    RangePage page = RangePage.From(item, pagesEndpoint, RangePagesSelect, pagesFilter,
+                        NestedString(item, "File", "CustomizedPageStatus"), NestedString(item, "File", "Length"));
+                    if (string.IsNullOrWhiteSpace(page.Url) || string.IsNullOrWhiteSpace(page.Folder))
+                    {
+                        outcome = MergeOutcome(outcome, DiscoveryTerminalOutcome.Unknown);
+                        gapCode ??= "file_url_missing";
+                        ReferenceCollector.AddGap(read + ":file_url_missing");
+                    }
+                    else
+                    {
+                        pages.Add(page);
+                    }
+                }
                 if (!IsComplete(outcome)) break;
                 if (requests >= MaximumItemRangeRequests)
                 {
@@ -1765,26 +1843,67 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                         RangeFoldersSelect,
                         foldersFilter)
                     .ConfigureAwait(false);
-                folders.AddRange(subfolders.Items.Select(RangeFolder.From));
+                foreach (JsonElement item in subfolders.Items)
+                {
+                    RangeFolder folder = RangeFolder.From(item);
+                    if (string.IsNullOrWhiteSpace(folder.Url))
+                    {
+                        outcome = MergeOutcome(outcome, DiscoveryTerminalOutcome.Unknown);
+                        gapCode ??= "folder_url_missing";
+                        ReferenceCollector.AddGap(read + ":folder_url_missing");
+                    }
+                    else
+                    {
+                        folders.Add(folder);
+                    }
+                }
             }
             else
             {
                 Uri itemsEndpoint = RangeEndpoint(RangeItemsSelect, range);
                 LiveCollectionResult found = await ReadAsync(read + ":items:" + id, itemsEndpoint, RangeItemsSelect, range)
                     .ConfigureAwait(false);
-                folders.AddRange(found.Items.Where(item => PropertyInt(item, "FSObjType") == 1).Select(RangeFolder.From));
-                pages.AddRange(found.Items
-                    .Where(item => PropertyInt(item, "FSObjType") != 1 && string.Equals(
-                        Path.GetExtension(PropertyString(item, "FileLeafRef") ?? PropertyString(item, "FileRef")),
-                        ".aspx",
-                        StringComparison.OrdinalIgnoreCase))
-                    .Select(item => RangePage.From(item, itemsEndpoint, RangeItemsSelect, range, null, null)));
+                foreach (JsonElement item in found.Items)
+                {
+                    if (PropertyInt(item, "FSObjType") == 1)
+                    {
+                        RangeFolder folder = RangeFolder.From(item);
+                        if (string.IsNullOrWhiteSpace(folder.Url))
+                        {
+                            outcome = MergeOutcome(outcome, DiscoveryTerminalOutcome.Unknown);
+                            gapCode ??= "folder_url_missing";
+                            ReferenceCollector.AddGap(read + ":folder_url_missing");
+                        }
+                        else
+                        {
+                            folders.Add(folder);
+                        }
+                    }
+                    else if (string.Equals(
+                                 Path.GetExtension(PropertyString(item, "FileLeafRef") ?? PropertyString(item, "FileRef")),
+                                 ".aspx",
+                                 StringComparison.OrdinalIgnoreCase))
+                    {
+                        RangePage page = RangePage.From(item, itemsEndpoint, RangeItemsSelect, range, null, null);
+                        if (string.IsNullOrWhiteSpace(page.Url) || string.IsNullOrWhiteSpace(page.Folder))
+                        {
+                            outcome = MergeOutcome(outcome, DiscoveryTerminalOutcome.Unknown);
+                            gapCode ??= "file_url_missing";
+                            ReferenceCollector.AddGap(read + ":file_url_missing");
+                        }
+                        else
+                        {
+                            pages.Add(page);
+                        }
+                    }
+                }
             }
         }
 
         // Non-library lists store their view and form .aspx files directly in the list root (outside /Forms) and not
         // as list items. Resolve declared view/form ASPX files authoritatively via GetFileByServerRelativePath so they
-        // enter physical inventory instead of being silently omitted; retain a gap if forms/views or lookups fail.
+        // enter physical inventory instead of being silently omitted. Each declaration collection and individual file
+        // lookup runs independently within the request budget so one failure never drops unrelated readable pages.
         ISharePointAspxRestClient client = null;
         if (!library && IsComplete(outcome))
         {
@@ -1798,27 +1917,58 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 owner?.Metadata ?? scope.Metadata,
                 owner?.FolderUrl ?? scope.FolderUrl,
                 options.PlatformBuildRef) != null;
+            DiscoveryTerminalOutcome nonLibraryOutcome = DiscoveryTerminalOutcome.Complete;
+            bool capped = false;
 
-            async Task CollectDeclaredAsync(string name, string select)
+            async Task CollectDeclaredAsync(bool isForm, string name, string select)
             {
-                if (!IsComplete(outcome)) return;
-                if (requests >= MaximumItemRangeRequests)
+                if (capped) return;
+                LiveCollectionResult refs;
+                if (listReferenceCollections.TryGetValue((listId, isForm), out LiveCollectionResult existingRefs))
                 {
-                    Capped();
-                    return;
+                    refs = existingRefs;
+                }
+                else
+                {
+                    if (requests >= MaximumItemRangeRequests)
+                    {
+                        Capped();
+                        capped = true;
+                        return;
+                    }
+
+                    Uri refEndpoint = Endpoint(
+                        scope.WebUrl,
+                        $"_api/web/lists(guid'{listId:D}')/{name}?$select={select}");
+                    refs = await ReadCollectionAsync(
+                            scope.ScopeKey,
+                            scope.ParentScopeKey,
+                            read + ":" + name.ToLowerInvariant(),
+                            refEndpoint,
+                            select,
+                            string.Empty,
+                            AspxSurfaceApplicability.SystemOrVirtualOnly,
+                            isForm ? "AllListFormsAuthority" : "AllListViewsAuthority",
+                            cancellationToken,
+                            pageLimit: Math.Max(1, MaximumItemRangeRequests - requests),
+                            pageLimitCode: PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesCappedCode)
+                        .ConfigureAwait(false);
+                    requests += Math.Max(1, refs.Pages.Count);
+                    surfaces.Add(refs.Surface);
+                    listReferenceCollections.TryAdd((listId, isForm), refs);
+                    if (refs.Validation.GapCodes.Contains(
+                            PnP.Scanning.Core.Services.IncompleteListingRules.ItemRangesCappedCode,
+                            StringComparer.Ordinal))
+                    {
+                        Capped();
+                        capped = true;
+                        return;
+                    }
                 }
 
-                Uri refEndpoint = Endpoint(
-                    scope.WebUrl,
-                    $"_api/web/lists(guid'{listId:D}')/{name}?$select={select}");
-                LiveCollectionResult refs = await ReadAsync(
-                        read + ":" + name.ToLowerInvariant(),
-                        refEndpoint,
-                        select,
-                        string.Empty)
-                    .ConfigureAwait(false);
                 if (!IsComplete(refs.Validation.Outcome))
                 {
+                    nonLibraryOutcome = MergeOutcome(nonLibraryOutcome, refs.Validation.Outcome);
                     gapCode ??= "non_library_" + name.ToLowerInvariant() + "_unreadable";
                     return;
                 }
@@ -1840,16 +1990,17 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 }
             }
 
-            if (!formsExcluded) await CollectDeclaredAsync("Forms", FormsSelect).ConfigureAwait(false);
-            await CollectDeclaredAsync("Views", ViewsSelect).ConfigureAwait(false);
+            if (!formsExcluded) await CollectDeclaredAsync(true, "Forms", FormsSelect).ConfigureAwait(false);
+            await CollectDeclaredAsync(false, "Views", ViewsSelect).ConfigureAwait(false);
 
             const string physicalFileSelect = "UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,Length,Properties";
             foreach (string declaredUrl in declaredAspx)
             {
-                if (!IsComplete(outcome)) break;
+                if (capped) break;
                 if (requests >= MaximumItemRangeRequests)
                 {
                     Capped();
+                    capped = true;
                     break;
                 }
 
@@ -1865,10 +2016,13 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 if (answer.StatusCode == HttpStatusCode.NotFound) continue;
                 if (answer.Outcome != DiscoveryTerminalOutcome.Complete || answer.Items.Count != 1)
                 {
-                    outcome = !IsComplete(answer.Outcome) ? answer.Outcome : DiscoveryTerminalOutcome.Failed;
+                    DiscoveryTerminalOutcome failureOutcome = !IsComplete(answer.Outcome)
+                        ? answer.Outcome
+                        : DiscoveryTerminalOutcome.Failed;
+                    nonLibraryOutcome = MergeOutcome(nonLibraryOutcome, failureOutcome);
                     gapCode ??= "non_library_reference_file_unreadable";
-                    ReferenceCollector.AddGap(read + ":" + gapCode);
-                    break;
+                    ReferenceCollector.AddGap(read + ":non_library_reference_file_unreadable");
+                    continue;
                 }
 
                 JsonElement file = answer.Items[0];
@@ -1889,6 +2043,9 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     Select: physicalFileSelect,
                     Filter: string.Empty));
             }
+
+            if (!IsComplete(nonLibraryOutcome))
+                outcome = MergeOutcome(outcome, nonLibraryOutcome);
         }
 
         // The setup path of a page served from a template, or whose customization status is unknown, is in its

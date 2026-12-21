@@ -68,7 +68,7 @@ A Classic assessment can end with parts it could not read: the `report` command 
 [discovery.csv](../classic/csv-discovery.md) and [aspx.csv](../classic/csv-aspx.md) of the first assessment name those site collections:
 
 - In `discovery.csv`: the `SiteUrl` of `Scope` or `Gap` rows whose `DiscoveryStatus` is `Denied`, `Failed`, `Partial`, `Cancelled` or `Unknown` (excluding metadata-only `FolderIdentityMetadataLookup` / `folder_identity_unavailable` rows), and of `Page` rows whose `AssessmentStatus` is `Failed`.
-- In `aspx.csv`: the `SiteUrl` of `.aspx` rows whose `SourceReadState` is neither `Available` nor `NotRequested`, or whose `RoleReadState` is not `Complete` (these capture source-only and list-role read failures that do not always fail page metadata enrichment).
+- In `aspx.csv`: the `SiteUrl` of `.aspx` rows whose `SourceReadState` is a read failure (`Failed` or `Denied` — not `Available` or intentional `NotRequested`) or whose `RoleReadState` is `Failed` or `Partial` (not `Complete`, and not intentional `NotAttempted` from `--homepageonly` assessments). Persistent conditions such as an unmapped custom page class (`UnmappedHandler`) or an acquired-but-unparseable file (`SourceReadState = Available` with `HandlerResolution = Unresolved`) read the same way on a new run and do not need to be added for retry.
 
 Write each such URL once, one per line, in the sites file. A sample:
 

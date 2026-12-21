@@ -960,6 +960,9 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         };
 
         internal string ReferencePath { get; set; }
+        internal bool DenyViews { get; set; }
+        internal string[] FormPaths { get; set; }
+        internal string[] ViewPaths { get; set; }
         internal string WelcomePage { get; set; }
         internal bool DenyExpandedLists { get; set; }
         internal bool DenyLists { get; set; }
@@ -1091,8 +1094,17 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             else if (path.EndsWith("/Forms", StringComparison.Ordinal) ||
                      path.EndsWith("/Views", StringComparison.Ordinal))
             {
-                if (DenyReferences)
+                bool isViews = path.EndsWith("/Views", StringComparison.Ordinal);
+                string[] configured = isViews ? ViewPaths : FormPaths;
+                if (DenyReferences || (isViews && DenyViews))
                     outcome = DiscoveryTerminalOutcome.Denied;
+                else if (configured != null)
+                    items = configured.Select((url, idx) => JsonSerializer.SerializeToElement(
+                        new
+                        {
+                            Id = Guid.Parse("dddddddd-dddd-dddd-dddd-" + (idx + 1).ToString("D12")),
+                            ServerRelativeUrl = url,
+                        })).ToArray();
                 else if (ReferencePath != null)
                     items = new[]
                     {
@@ -1131,16 +1143,20 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         {
             string query = Uri.UnescapeDataString(requestUri.Query);
             bool descending = query.Contains("$orderby=Id desc", StringComparison.Ordinal);
+            static int ItemIdOf(JsonElement row) =>
+                row.TryGetProperty("Id", out JsonElement id) && id.ValueKind == JsonValueKind.Number
+                    ? id.GetInt32()
+                    : 0;
             IEnumerable<JsonElement> rows = descending
-                ? Items.OrderByDescending(row => row.GetProperty("Id").GetInt32())
-                : Items.OrderBy(row => row.GetProperty("Id").GetInt32());
+                ? Items.OrderByDescending(ItemIdOf)
+                : Items.OrderBy(ItemIdOf);
             System.Text.RegularExpressions.Match range =
                 System.Text.RegularExpressions.Regex.Match(query, @"Id ge (\d+) and Id lt (\d+)");
             if (range.Success)
             {
                 int low = int.Parse(range.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
                 int high = int.Parse(range.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
-                rows = rows.Where(row => row.GetProperty("Id").GetInt32() >= low && row.GetProperty("Id").GetInt32() < high);
+                rows = rows.Where(row => ItemIdOf(row) >= low && ItemIdOf(row) < high);
             }
 
             if (query.Contains("File_x0020_Type eq 'aspx'", StringComparison.Ordinal))

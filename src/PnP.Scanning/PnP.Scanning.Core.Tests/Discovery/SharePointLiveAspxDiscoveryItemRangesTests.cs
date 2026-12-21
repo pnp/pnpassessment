@@ -385,6 +385,132 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         doc.RootElement.GetProperty("incompleteSiteCollectionCount").GetInt32().Should().Be(1);
     }
 
+    /// <summary>
+    /// R2 #4 & #11: When Views fails and one Form file lookup fails on a large non-library list, every other readable
+    /// declared Form page is still acquired authoritatively, an explicit gap is retained, and Forms/Views reuse avoids
+    /// emitting duplicate Pagination rows for the same endpoint.
+    /// </summary>
+    [Fact]
+    public async Task Mixed_readable_and_failed_non_library_declarations_retain_readable_pages_without_duplicate_receipts()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.LargeFolders.Add(RootPath);
+        factory.Client.DenyViews = true;
+        factory.Client.FormPaths = new[] { RootPath + "/BrokenForm.aspx", RootPath + "/GoodForm.aspx" };
+        factory.Client.Items.Add(ItemRow(1, RootPath + "/1_.000"));
+        factory.Client.FileDetails[RootPath + "/GoodForm.aspx"] = JsonSerializer.SerializeToElement(
+            new
+            {
+                UniqueId = Guid.Parse("bbbbbbbb-0000-0000-0000-000000000042"),
+                Name = "GoodForm.aspx",
+                ServerRelativeUrl = RootPath + "/GoodForm.aspx",
+                CustomizedPageStatus = 1,
+                Length = "64",
+                Properties = new Dictionary<string, string> { ["vti_x005f_setuppath"] = @"pages\form.aspx" },
+            });
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(provider);
+
+        rows.Where(row => row.RowType == "Page").Select(row => row.Url)
+            .Should()
+            .Contain(RootPath + "/GoodForm.aspx")
+            .And.NotContain(RootPath + "/BrokenForm.aspx");
+        counted.Locations.Should().BeGreaterThan(0);
+
+        // Forms and Views endpoints are each paginated at most once (cached between range recovery and ReadReferencesAsync).
+        rows.Count(row => row.RowType == "Pagination" &&
+                          (row.Url ?? string.Empty).Contains("/Forms?", StringComparison.Ordinal))
+            .Should()
+            .Be(1);
+        rows.Count(row => row.RowType == "Pagination" &&
+                          (row.Url ?? string.Empty).Contains("/Views?", StringComparison.Ordinal))
+            .Should()
+            .Be(1);
+    }
+
+    /// <summary>
+    /// R2 #5: Missing folder FileRef or invalid highest-ID Id in range results never produces false completeness.
+    /// </summary>
+    [Fact]
+    public async Task Missing_range_folder_locator_and_invalid_highest_id_retain_explicit_gaps()
+    {
+        // Case A: range returns a folder with missing FileRef.
+        using FolderFactory missingFolderUrl = new FolderFactory();
+        missingFolderUrl.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        missingFolderUrl.Client.LargeFolders.Add(RootPath);
+        missingFolderUrl.Client.Items.Add(JsonSerializer.SerializeToElement(new
+        {
+            Id = 1,
+            FileRef = (string)null,
+            FileDirRef = RootPath,
+            FileLeafRef = "broken-folder",
+            FSObjType = 1,
+            UniqueId = Guid.Parse("cccccccc-0000-0000-0000-000000000001"),
+            ContentTypeId = "0x0120",
+        }));
+        using SharePointLiveAspxDiscoveryProvider folderProvider = Provider(missingFolderUrl);
+        var (folderRows, _, folderCounted) = await RunDiscoveryEngineAsync(folderProvider);
+        BuildTestSummary(folderRows).DiscoveryStatus.Should().Be("Unknown");
+        folderCounted.Locations.Should().BeGreaterThan(0);
+        folderRows.Should().Contain(row => row.RowType == "Gap" &&
+                                           (row.ErrorCodes ?? string.Empty).Contains("folder_url_missing", StringComparison.Ordinal));
+
+        // Case B: highest-ID request returns a nonempty item with invalid/null Id.
+        using FolderFactory invalidHighest = new FolderFactory();
+        invalidHighest.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        invalidHighest.Client.LargeFolders.Add(RootPath);
+        invalidHighest.Client.Items.Add(JsonSerializer.SerializeToElement(new
+        {
+            Id = (int?)null,
+            FileRef = RootPath + "/hidden.aspx",
+            FileDirRef = RootPath,
+            FileLeafRef = "hidden.aspx",
+            FSObjType = 0,
+            UniqueId = Guid.Parse("cccccccc-0000-0000-0000-000000000002"),
+            ContentTypeId = "0x0101",
+        }));
+        using SharePointLiveAspxDiscoveryProvider highestProvider = Provider(invalidHighest);
+        var (highestRows, _, highestCounted) = await RunDiscoveryEngineAsync(highestProvider);
+        BuildTestSummary(highestRows).DiscoveryStatus.Should().Be("Unknown");
+        highestCounted.Locations.Should().BeGreaterThan(0);
+        highestRows.Should().Contain(row => row.RowType == "Gap" &&
+                                            (row.ErrorCodes ?? string.Empty).Contains("item_ranges_invalid_highest_id", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// R2 #8: A missing File.UniqueId inside a nested child folder served directly from the range cache emits one
+    /// bound gap and counts as exactly 1 incomplete location in both Summary and report warning.
+    /// </summary>
+    [Fact]
+    public async Task Nested_range_child_folder_missing_file_identity_counts_as_one_location()
+    {
+        using FolderFactory factory = new FolderFactory();
+        factory.Client.Lists = new[] { ListRow(RootPath, 1, 101) };
+        factory.Client.LargeFolders.Add(RootPath);
+        factory.Client.Items.Add(ItemRow(1, RootPath + "/sub", folder: true));
+        factory.Client.Items.Add(JsonSerializer.SerializeToElement(new
+        {
+            Id = 2,
+            FileRef = RootPath + "/sub/bad.aspx",
+            FileDirRef = RootPath + "/sub",
+            FileLeafRef = "bad.aspx",
+            FSObjType = 0,
+            UniqueId = string.Empty,
+            ContentTypeId = "0x0101",
+            File = new { CustomizedPageStatus = 0, Length = "10" },
+        }));
+        using SharePointLiveAspxDiscoveryProvider provider = Provider(factory);
+
+        var (rows, _, counted) = await RunDiscoveryEngineAsync(provider);
+
+        DiscoveryEvidence summary = BuildTestSummary(rows);
+        summary.DiscoveryStatus.Should().Be("Unknown");
+        counted.Locations.Should().Be(1);
+        using JsonDocument doc = JsonDocument.Parse(summary.EvidenceJson);
+        doc.RootElement.GetProperty("incompleteScopeCount").GetInt32().Should().Be(1);
+    }
+
     /// <summary>Builds a Summary row from RunDiscoveryEngineAsync rows with a SiteSelection root scope.</summary>
     private static DiscoveryEvidence BuildTestSummary(IReadOnlyList<ClassicPageDiscovery> rows)
     {
