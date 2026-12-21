@@ -927,6 +927,7 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         internal string ReferencePath { get; set; }
         internal string WelcomePage { get; set; }
         internal bool DenyExpandedLists { get; set; }
+        internal bool DenyLists { get; set; }
         internal bool DenyExpandedFiles { get; set; }
         internal bool DenyReferences { get; set; }
         internal bool ThrowWelcome { get; set; }
@@ -957,7 +958,8 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             bool secondPage = requestUri.Query.Contains("$skiptoken=second", StringComparison.Ordinal);
             if (path.EndsWith("/lists", StringComparison.Ordinal))
             {
-                if (DenyExpandedLists && requestUri.Query.Contains("ContentTypes", StringComparison.Ordinal))
+                if (DenyLists ||
+                    DenyExpandedLists && requestUri.Query.Contains("ContentTypes", StringComparison.Ordinal))
                     outcome = DiscoveryTerminalOutcome.Denied;
                 else
                     items = Lists;

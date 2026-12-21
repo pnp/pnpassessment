@@ -26,6 +26,14 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
 
     private const string FilesExpand = "ListItemAllFields,Properties";
 
+    // A folder outside any list (the root folder of a web, a content type folder under _cts, any folder no list owns)
+    // holds files without a list item. SharePoint refuses the list item expand on such a folder for the whole page,
+    // so its first listing asks for the file and its property bag only and keeps the setup path.
+    private const string OutsideListFilesSelect =
+        "UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,Length,Properties";
+
+    private const string OutsideListFilesExpand = "Properties";
+
     // REST encodes the '_' of a property bag name as '_x005f_', so vti_setuppath arrives under this name.
     private const string RestSetupPathProperty = "vti_x005f_setuppath";
     private const string FoldersSelect = "UniqueId,Name,ServerRelativeUrl";
@@ -51,6 +59,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
     private readonly Dictionary<string, string> observedFolderIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, RawDiscoveryRecord> targetedFiles = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> welcomePageByWeb = new(StringComparer.OrdinalIgnoreCase);
+
+    // Set once the lists of the web were read completely: only then does a folder that matches no list root belong to
+    // no list. Until then a library folder can look ownerless, and its files keep the list item expand.
+    private bool listRootsComplete;
     private bool disposed;
 
     /// <summary>Binds one authorized Web, shared list snapshot and provider-local physical-folder caches.</summary>
@@ -257,6 +269,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             }
         }
 
+        listRootsComplete = IsComplete(listOutcome);
         List<LiveScope> containers = new List<LiveScope>
         {
             Add(
@@ -384,6 +397,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                         WithMetadata(parent.Metadata, ("folderUniqueId", string.Empty)))));
         }
 
+        // SharePoint refuses the forms request of the User Information List on every site collection: the rule
+        // excludes that scope before any request, and the scope is recorded as excluded by policy.
+        AspxSurfaceDispositionRule formsExclusion =
+            AspxSystemListFormsPolicy.Create(parent.Metadata, parent.FolderUrl, options.PlatformBuildRef);
         children.Add(
             Add(
                 new LiveScope(
@@ -397,7 +414,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     parent.ListId,
                     parent.BaseType,
                     parent.FolderUrl,
-                    parent.Metadata)));
+                    parent.Metadata) { Exclusion = formsExclusion }));
         children.Add(
             Add(
                 new LiveScope(
@@ -519,11 +536,21 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             yield break;
         }
 
+        bool outsideAnyList = scope.ListId == null && listRootsComplete;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             const string physicalSelect = "UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,Length";
-            string select = attempt == 0 ? FilesSelect : physicalSelect;
-            Uri endpoint = FolderEndpoint(scope, "Files", select, attempt == 0 ? FilesExpand : null);
+            string select = attempt != 0
+                ? physicalSelect
+                : outsideAnyList
+                    ? OutsideListFilesSelect
+                    : FilesSelect;
+            string expand = attempt != 0
+                ? null
+                : outsideAnyList
+                    ? OutsideListFilesExpand
+                    : FilesExpand;
+            Uri endpoint = FolderEndpoint(scope, "Files", select, expand);
             string adapter = attempt != 0
                 ? "PhysicalFolderFilesAuthorityFallback"
                 : scope.Role == "physical-forms"
@@ -671,12 +698,24 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         bool isForm,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        if (isForm && scope.Exclusion != null)
+        {
+            // The scope is registered as excluded by policy, so the discovery engine does not read it; a caller that
+            // reads it anyway gets the exclusion, never the request.
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return new RawDiscoveryBatch(
+                0,
+                DiscoveryHash.Of("policy-excluded", scope.ScopeKey),
+                DiscoveryHash.Of(scope.Exclusion.RuleId, scope.Exclusion.RuleVersion, scope.Exclusion.RuleHash),
+                Array.Empty<RawDiscoveryRecord>(),
+                IsTerminal: true,
+                DiscoveryTerminalOutcome.PolicyExcluded);
+            yield break;
+        }
+
         string select = isForm ? FormsSelect : ViewsSelect;
         string name = isForm ? "Forms" : "Views";
         Uri endpoint = Endpoint(scope.WebUrl, $"_api/web/lists(guid'{scope.ListId:D}')/{name}?$select={select}");
-        AspxSurfaceDispositionRule dispositionRule = isForm
-            ? AspxSystemListFormsPolicy.Create(scope.Metadata, scope.FolderUrl, options.PlatformBuildRef)
-            : null;
         LiveCollectionResult result = await ReadCollectionAsync(
                 scope.ScopeKey,
                 scope.ParentScopeKey,
@@ -688,28 +727,8 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     ? AspxSurfaceApplicability.Applicable
                     : AspxSurfaceApplicability.SystemOrVirtualOnly,
                 isForm ? "AllListFormsAuthority" : "AllListViewsAuthority",
-                cancellationToken,
-                dispositionRule)
+                cancellationToken)
             .ConfigureAwait(false);
-        if (result.AppliedDispositionRule != null)
-        {
-            List<string> evidence = new List<string>(result.AppliedDispositionRule.EvidenceRefs)
-            {
-                EvidenceRef(endpoint, result.Pages.FirstOrDefault()?.Page, select),
-            };
-            ReferenceCollector.AddReference(
-                Candidate(
-                    AspxReferenceSourceKinds.ListForm,
-                    (scope.ListId?.ToString("D") ?? scope.ScopeKey) + ":forms-authority",
-                    "SharePoint REST List.Forms system-list disposition",
-                    scope.FolderUrl?.TrimEnd('/') + "/Forms",
-                    AspxReferenceDispositions.ReferenceUnavailable,
-                    result.AppliedDispositionRule.ReasonCode,
-                    null,
-                    "system-or-virtual-unknown",
-                    evidence.ToArray()));
-        }
-
         foreach (LivePage page in result.Pages)
         {
             foreach (JsonElement item in page.Page.Items)
@@ -1898,7 +1917,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                 child.SourceKind,
                 child.Locator,
                 child.PermissionContext,
-                Required: true))
+                Required: child.Exclusion == null))
             .ToArray();
         return new(
             AspxDiscoveryHierarchy.ChildKindFor(parent.Kind),
@@ -1910,7 +1929,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             gapCode == null ? null : $"Live acquisition retained '{parent.ScopeKey}' and failed closed: {gapCode}.");
     }
 
-    /// <summary>Detaches a registered live scope without acquiring another object.</summary>
+    /// <summary>
+    /// Detaches a registered live scope without acquiring another object. A scope excluded by a rule is not required
+    /// and names the rule, so the engine records it as excluded by policy instead of reading it.
+    /// </summary>
     private static DiscoveryScopeRegistration Registration(LiveScope scope) =>
         new(
             scope.ScopeKey,
@@ -1919,11 +1941,21 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
             scope.SourceKind,
             scope.Locator,
             scope.PermissionContext,
-            Required: true,
-            Metadata: WithMetadata(
-                scope.Metadata,
-                ("listId", scope.ListId?.ToString("D") ?? string.Empty),
-                ("role", scope.Role)));
+            Required: scope.Exclusion == null,
+            ExclusionRuleId: scope.Exclusion?.RuleId,
+            ExclusionRuleVersion: scope.Exclusion?.RuleVersion,
+            ExclusionRuleHash: scope.Exclusion?.RuleHash,
+            ExclusionApprovalRef: scope.Exclusion?.ReviewRef,
+            Metadata: scope.Exclusion == null
+                ? WithMetadata(
+                    scope.Metadata,
+                    ("listId", scope.ListId?.ToString("D") ?? string.Empty),
+                    ("role", scope.Role))
+                : WithMetadata(
+                    scope.Metadata,
+                    ("listId", scope.ListId?.ToString("D") ?? string.Empty),
+                    ("role", scope.Role),
+                    ("exclusionReasonCode", scope.Exclusion.ReasonCode)));
 
     private LiveScope Add(LiveScope scope)
     {
@@ -2146,6 +2178,9 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         IReadOnlyDictionary<string, string> Metadata)
     {
         internal string PermissionContext => "live:" + Role;
+
+        /// <summary>The rule that excludes this scope before any request, or null when the scope is read.</summary>
+        internal AspxSurfaceDispositionRule Exclusion { get; init; }
     }
 
     private sealed record LivePage(

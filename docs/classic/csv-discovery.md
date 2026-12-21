@@ -38,9 +38,16 @@ Each request given up this way counts as an incomplete read in the Issues column
 The count holds the `Scope` and `Gap` rows with a `DiscoveryStatus` other than `Complete`, `Empty` or `PolicyExcluded`, with two kinds of rows left out because no file is missing behind them:
 
 - A file listing that failed while the second, reduced listing of the same folder finished. The second listing is the `Surface` row with `ObservationMethod` `PhysicalFolderFilesAuthorityFallback` and the same `ParentScopeKey`. It returns every file of the folder.
-- A request that SharePoint refuses on every site collection, such as the forms of the User Information List, together with the scope that failed only because of it. The `EvidenceJson` of such a row names the rule in `applicabilityRuleId`.
+- A request that SharePoint refuses on every site collection, together with the scope that failed only because of it. The `EvidenceJson` of such a row names the rule in `applicabilityRuleId`. Assessments collected by version 1.17.1 or earlier hold such rows for the forms of the User Information List.
 
 `incompleteScopeCount` in the Summary evidence and the Summary verdict count those rows as well, so a `Summary` row can read `Incomplete` while the `report` command prints no warning.
+
+## Requests not sent
+
+Some requests are known in advance to fail or to lose data, so discovery does not send them or sends a narrower one:
+
+- The forms of the User Information List (list template 112, root folder `_catalogs/users`) are not requested, because SharePoint refuses that request on every site collection. Their scope is one `Scope` row with `DiscoveryStatus` `PolicyExcluded`, and its `EvidenceJson` names the rule: `exclusionRuleId` `sharepoint-user-information-list-forms`, `exclusionRuleVersion` `v2` and `exclusionReasonCode` `user_information_list_forms_not_requested`. Nothing is missing behind this row; the files of the list's `Forms` folder are still listed.
+- The files of a folder that belongs to no list, such as the root folder of a web or a content type folder under `_cts`, have no list item. Their first listing asks for each file and its property bag, without the list item, so `SetupPath` is kept. This applies only when the lists of the web were read completely; otherwise the folder is listed as a library folder.
 
 ## Columns
 

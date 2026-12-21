@@ -244,7 +244,10 @@ internal sealed class AssessmentWebDiscovery
         return DiscoveryTerminalOutcome.Truncated;
     }
 
-    /// <summary>Projects a registered discovery scope without inventing file or child identities.</summary>
+    /// <summary>
+    /// Projects a registered discovery scope without inventing file or child identities. A scope a rule excludes is
+    /// written once as PolicyExcluded, with the rule in its evidence.
+    /// </summary>
     private DiscoveryEvidence Scope(DiscoveryScopeRegistration scope) =>
         new()
         {
@@ -266,7 +269,20 @@ internal sealed class AssessmentWebDiscovery
             WebId = MetadataGuid(scope, "webId"),
             ListId = MetadataGuid(scope, "listId"),
             FolderUniqueId = MetadataGuid(scope, "folderUniqueId"),
+            EvidenceJson = scope.Required ? null : ExclusionEvidence(scope),
         };
+
+    /// <summary>Names the rule that excluded a scope: its id, version, hash, review reference and reason.</summary>
+    private static string ExclusionEvidence(DiscoveryScopeRegistration scope) =>
+        EvidenceJson(
+            new
+            {
+                exclusionRuleId = scope.ExclusionRuleId,
+                exclusionRuleVersion = scope.ExclusionRuleVersion,
+                exclusionRuleHash = scope.ExclusionRuleHash,
+                exclusionApprovalRef = scope.ExclusionApprovalRef,
+                exclusionReasonCode = scope.Metadata?.GetValueOrDefault("exclusionReasonCode"),
+            });
 
     /// <summary>Projects discovered native identity and customization evidence without resolving an item into a file.</summary>
     internal static DiscoveryEvidence Page(

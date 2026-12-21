@@ -12,7 +12,11 @@ internal sealed record AspxSurfaceDispositionRule(
     string ClassificationEffect,
     IReadOnlyList<string> EvidenceRefs)
 {
-    internal bool Applies(SharePointRestPage page) => page != null &&
+    /// <summary>
+    /// Checks whether a response is the one the rule expects. A rule with no trigger status applies before any request
+    /// and never matches a response.
+    /// </summary>
+    internal bool Applies(SharePointRestPage page) => page != null && TriggerStatusCode > 0 &&
         (int)page.StatusCode == TriggerStatusCode &&
         (string.IsNullOrWhiteSpace(TriggerErrorCode) ||
             string.Equals(page.ErrorCode, TriggerErrorCode, StringComparison.Ordinal));
