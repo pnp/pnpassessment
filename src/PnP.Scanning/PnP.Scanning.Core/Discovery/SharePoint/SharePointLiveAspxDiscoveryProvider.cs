@@ -1307,11 +1307,15 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         }
 
         string key = FolderIdentity(scope);
+        // The root folder of a web is named by the path of the web's address, which escapes a space (%20) and a letter
+        // outside ASCII (%C3%A9). SharePoint takes a folder by its decoded path and answers that path, so the lookup
+        // sends the decoded path and compares the answer with it.
+        string path = scope.Role == "web-root-folder" ? DecodedPath(scope.FolderUrl) : scope.FolderUrl;
         if (!modeledFolders.TryGetValue(key, out SharePointModeledFolderResult result))
         {
             ISharePointAspxRestClient client =
                 await clientFactory.GetAsync(scope.WebUrl, cancellationToken).ConfigureAwait(false);
-            result = await client.ReadFolderAsync(scope.FolderUrl, cancellationToken).ConfigureAwait(false);
+            result = await client.ReadFolderAsync(path, cancellationToken).ConfigureAwait(false);
             modeledFolders[key] = result with
             {
                 Files = Array.Empty<SharePointModeledFile>(), Folders = Array.Empty<SharePointModeledFolder>(),
@@ -1320,7 +1324,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
 
         bool known = Guid.TryParse(result.FolderUniqueId, out Guid identity) && identity != Guid.Empty && string.Equals(
             NormalizeServerRelativePath(result.FolderServerRelativeUrl)?.TrimEnd('/'),
-            NormalizeServerRelativePath(scope.FolderUrl)?.TrimEnd('/'),
+            NormalizeServerRelativePath(path)?.TrimEnd('/'),
             StringComparison.OrdinalIgnoreCase);
         if (known)
         {
@@ -2149,6 +2153,10 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
 
     private static string NormalizeServerRelativePath(string value) =>
         string.IsNullOrWhiteSpace(value) ? null : "/" + value.Replace('\\', '/').Trim().TrimStart('/');
+
+    /// <summary>Decodes the escapes of a path taken from an address (%20, %C3%A9) into the path SharePoint names.</summary>
+    private static string DecodedPath(string value) =>
+        string.IsNullOrEmpty(value) ? value : Uri.UnescapeDataString(value);
 
     /// <summary>Combines terminal outcomes without upgrading retained denial, failure or unknown coverage.</summary>
     private static DiscoveryTerminalOutcome MergeOutcome(

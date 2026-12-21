@@ -951,6 +951,11 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
         internal bool CompleteModeledFolder { get; set; }
         internal int ModeledFolderReads { get; private set; }
 
+        /// <summary>The path a folder read answers for the path it was sent; SharePoint answers the decoded path.</summary>
+        internal Func<string, string> AnsweredFolderPath { get; set; } = path => path;
+
+        internal List<string> FolderReadPaths { get; } = new();
+
         /// <summary>Applies Files top/offset controls independently of Folders continuations while retaining denial, truncation and cancellation fixtures.</summary>
         public Task<SharePointRestPage> GetPageAsync(Uri requestUri, CancellationToken cancellationToken = default)
         {
@@ -1088,11 +1093,12 @@ public sealed partial class SharePointLiveAspxDiscoveryProviderTests
             CancellationToken cancellationToken = default)
         {
             ModeledFolderReads++;
+            FolderReadPaths.Add(serverRelativeUrl);
             return Task.FromResult(
                 new SharePointModeledFolderResult(
                     CompleteModeledFolder ? DiscoveryTerminalOutcome.Complete : DiscoveryTerminalOutcome.Unknown,
                     "ffffffff-ffff-ffff-ffff-ffffffffffff",
-                    serverRelativeUrl,
+                    AnsweredFolderPath(serverRelativeUrl),
                     Array.Empty<SharePointModeledFolder>(),
                     ModeledFiles,
                     "fixture",
