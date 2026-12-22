@@ -213,6 +213,7 @@ internal sealed partial class PipelineStore
         bool force)
     {
         if (writeContextFactory != null) return;
+        bool passiveSucceeded = false;
         try
         {
             gate.WritesSinceWalCheck++;
@@ -245,6 +246,7 @@ internal sealed partial class PipelineStore
             Interlocked.Increment(ref passiveCheckpointAttempts);
             (int passiveBusy, int passiveLogFrames, int passiveCheckpointed) =
                 await ExecuteWalCheckpointAsync(db, "PASSIVE", busyTimeoutMs: null, CancellationToken.None);
+            passiveSucceeded = true;
             gate.CheckpointFailed = false;
             bool passiveIncomplete = passiveBusy != 0 || (passiveLogFrames > 0 && passiveCheckpointed < passiveLogFrames);
             walBytes = TryGetFileLength(walPath);
@@ -305,7 +307,7 @@ internal sealed partial class PipelineStore
         {
             DateTime now = DateTime.UtcNow;
             gate.NextCheckpointAttemptAfterUtc = now + walBusyBackoff;
-            gate.CheckpointFailed = true;
+            gate.CheckpointFailed = !passiveSucceeded;
             gate.PhysicalTruncateFailed = true;
             if (now - gate.LastWalWarningUtc >= WalWarningCooldown)
             {

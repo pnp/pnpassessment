@@ -838,4 +838,108 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
+
+    /// <summary>
+    /// Round 8 Issue 1: When PASSIVE succeeds but TRUNCATE throws (e.g. SQLITE_IOERR_TRUNCATE), PipelineStore keeps
+    /// periodic PASSIVE probes running across write intervals while suppressing repeated TRUNCATE retries during cooldown.
+    /// </summary>
+    [Fact]
+    public async Task Failing_truncate_checkpoint_keeps_periodic_passive_probes_while_suppressing_truncate_retries()
+    {
+        string root = Path.Combine(StoreCase.TestRoot, "wal-truncate-fail-cooldown", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            PipelineStore store = new(
+                root,
+                walCheckpointThresholdBytes: 256 * 1024,
+                walCheckpointIntervalWrites: 4,
+                walBusyBackoff: TimeSpan.FromSeconds(5));
+            Guid assessment = Guid.NewGuid();
+            Guid snapshot = Guid.NewGuid();
+            Guid run = Guid.NewGuid();
+            await store.CreateCollectionAsync(
+                new PnP.Scanning.Core.Storage.Scan
+                {
+                    ScanId = assessment,
+                    CLIMode = "Pipeline:" + FixedSource.ModuleKey,
+                    Status = PnP.Scanning.Core.Storage.ScanStatus.Queued,
+                    StartDate = DateTime.UtcNow,
+                },
+                new SourceSnapshotRow
+                {
+                    SnapshotId = snapshot,
+                    AssessmentId = assessment,
+                    ModuleKey = FixedSource.ModuleKey,
+                    InputVersion = FixedSource.InputVersion,
+                    ScopeJson = VersionedJson.From(new { scope = "truncate-fail" }).Json,
+                    CreatedAtUtc = DateTime.UtcNow,
+                },
+                new PhaseRunRow
+                {
+                    RunId = run,
+                    AssessmentId = assessment,
+                    SnapshotId = snapshot,
+                    ModuleKey = FixedSource.ModuleKey,
+                    InputVersion = FixedSource.InputVersion,
+                    Kind = PhaseKind.Collection,
+                    CurrentPhase = PhaseKind.Collection,
+                    Status = PnP.Scanning.Core.Storage.ScanStatus.Queued,
+                    ParametersJson = new PnP.Scanning.Core.Pipeline.Orchestration.PipelineRunSettings(
+                        1,
+                        VersionedJson.Empty.Json,
+                        VersionedJson.Empty.Json).Serialize(),
+                    CreatedAtUtc = DateTime.UtcNow,
+                },
+                null,
+                CancellationToken.None);
+            await store.SetRunningAsync(assessment, run, run, CancellationToken.None);
+            ICollectionJournal journal = store.CollectionJournal(assessment, snapshot, run);
+            string dbPath = store.DatabasePath(assessment);
+            byte[] payload = Encoding.UTF8.GetBytes(new string('T', 128 * 1024));
+
+            // Keep a non-transacting connection open so WAL persists while PASSIVE flushes and TRUNCATE throws.
+            using SqliteConnection keepWalAlive = new(
+                new SqliteConnectionStringBuilder
+                {
+                    DataSource = dbPath,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Pooling = false,
+                }.ToString());
+            await keepWalAlive.OpenAsync();
+            using (SqliteCommand probe = keepWalAlive.CreateCommand())
+            {
+                probe.CommandText = "SELECT COUNT(*) FROM PhaseRuns;";
+                _ = await probe.ExecuteScalarAsync();
+            }
+
+            store.BeforeWalCheckpointForTesting = mode =>
+            {
+                if (mode == "TRUNCATE") throw new IOException("Simulated SQLITE_IOERR_TRUNCATE.");
+            };
+
+            // Commit 20 observations (5 intervals, pushing WAL above threshold) well within the 5s cooldown.
+            for (int i = 0; i < 20; i++)
+            {
+                CollectedObservation obs = new(
+                    Guid.NewGuid(),
+                    $"FileEnrichment:truncfail|item-{i}",
+                    null,
+                    AcquisitionStatus.Complete,
+                    VersionedJson.From(new { kind = "FileEnrichment", i }),
+                    payload,
+                    null);
+                await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
+            }
+
+            output.WriteLine($"[TRUNCATE failure] PassiveAttempts={store.PassiveCheckpointAttemptsForTesting} | TruncateAttempts={store.TruncateCheckpointAttemptsForTesting}");
+            // PASSIVE must keep running periodically across write intervals while TRUNCATE stays suppressed at 1.
+            Assert.True(store.PassiveCheckpointAttemptsForTesting >= 3, $"Expected periodic PASSIVE probes to continue (was {store.PassiveCheckpointAttemptsForTesting}).");
+            Assert.Equal(1, store.TruncateCheckpointAttemptsForTesting);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
 }
