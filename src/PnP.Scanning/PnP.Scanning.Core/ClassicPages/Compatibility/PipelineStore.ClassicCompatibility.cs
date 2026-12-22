@@ -417,19 +417,20 @@ internal sealed partial class PipelineStore
 
             Lazy<string?> uniqueAuthority = new(() => TryResolveUniqueAuditAuthority(scope.SiteCollectionUrls));
             int skippedLocators = 0;
-            List<string> skippedSamples = new(3);
+            Dictionary<string, int> skippedByReason = new(StringComparer.Ordinal);
+            List<string> skippedFingerprints = new(3);
 
-            void RecordSkippedLocator(string? raw, string reason)
+            void RecordSkippedLocator(string? raw, string reasonCode)
             {
                 skippedLocators++;
-                if (skippedSamples.Count < 3)
+                skippedByReason[reasonCode] = skippedByReason.GetValueOrDefault(reasonCode) + 1;
+                if (skippedFingerprints.Count < 3)
                 {
-                    string display = string.IsNullOrWhiteSpace(raw)
-                        ? "(empty)"
-                        : raw.Length > 200
-                            ? raw[..200] + "..."
-                            : raw;
-                    skippedSamples.Add($"{display} ({reason})");
+                    string hash = string.IsNullOrEmpty(raw)
+                        ? "empty"
+                        : Convert.ToHexString(
+                            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw)))[..12];
+                    skippedFingerprints.Add($"{reasonCode}:{hash}");
                 }
             }
 
@@ -443,15 +444,9 @@ internal sealed partial class PipelineStore
                     new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
                 foreach (ClassicAuditPageStats stat in chunkStats)
                 {
-                    if (!TryAuditCompatibilityLocator(stat.PageUrl, uniqueAuthority, out string? locator, out string? error))
+                    if (!TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? locator, out string? errorCode))
                     {
-                        RecordSkippedLocator(stat.PageUrl, error!);
-                        continue;
-                    }
-
-                    if (!TryAuditServerRelativeLocator(locator, out _))
-                    {
-                        RecordSkippedLocator(stat.PageUrl, "not a verified HTTPS locator");
+                        RecordSkippedLocator(stat.PageUrl, errorCode!);
                         continue;
                     }
 
@@ -514,7 +509,7 @@ internal sealed partial class PipelineStore
                         string displayLocator = reader.GetString(2);
                         if (!TryAuditServerRelativeLocator(displayLocator, out string? pageRelativeUrl))
                         {
-                            RecordSkippedLocator(displayLocator, "not a verified HTTPS locator");
+                            RecordSkippedLocator(displayLocator, "invalid_https_locator");
                             continue;
                         }
 
@@ -555,7 +550,7 @@ internal sealed partial class PipelineStore
                 {
                     if (!TryAuditServerRelativeLocator(site, out string? siteRelativeUrl))
                     {
-                        RecordSkippedLocator(site, "site URL is not a verified HTTPS locator");
+                        RecordSkippedLocator(site, "invalid_site_url");
                         continue;
                     }
 
@@ -587,11 +582,15 @@ internal sealed partial class PipelineStore
 
             if (skippedLocators > 0)
             {
+                string reasons = string.Join(
+                    ", ",
+                    skippedByReason.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"));
                 Serilog.Log.Warning(
-                    "[Audit] skipped {SkippedCount} malformed or unattributable audit locator(s) during usage materialization for assessment {ScanId}: {Samples}",
+                    "[Audit] skipped {SkippedCount} malformed or unattributable audit locator(s) during usage materialization for assessment {ScanId} ({Reasons}; fingerprints={Fingerprints})",
                     skippedLocators,
                     assessment,
-                    string.Join("; ", skippedSamples));
+                    reasons,
+                    string.Join(",", skippedFingerprints));
             }
         }
         finally
@@ -617,13 +616,19 @@ internal sealed partial class PipelineStore
     {
         Dictionary<string, string> lookup = new(StringComparer.OrdinalIgnoreCase);
         foreach (string site in siteCollectionUrls)
-            lookup[site.TrimEnd('/')] = site;
+        {
+            string key = TryCanonicalizeAuditLocator(site, out string? canonical) ? canonical! : site;
+            lookup[key.TrimEnd('/')] = site;
+        }
+
         return lookup;
     }
 
     /// <summary>Resolves the longest matching site-collection prefix in O(path-depth) instead of scanning all sites.</summary>
     internal static string? ResolveOwnerSite(string locator, Dictionary<string, string> siteLookup)
     {
+        if (TryCanonicalizeAuditLocator(locator, out string? canonical))
+            locator = canonical!;
         int end = locator.IndexOfAny(['?', '#']);
         ReadOnlySpan<char> path = end < 0 ? locator.AsSpan() : locator.AsSpan(0, end);
         int authorityEnd = path.IndexOf("://", StringComparison.Ordinal);
@@ -715,7 +720,7 @@ internal sealed partial class PipelineStore
         return relative!;
     }
 
-    private static string? TryResolveUniqueAuditAuthority(string[] sites)
+    internal static string? TryResolveUniqueAuditAuthority(string[] sites)
     {
         string? authority = null;
         foreach (string site in sites)
@@ -733,48 +738,86 @@ internal sealed partial class PipelineStore
         return authority;
     }
 
-    private static bool TryAuditCompatibilityLocator(
+    /// <summary>
+    /// Resolves and canonicalizes an audit locator (attributing server-relative paths only when the assessment has a
+    /// unique declared HTTPS authority, stripping explicit default :443 ports, rejecting dot-segment path traversal,
+    /// and preserving original opaque query/fragment bytes). Shared by SQLite materialization and CSV export.
+    /// </summary>
+    internal static bool TryNormalizeAuditLocator(
+        string? locator,
+        string? uniqueAuthority,
+        out string? canonical,
+        out string? errorCode) =>
+        TryNormalizeAuditLocator(locator, new Lazy<string?>(() => uniqueAuthority), out canonical, out errorCode);
+
+    private static bool TryNormalizeAuditLocator(
         string? locator,
         Lazy<string?> uniqueAuthority,
-        out string? resolved,
-        out string? error)
+        out string? canonical,
+        out string? errorCode)
     {
-        resolved = null;
-        error = null;
+        canonical = null;
+        errorCode = null;
         if (string.IsNullOrWhiteSpace(locator))
         {
-            error = "empty locator";
+            errorCode = "empty_locator";
             return false;
         }
 
-        if (!locator.StartsWith('/'))
+        string candidate;
+        if (locator.StartsWith('/'))
         {
-            resolved = locator;
-            return true;
+            if (locator.StartsWith("//", StringComparison.Ordinal))
+            {
+                errorCode = "scheme_relative_locator";
+                return false;
+            }
+
+            string? authority = uniqueAuthority.Value;
+            if (authority == null)
+            {
+                errorCode = "ambiguous_server_relative_authority";
+                return false;
+            }
+
+            candidate = authority + locator;
+        }
+        else
+        {
+            candidate = locator;
         }
 
-        if (locator.StartsWith("//", StringComparison.Ordinal))
+        if (!TryCanonicalizeAuditLocator(candidate, out canonical))
         {
-            error = "scheme-relative locator has no verified owner";
+            errorCode = "invalid_https_locator";
             return false;
         }
 
-        string? authority = uniqueAuthority.Value;
-        if (authority == null)
-        {
-            error = "server-relative locator has no unique declared HTTPS authority";
-            return false;
-        }
-
-        resolved = authority + locator;
         return true;
     }
 
-    internal static bool TryAuditServerRelativeLocator(string? locator, out string? relative)
+    /// <summary>
+    /// Validates an absolute HTTPS locator (default port, no userinfo, no dot-segment traversal) and returns its
+    /// authority-canonicalized form (explicit :443 removed) while preserving exact path encoding, query and fragment.
+    /// </summary>
+    internal static bool TryCanonicalizeAuditLocator(string? locator, out string? canonical)
+    {
+        canonical = null;
+        if (!TryAuditServerRelativeLocator(locator, out string? relative, out Uri? uri))
+            return false;
+        canonical = uri!.GetLeftPart(UriPartial.Authority) + relative;
+        return true;
+    }
+
+    internal static bool TryAuditServerRelativeLocator(string? locator, out string? relative) =>
+        TryAuditServerRelativeLocator(locator, out relative, out _);
+
+    private static bool TryAuditServerRelativeLocator(string? locator, out string? relative, out Uri? uri)
     {
         relative = null;
+        uri = null;
         if (string.IsNullOrWhiteSpace(locator) ||
-            !Uri.TryCreate(locator, UriKind.Absolute, out Uri? uri) ||
+            !Uri.TryCreate(locator, UriKind.Absolute, out uri) ||
             uri.Scheme != "https" ||
             !uri.IsDefaultPort ||
             !string.IsNullOrEmpty(uri.UserInfo))
@@ -787,7 +830,13 @@ internal sealed partial class PipelineStore
             return true;
         }
 
-        relative = locator[suffix] == '/' ? locator[suffix..] : "/" + locator[suffix..];
+        string candidate = locator[suffix] == '/' ? locator[suffix..] : "/" + locator[suffix..];
+        int pathEnd = candidate.IndexOfAny(['?', '#']);
+        ReadOnlySpan<char> rawPath = pathEnd < 0 ? candidate.AsSpan() : candidate.AsSpan(0, pathEnd);
+        if (ClassicPageAuditAnalysis.HasUnsafePathSegment(rawPath))
+            return false;
+
+        relative = candidate;
         return true;
     }
 }

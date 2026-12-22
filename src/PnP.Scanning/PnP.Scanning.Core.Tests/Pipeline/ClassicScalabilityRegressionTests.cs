@@ -758,7 +758,11 @@ public sealed class ClassicScalabilityRegressionTests
         await data.Store.ReportWriter(assessmentId, analysisRunId).PublishStreamingAsync(Stream(rows), default);
 
         using ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true);
-        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildAsync(db, analysisRunId, default);
+        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildAsync(
+            db,
+            analysisRunId,
+            ["https://contoso.sharepoint.com/sites/big"],
+            default);
         string locatorKey = Core.ClassicPages.Analysis.Audit.ClassicPageAuditAnalysis.LocatorKey(pageUrl);
         AggregatedAuditUsage? usage = index.LookupAggregated(locatorKey, null);
         Assert.NotNull(usage);

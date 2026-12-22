@@ -45,6 +45,10 @@ public sealed class ClassicPageAuditPurviewTests
     [InlineData("https://contoso.sharepoint.com/sites/a/Documents/report.docx")]
     [InlineData("https://contoso.sharepoint.com/sites/a/Documents/report.docx?next=Home.aspx")]
     [InlineData("https://contoso.sharepoint.com/sites/a/SitePages/Report #1.aspx")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/../b/SitePages/Home.aspx")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/./SitePages/Home.aspx")]
+    [InlineData("/sites/a/../b/SitePages/Home.aspx")]
+    [InlineData("/sites/a/./SitePages/Home.aspx")]
     public void Parse_ignores_non_https_malformed_and_non_aspx_purview_object_ids(string objectId)
     {
         string body = JsonSerializer.Serialize(new
@@ -232,5 +236,288 @@ public sealed class ClassicPageAuditPurviewTests
             PipelineStore.ResolveOwnerSite("https://contoso.sharepoint.com/sites/eng-archive/SitePages/Home.aspx?ID=1", lookup));
         Assert.Null(
             PipelineStore.ResolveOwnerSite("https://other.sharepoint.com/sites/eng/SitePages/Home.aspx", lookup));
+        // Issue 6: Explicit default :443 authority canonicalizes to match declared https site prefix.
+        Assert.Equal(
+            "https://contoso.sharepoint.com/sites/eng",
+            PipelineStore.ResolveOwnerSite("https://contoso.sharepoint.com:443/sites/eng/SitePages/Home.aspx", lookup));
+        Assert.False(
+            PipelineStore.TryNormalizeAuditLocator(
+                "https://contoso.sharepoint.com/sites/eng/../eng-archive/SitePages/Home.aspx",
+                "https://contoso.sharepoint.com",
+                out _,
+                out _));
+    }
+
+    /// <summary>
+    /// Issue 7: Unpaired escaped UTF-16 surrogates in Purview JSON strings (which pass JsonDocument.Parse with
+    /// ValueKind.String but throw InvalidOperationException from GetString) are isolated per field/record.
+    /// </summary>
+    [Fact]
+    public void Parse_isolates_unpaired_utf16_surrogates_in_objectId_operation_and_userId()
+    {
+        const string body =
+            """
+            {
+              "value": [
+                { "operation": "ClassicPageViewed", "objectId": "https://contoso.sharepoint.com/sites/a/\ud800.aspx", "userId": "u1" },
+                { "operation": "Bad\ud800Op", "objectId": "https://contoso.sharepoint.com/sites/a/Valid.aspx", "userId": "u2" },
+                { "operation": "ClassicPageViewed", "objectId": "https://contoso.sharepoint.com/sites/a/Valid.aspx", "userId": "bad\ud800user" },
+                { "operation": "ClassicPageViewed", "objectId": "https://contoso.sharepoint.com/sites/a/Valid.aspx", "userId": "good@contoso.invalid" }
+              ]
+            }
+            """;
+
+        ClassicAuditPageStats[] stats = ClassicPageAuditAnalysis.Parse(body);
+        ClassicAuditPageStats valid = Assert.Single(stats);
+        Assert.Equal("https://contoso.sharepoint.com/sites/a/Valid.aspx", valid.PageUrl);
+        Assert.Equal(2, valid.Views);
+        Assert.Single(valid.UserHashes);
+    }
+
+    /// <summary>
+    /// Issues 1 & 6: Multi-authority CSV export (streaming EphemeralAuditIndex and non-streaming SelectPages) applies
+    /// the exact same authority-attribution and :443 canonicalization policy as SQLite materialization — never
+    /// attributing an ambiguous server-relative event to either authority while attributing valid absolute and :443
+    /// events only to their owning authority.
+    /// </summary>
+    [Fact]
+    public async Task Csv_export_and_ephemeral_index_enforce_multi_authority_and_explicit_443_canonicalization()
+    {
+        string[] multiSites =
+        [
+            "https://contoso.sharepoint.com/sites/a",
+            "https://contoso-my.sharepoint.com/sites/a",
+        ];
+        ClassicAuditPageStats[] stats =
+        [
+            new("/sites/a/SitePages/Home.aspx", 9, 0, 0, ["rel-user"]),
+            new("https://contoso.sharepoint.com:443/sites/a/SitePages/Home.aspx", 3, 1, 2, ["abs-user"]),
+            new("https://contoso.sharepoint.com/sites/a/../b/SitePages/Home.aspx", 7, 0, 0, ["dot-user"]),
+        ];
+
+        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildFromStatsAsync(
+            stats,
+            multiSites,
+            CancellationToken.None);
+
+        AggregatedAuditUsage? spoHome = index.LookupAggregated(
+            ClassicPageAuditAnalysis.LocatorKey("https://contoso.sharepoint.com/sites/a/SitePages/Home.aspx"),
+            null);
+        Assert.NotNull(spoHome);
+        Assert.Equal(3, spoHome!.Value.Views);
+        Assert.Equal(1, spoHome.Value.Creates);
+        Assert.Equal(2, spoHome.Value.Edits);
+        Assert.Equal(1, spoHome.Value.UniqueUsers);
+
+        // Identical path on the second authority must NOT receive either the ambiguous relative event or SPO's event.
+        AggregatedAuditUsage? oneDriveHome = index.LookupAggregated(
+            ClassicPageAuditAnalysis.LocatorKey("https://contoso-my.sharepoint.com/sites/a/SitePages/Home.aspx"),
+            null);
+        Assert.Null(oneDriveHome);
+
+        // Bare relative key must not be indexed when authorities are ambiguous.
+        AggregatedAuditUsage? bareRelative = index.LookupAggregated(
+            ClassicPageAuditAnalysis.LocatorKey("/sites/a/SitePages/Home.aspx"),
+            null);
+        Assert.Null(bareRelative);
+
+        // Verify dot-segment traversal was rejected and not indexed.
+        AggregatedAuditUsage? traversal = index.LookupAggregated(
+            ClassicPageAuditAnalysis.LocatorKey("https://contoso.sharepoint.com/sites/a/../b/SitePages/Home.aspx"),
+            null);
+        Assert.Null(traversal);
+
+        // Also verify non-streaming ClassicReportCsvProjection.SelectPages (UsageIndex.Create + ApplyUsageCore)
+        // produces the exact same attribution across two authorities with identical page paths.
+        Guid scanId = Guid.NewGuid();
+        Guid spoSiteId = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        Guid odSiteId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        Guid spoWebId = Guid.Parse("33333333-3333-3333-3333-333333333333");
+        Guid odWebId = Guid.Parse("44444444-4444-4444-4444-444444444444");
+        Guid spoFileId = Guid.Parse("55555555-5555-5555-5555-555555555555");
+        Guid odFileId = Guid.Parse("66666666-6666-6666-6666-666666666666");
+        string aspxEvidence = JsonSerializer.Serialize(new PnP.Scanning.Core.ClassicPages.Contracts.Page.AspxPageEvidence(
+            "Available", "hash", "Microsoft.SharePoint.WebPartPages.WebPartPage", "Declared", null, null, null,
+            false, false, false, "Complete", DateTime.UnixEpoch));
+
+        SPFile MakeFile(string siteUrl, Guid siteId, Guid webId, Guid fileId) => new()
+        {
+            ScanId = scanId,
+            SiteCollectionId = siteId,
+            WebId = webId,
+            FileUniqueId = fileId,
+            SiteUrl = siteUrl,
+            WebUrl = "/",
+            ServerRelativeUrl = "/sites/a/SitePages/Home.aspx",
+            FileName = "Home.aspx",
+            FileReadState = "Complete",
+            CoverageState = "Observed",
+            NoExecuteRaw = "0",
+            AspxEvidenceJson = aspxEvidence,
+            FirstObservedAtUtc = DateTime.UnixEpoch,
+            ObservedAtUtc = DateTime.UnixEpoch,
+        };
+
+        PnP.Scanning.Core.ClassicPages.Contracts.Page.ClassicPageRow MakePage(string siteUrl, Guid siteId, Guid webId, Guid fileId) => new()
+        {
+            ScanId = scanId,
+            Identity = PnP.Scanning.Core.ClassicPages.Contracts.Page.PageIdentity.File(siteId, fileId),
+            SiteCollectionId = siteId,
+            WebId = webId,
+            FileUniqueId = fileId,
+            SiteUrl = siteUrl,
+            WebUrl = "/",
+            PageUrl = "/sites/a/SitePages/Home.aspx",
+            PageName = "Home.aspx",
+            PageType = "WebPartPage",
+            AssessmentStatus = "Complete",
+        };
+
+        PnP.Scanning.Core.ClassicPages.Contracts.Web.WebFacts MakeWeb(string siteUrl, Guid siteId, Guid webId) => new(
+            siteUrl, "/", "STS#0", siteId, webId, DateTime.UnixEpoch, [], [],
+            null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+            null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+            null, 0, null,
+            PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+            PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete);
+
+        ClassicCollectionScope multiScope = new(
+            multiSites,
+            multiSites.Select(s => new PnP.Scanning.Core.ClassicPages.Contracts.Site.SiteCollectionScope(
+                s, [new(s, "/", "STS#0")], PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete)).ToArray(),
+            true,
+            new ClassicCollectionOptions(false, false, false, false, 14),
+            DateTime.UnixEpoch,
+            DateTime.UnixEpoch.AddDays(1),
+            []);
+        ClassicCompatibilityPayload multiPayload = new(
+            [MakePage(multiSites[0], spoSiteId, spoWebId, spoFileId), MakePage(multiSites[1], odSiteId, odWebId, odFileId)],
+            [],
+            [],
+            [MakeFile(multiSites[0], spoSiteId, spoWebId, spoFileId), MakeFile(multiSites[1], odSiteId, odWebId, odFileId)],
+            [MakeWeb(multiSites[0], spoSiteId, spoWebId), MakeWeb(multiSites[1], odSiteId, odWebId)],
+            multiScope,
+            [],
+            stats);
+        ClassicReportSource reportSource = new(
+            scanId,
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            multiPayload,
+            [new(0, multiScope.AuditWindowStart, multiScope.AuditWindowEnd, "q1", "succeeded", null)]);
+
+        ClassicPageCsvRow[] csvRows = ClassicReportCsvProjection.SelectPages(reportSource);
+        ClassicPageCsvRow spoRow = Assert.Single(csvRows, r => r.SiteUrl == multiSites[0]);
+        ClassicPageCsvRow odRow = Assert.Single(csvRows, r => r.SiteUrl == multiSites[1]);
+        Assert.Equal("ExactContentLocator", spoRow.UsageAttributionState);
+        Assert.Equal(3, spoRow.AuditViewsCount);
+        Assert.Equal(1, spoRow.AuditCreatesCount);
+        Assert.Equal(2, spoRow.AuditEditsCount);
+        Assert.Equal("CoveredFileNoEvents", odRow.UsageAttributionState);
+        Assert.Equal(0, odRow.AuditViewsCount);
+    }
+
+    /// <summary>
+    /// Issue 5: Skipped audit-locator warnings log reason counts and non-reversible SHA-256 fingerprints without
+    /// disclosing raw userinfo, credentials, query tokens, or personal-site URLs.
+    /// </summary>
+    [Fact]
+    public async Task Skipped_audit_locator_warning_redacts_userinfo_queries_and_raw_urls()
+    {
+        List<string> capturedWarnings = [];
+        Serilog.ILogger previous = Serilog.Log.Logger;
+        Serilog.Log.Logger = new Serilog.LoggerConfiguration()
+            .MinimumLevel.Warning()
+            .WriteTo.Sink(new DelegatingSink(msg => capturedWarnings.Add(msg)))
+            .CreateLogger();
+        try
+        {
+            using StoreCase data = new("audit-redacted-log");
+            ClassicContentFixture source = new()
+            {
+                AuditStatus = "succeeded",
+                AuditBody = JsonSerializer.Serialize(new
+                {
+                    value = new[]
+                    {
+                        new
+                        {
+                            operation = "ClassicPageViewed",
+                            objectId = "https://contoso.sharepoint.com:443/sites/a/SitePages/Home.aspx",
+                            userId = "u1",
+                        },
+                    },
+                }),
+            };
+            PipelineCoordinator coordinator = new(
+                data.Store,
+                ClassicPageModule.Registry(source.OpenAsync),
+                new ForbiddenOnlineEnvironment());
+            StartRequest start = ClassicContentFixture.Request().CollectionOptions;
+            start.Properties.Remove(start.Properties.First(p => p.Property == "skipusageinformation"));
+            start.Properties.Add(new PropertyRequest { Property = "skipusageinformation", Type = "System.Boolean", Value = "False" });
+            PhaseReply ticket = await coordinator.StartPipelineAsync(
+                new() { Collection = new() { Module = ClassicPageModule.Key, ParametersJson = VersionedJson.Empty.Json, CollectionOptions = start } });
+            Guid assessment = Guid.Parse(ticket.AssessmentId);
+            Assert.Equal(ScanStatus.Finished, await coordinator.WaitForCompletionAsync(assessment));
+
+            Guid analysisRunId;
+            using (ScanContext db = data.Store.CreateContext(assessment))
+            {
+                AnalysisRunRow run = await db.AnalysisRuns.SingleAsync();
+                analysisRunId = run.AnalysisRunId;
+                await db.Properties.Where(p => p.ScanId == assessment &&
+                                               (p.Name == "ClassicMaterializedRunId" || p.Name == "ClassicMaterializedReportDigest"))
+                    .ExecuteDeleteAsync();
+                db.AnalysisReportRows.Add(new AnalysisReportRowEntry
+                {
+                    AnalysisRunId = analysisRunId,
+                    Kind = ClassicCompatibility.AuditKind,
+                    RowKey = "audit:99999999",
+                    Ordinal = 99999999,
+                    PayloadJson = VersionedJson.From(new[]
+                    {
+                        new ClassicAuditPageStats(
+                            "https://secretuser:secretpass@contoso.sharepoint.com/personal/alice/Page.aspx?token=SENSITIVE_SECRET#frag",
+                            1, 0, 0, ["u1"]),
+                    }).Json,
+                });
+                await db.SaveChangesAsync();
+                AnalysisReportRowEntry[] ordered = await db.AnalysisReportRows.AsNoTracking()
+                    .Where(x => x.AnalysisRunId == analysisRunId)
+                    .OrderBy(x => x.Kind)
+                    .ThenBy(x => x.RowKey)
+                    .ToArrayAsync();
+                run.ReportDigest = AnalysisReportDigest.Compute(
+                    ordered.Select(r => new AnalysisReportRow(
+                        r.Kind, r.RowKey, r.Ordinal, new VersionedJson(r.PayloadJson))).ToArray());
+                await db.SaveChangesAsync();
+            }
+
+            await data.Store.MaterializeClassicAsync(assessment, analysisRunId, CancellationToken.None);
+
+            // Also verify explicit :443 event materialized cleanly under /sites/a/SitePages/Home.aspx.
+            using (ScanContext verify = data.Store.CreateContext(assessment, readOnly: true))
+            {
+                ClassicPageAuditUsage[] rows = await verify.ClassicPageAuditUsages.AsNoTracking().ToArrayAsync();
+                Assert.Contains(rows, r => r.PageUrl == "/sites/a/SitePages/Home.aspx" && r.AuditViewsCount == 1);
+            }
+
+            string auditWarning = Assert.Single(capturedWarnings, msg => msg.Contains("[Audit] skipped", StringComparison.Ordinal));
+            Assert.Contains("invalid_https_locator=1", auditWarning, StringComparison.Ordinal);
+            Assert.DoesNotContain("secretuser", auditWarning, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("secretpass", auditWarning, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("SENSITIVE_SECRET", auditWarning, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("personal/alice", auditWarning, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Serilog.Log.Logger = previous;
+        }
+    }
+
+    private sealed class DelegatingSink(Action<string> onEmit) : Serilog.Core.ILogEventSink
+    {
+        public void Emit(Serilog.Events.LogEvent logEvent) => onEmit(logEvent.RenderMessage());
     }
 }

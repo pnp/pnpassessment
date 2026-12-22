@@ -177,4 +177,196 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
         }
     }
+
+    /// <summary>
+    /// Issue 3: While a persistent external reader keeps PASSIVE checkpoints incomplete (checkpointed &lt; logFrames),
+    /// PipelineStore enforces the busy cooldown strictly instead of running a blocking TRUNCATE on every write interval.
+    /// </summary>
+    [Fact]
+    public async Task Sustained_external_reader_contention_respects_truncate_cooldown_across_intervals()
+    {
+        string root = Path.Combine(StoreCase.TestRoot, "wal-cooldown", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            PipelineStore store = new(
+                root,
+                walCheckpointThresholdBytes: 256 * 1024,
+                walCheckpointIntervalWrites: 4,
+                walBusyBackoff: TimeSpan.FromMinutes(5));
+            Guid assessment = Guid.NewGuid();
+            Guid snapshot = Guid.NewGuid();
+            Guid run = Guid.NewGuid();
+            await store.CreateCollectionAsync(
+                new PnP.Scanning.Core.Storage.Scan
+                {
+                    ScanId = assessment,
+                    CLIMode = "Pipeline:" + FixedSource.ModuleKey,
+                    Status = PnP.Scanning.Core.Storage.ScanStatus.Queued,
+                    StartDate = DateTime.UtcNow,
+                },
+                new SourceSnapshotRow
+                {
+                    SnapshotId = snapshot,
+                    AssessmentId = assessment,
+                    ModuleKey = FixedSource.ModuleKey,
+                    InputVersion = FixedSource.InputVersion,
+                    ScopeJson = VersionedJson.From(new { scope = "cooldown" }).Json,
+                    CreatedAtUtc = DateTime.UtcNow,
+                },
+                new PhaseRunRow
+                {
+                    RunId = run,
+                    AssessmentId = assessment,
+                    SnapshotId = snapshot,
+                    ModuleKey = FixedSource.ModuleKey,
+                    InputVersion = FixedSource.InputVersion,
+                    Kind = PhaseKind.Collection,
+                    CurrentPhase = PhaseKind.Collection,
+                    Status = PnP.Scanning.Core.Storage.ScanStatus.Queued,
+                    ParametersJson = new PnP.Scanning.Core.Pipeline.Orchestration.PipelineRunSettings(
+                        1,
+                        VersionedJson.Empty.Json,
+                        VersionedJson.Empty.Json).Serialize(),
+                    CreatedAtUtc = DateTime.UtcNow,
+                },
+                null,
+                CancellationToken.None);
+            await store.SetRunningAsync(assessment, run, run, CancellationToken.None);
+            ICollectionJournal journal = store.CollectionJournal(assessment, snapshot, run);
+            string dbPath = store.DatabasePath(assessment);
+            byte[] payload = Encoding.UTF8.GetBytes(new string('B', 96 * 1024));
+
+            using (SqliteConnection pinnedReader = new(
+                       new SqliteConnectionStringBuilder
+                       {
+                           DataSource = dbPath,
+                           Mode = SqliteOpenMode.ReadOnly,
+                           Pooling = false,
+                       }.ToString()))
+            {
+                await pinnedReader.OpenAsync();
+                using SqliteCommand begin = pinnedReader.CreateCommand();
+                begin.CommandText = "BEGIN DEFERRED; SELECT COUNT(*) FROM PhaseRuns;";
+                _ = await begin.ExecuteScalarAsync();
+
+                // 40 writes = 10 check intervals above threshold while reader stays pinned.
+                for (int i = 0; i < 40; i++)
+                {
+                    CollectedObservation obs = new(
+                        Guid.NewGuid(),
+                        $"FileEnrichment:pin|item-{i}",
+                        null,
+                        AcquisitionStatus.Complete,
+                        VersionedJson.From(new { kind = "FileEnrichment", i }),
+                        payload,
+                        null);
+                    await journal.CommitAsync(
+                        new(obs, VersionedJson.From(new { stage = "ReadingSites", i })),
+                        CancellationToken.None);
+                }
+
+                // Cooldown must suppress repeated blocking TRUNCATE calls after the initial busy/incomplete attempt.
+                Assert.Equal(1, store.TruncateCheckpointAttemptsForTesting);
+            }
+
+            // Once the external reader releases, PASSIVE + journal_size_limit (or TRUNCATE if still above threshold)
+            // reclaims the WAL immediately without repeated blocking attempts.
+            for (int i = 40; i < 48; i++)
+            {
+                CollectedObservation obs = new(
+                    Guid.NewGuid(),
+                    $"FileEnrichment:after|item-{i}",
+                    null,
+                    AcquisitionStatus.Complete,
+                    VersionedJson.From(new { kind = "FileEnrichment", i }),
+                    payload,
+                    null);
+                await journal.CommitAsync(
+                    new(obs, VersionedJson.From(new { stage = "ReadingSites", i })),
+                    CancellationToken.None);
+            }
+
+            string walPath = dbPath + "-wal";
+            long finalDb = new FileInfo(dbPath).Length;
+            long finalWal = File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
+            output.WriteLine(
+                $"[Cooldown recovery] TruncateAttempts={store.TruncateCheckpointAttemptsForTesting} | FinalDB={finalDb:N0} B | FinalWAL={finalWal:N0} B");
+            Assert.InRange(store.TruncateCheckpointAttemptsForTesting, 1, 2);
+            Assert.True(finalDb > 3 * 1024 * 1024, $"Expected assessment.db to absorb WAL frames after reader released (finalDb={finalDb:N0}).");
+            Assert.True(finalWal < 1024 * 1024, $"Expected WAL reclaimed below 1 MB after pinned reader released (finalWal={finalWal:N0}).");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Issue 4: Keyset-paginated ReadByPrefixAsync yields all matching observations across multiple batches without
+    /// holding a SQLite read transaction or reader lease open while the consumer processes yielded records.
+    /// </summary>
+    [Fact]
+    public async Task Keyset_paginated_ReadByPrefixAsync_yields_all_records_without_pinning_wal_checkpoint()
+    {
+        using StoreCase data = new("wal-prefix-pagination");
+        (Guid assessment, Guid snapshot, Guid run, _) = await data.UnsealedAsync();
+        ICollectionJournal journal = data.Store.CollectionJournal(assessment, snapshot, run);
+        byte[] payload = Encoding.UTF8.GetBytes("{\"ok\":true}");
+
+        const int total = 150; // > 2 batches (batchSize = 64)
+        for (int i = 0; i < total; i++)
+        {
+            string identity = $"FileEnrichment:webA|item-{i:D4}";
+            CollectedObservation obs = new(
+                Guid.NewGuid(),
+                identity,
+                null,
+                AcquisitionStatus.Complete,
+                VersionedJson.From(new { kind = "FileEnrichment", i }),
+                payload,
+                null);
+            await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
+        }
+
+        List<string> seen = [];
+        await foreach (CollectedObservation item in journal.ReadByPrefixAsync("FileEnrichment:webA|", CancellationToken.None))
+        {
+            seen.Add(item.SourceIdentity);
+            // Interleave a write while consuming the prefix stream — would deadlock if consumer held the read lease.
+            if (seen.Count == 10)
+            {
+                CollectedObservation extra = new(
+                    Guid.NewGuid(),
+                    "OtherKind:interleaved",
+                    null,
+                    AcquisitionStatus.Complete,
+                    VersionedJson.From(new { kind = "OtherKind" }),
+                    payload,
+                    null);
+                await journal.CommitAsync(new(extra, VersionedJson.From(new { interleaved = true })), CancellationToken.None);
+            }
+        }
+
+        Assert.Equal(total, seen.Count);
+        Assert.Equal("FileEnrichment:webA|item-0000", seen[0]);
+        Assert.Equal("FileEnrichment:webA|item-0149", seen[^1]);
+    }
+
+    /// <summary>
+    /// Issue 2: Post-commit WAL maintenance runs strictly best-effort with CancellationToken.None and guards missing
+    /// WAL files so cancellation or a transient WAL-removal race after CommitAsync never reports a committed write as failed.
+    /// </summary>
+    [Fact]
+    public async Task Post_commit_checkpoint_ignores_missing_wal_and_does_not_fail_committed_write()
+    {
+        using StoreCase data = new("wal-postcommit-safe");
+        (Guid assessment, Guid snapshot, Guid run, ISnapshotWriter writer) = await data.UnsealedAsync();
+        string walPath = data.Store.DatabasePath(assessment) + "-wal";
+
+        // Force a checkpoint via SealAsync even when no WAL file is present on disk.
+        if (File.Exists(walPath)) File.Delete(walPath);
+        SnapshotInfo sealedInfo = await writer.SealAsync(CancellationToken.None);
+        Assert.True(sealedInfo.MemberCount > 0);
+    }
 }

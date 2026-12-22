@@ -72,8 +72,9 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         lookupTwoUsers.Parameters.Add("$k2", SqliteType.Text);
     }
 
-        internal static async Task<EphemeralAuditIndex> BuildFromStatsAsync(
+    internal static async Task<EphemeralAuditIndex> BuildFromStatsAsync(
         IEnumerable<ClassicAuditPageStats> stats,
+        string[] siteCollectionUrls,
         CancellationToken token)
     {
         async IAsyncEnumerable<ClassicAuditPageStats[]> SingleBatch()
@@ -82,12 +83,13 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             yield return stats.ToArray();
         }
 
-        return await BuildCoreAsync(SingleBatch(), token);
+        return await BuildCoreAsync(SingleBatch(), siteCollectionUrls, token);
     }
 
     internal static Task<EphemeralAuditIndex> BuildAsync(
         ScanContext context,
         Guid analysisRunId,
+        string[] siteCollectionUrls,
         CancellationToken token)
     {
         async IAsyncEnumerable<ClassicAuditPageStats[]> StreamChunks()
@@ -103,13 +105,15 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             }
         }
 
-        return BuildCoreAsync(StreamChunks(), token);
+        return BuildCoreAsync(StreamChunks(), siteCollectionUrls, token);
     }
 
     private static async Task<EphemeralAuditIndex> BuildCoreAsync(
         IAsyncEnumerable<ClassicAuditPageStats[]> statChunks,
+        string[] siteCollectionUrls,
         CancellationToken token)
     {
+        string? uniqueAuthority = PipelineStore.TryResolveUniqueAuditAuthority(siteCollectionUrls);
         string tempPath = Path.Combine(Path.GetTempPath(), $"pnp-audit-export-{Guid.NewGuid():N}.db");
         SqliteConnection conn = new(new SqliteConnectionStringBuilder { DataSource = tempPath, Pooling = false }.ToString());
         await conn.OpenAsync(token);
@@ -164,8 +168,9 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             {
                 foreach (ClassicAuditPageStats stat in stats)
                 {
-                    if (stat.PageUrl == null) continue;
-                    string key = ClassicPageAuditAnalysis.LocatorKey(stat.PageUrl);
+                    if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _))
+                        continue;
+                    string key = ClassicPageAuditAnalysis.LocatorKey(canonical!);
                     pKey.Value = key;
                     pViews.Value = stat.Views;
                     pCreates.Value = stat.Creates;
@@ -433,7 +438,10 @@ internal sealed partial class PipelineStore
 
                 EphemeralAuditIndex? legacyAuditIndex =
                     !legacyPayload.Scope.Options.SkipUsageInformation && legacyChunks.Any(c => c.Status == "succeeded")
-                        ? await EphemeralAuditIndex.BuildFromStatsAsync(legacyPayload.Audit, token)
+                        ? await EphemeralAuditIndex.BuildFromStatsAsync(
+                            legacyPayload.Audit,
+                            legacyPayload.Scope.SiteCollectionUrls,
+                            token)
                         : null;
 
                 return new(
@@ -467,7 +475,11 @@ internal sealed partial class PipelineStore
 
             EphemeralAuditIndex? auditIndex =
                 !scopePayload.Scope.Options.SkipUsageInformation && chunks.Any(c => c.Status == "succeeded")
-                    ? await EphemeralAuditIndex.BuildAsync(context, phase.RunId, token)
+                    ? await EphemeralAuditIndex.BuildAsync(
+                        context,
+                        phase.RunId,
+                        scopePayload.Scope.SiteCollectionUrls,
+                        token)
                     : null;
 
             return new(

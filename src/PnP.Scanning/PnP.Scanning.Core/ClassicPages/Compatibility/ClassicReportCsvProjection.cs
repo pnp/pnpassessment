@@ -538,16 +538,9 @@ internal static class ClassicReportCsvProjection
         row.AuditWindowEnd = scope.AuditWindowEnd;
         row.UsageQueryStatus = queryStatus;
         if (auditLookup == null) return;
-        string? locator = row.PageUrl == null
-            ? null
-            : new Uri(row.SiteUrl).GetLeftPart(UriPartial.Authority) + row.PageUrl;
-        if (row.PageUrl?.StartsWith("https://", StringComparison.OrdinalIgnoreCase) == true) locator = row.PageUrl;
+        string? locator = CanonicalPageAuditLocator(row.SiteUrl, row.PageUrl);
         string? absoluteKey = locator == null ? null : ClassicPageAuditAnalysis.LocatorKey(locator);
-        string? relativeKey =
-            row.PageUrl?.StartsWith('/') == true && !string.Equals(row.PageUrl, locator, StringComparison.Ordinal)
-                ? ClassicPageAuditAnalysis.LocatorKey(row.PageUrl)
-                : null;
-        AggregatedAuditUsage? stats = auditLookup(absoluteKey, relativeKey);
+        AggregatedAuditUsage? stats = auditLookup(absoluteKey, null);
         if (row.ObjectKind == nameof(PageObjectKind.ListItem) && stats == null)
         {
             row.UsageAttributionState = "ItemLocatorNotObserved";
@@ -1016,15 +1009,10 @@ internal static class ClassicReportCsvProjection
         row.AuditWindowEnd = scope.AuditWindowEnd;
         row.UsageQueryStatus = queryStatus;
         if (lookupByLocatorKey == null) return;
-        string? locator = row.PageUrl == null
-            ? null
-            : new Uri(row.SiteUrl).GetLeftPart(UriPartial.Authority) + row.PageUrl;
-        if (row.PageUrl?.StartsWith("https://", StringComparison.OrdinalIgnoreCase) == true) locator = row.PageUrl;
-        // The absolute and server-relative locators are tried independently; a statistic is never counted twice.
+        string? locator = CanonicalPageAuditLocator(row.SiteUrl, row.PageUrl);
+        // Valid relative and explicit-:443 audit events are normalized to canonical absolute HTTPS keys at index time.
         List<ClassicAuditPageStats> stats = [];
         if (locator != null) stats.AddRange(lookupByLocatorKey(ClassicPageAuditAnalysis.LocatorKey(locator)));
-        if (row.PageUrl?.StartsWith('/') == true && !string.Equals(row.PageUrl, locator, StringComparison.Ordinal))
-            stats.AddRange(lookupByLocatorKey(ClassicPageAuditAnalysis.LocatorKey(row.PageUrl)));
         if (row.ObjectKind == nameof(PageObjectKind.ListItem) && stats.Count == 0)
         {
             row.UsageAttributionState = "ItemLocatorNotObserved";
@@ -1040,9 +1028,20 @@ internal static class ClassicReportCsvProjection
             : stats.SelectMany(stat => stat.UserHashes).Distinct(StringComparer.Ordinal).Count();
     }
 
+    private static string? CanonicalPageAuditLocator(string siteUrl, string? pageUrl)
+    {
+        if (string.IsNullOrWhiteSpace(pageUrl)) return null;
+        string candidate = pageUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            ? pageUrl
+            : Uri.TryCreate(siteUrl, UriKind.Absolute, out Uri? siteUri)
+                ? siteUri.GetLeftPart(UriPartial.Authority) + pageUrl
+                : pageUrl;
+        return PipelineStore.TryCanonicalizeAuditLocator(candidate, out string? canonical) ? canonical : candidate;
+    }
+
     /// <summary>
-    /// Holds the export-wide usage state and the audit statistics grouped once by their full-locator comparison key,
-    /// so each Page is a keyed lookup instead of a scan of every audit row.
+    /// Holds the export-wide usage state and the audit statistics grouped once by their canonical full-locator key,
+    /// enforcing the same authority-attribution and verified-HTTPS rules as SQLite materialization.
     /// </summary>
     private sealed record UsageIndex(string QueryStatus, ILookup<string, ClassicAuditPageStats>? Stats)
     {
@@ -1050,14 +1049,18 @@ internal static class ClassicReportCsvProjection
         internal static UsageIndex Create(ClassicReportSource source)
         {
             string status = UsageStatus(source);
-            return new(
-                status,
-                status is "succeeded" or "partial"
-                    ? source.Publication.Audit.Where(stat => stat.PageUrl != null)
-                        .ToLookup(
-                            stat => ClassicPageAuditAnalysis.LocatorKey(stat.PageUrl),
-                            StringComparer.Ordinal)
-                    : null);
+            if (status is not ("succeeded" or "partial")) return new(status, null);
+            string? uniqueAuthority = PipelineStore.TryResolveUniqueAuditAuthority(
+                source.Publication.Scope.SiteCollectionUrls);
+            List<(string Key, ClassicAuditPageStats Stat)> normalized = [];
+            foreach (ClassicAuditPageStats stat in source.Publication.Audit)
+            {
+                if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _))
+                    continue;
+                normalized.Add((ClassicPageAuditAnalysis.LocatorKey(canonical!), stat));
+            }
+
+            return new(status, normalized.ToLookup(item => item.Key, item => item.Stat, StringComparer.Ordinal));
         }
     }
 

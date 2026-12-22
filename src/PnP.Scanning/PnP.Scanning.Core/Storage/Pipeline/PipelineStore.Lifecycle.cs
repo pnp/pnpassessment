@@ -546,17 +546,35 @@ internal sealed partial class PipelineStore
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             string upper = NextPrefix(identityPrefix);
-            using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
-            await foreach (SourceObservationRow row in db.SourceObservations.AsNoTracking()
-                               .Where(x => x.SnapshotId == snapshotId &&
-                                           string.Compare(x.SourceIdentity, identityPrefix) >= 0 &&
-                                           string.Compare(x.SourceIdentity, upper) < 0)
-                               .OrderBy(x => x.SourceIdentity)
-                               .AsAsyncEnumerable()
-                               .WithCancellation(cancellationToken))
+            const int batchSize = 64;
+            string? afterIdentity = null;
+            while (true)
             {
-                SnapshotManifest.ValidateContent(row);
-                yield return Observation(row);
+                CollectedObservation[] batch;
+                using (await store.EnterReadAsync(assessmentId, cancellationToken))
+                using (ScanContext db = store.CreateContext(assessmentId, readOnly: true))
+                {
+                    IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
+                        .Where(x => x.SnapshotId == snapshotId &&
+                                    string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), identityPrefix) >= 0 &&
+                                    string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), upper) < 0);
+                    if (afterIdentity != null)
+                        query = query.Where(x => string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), afterIdentity) > 0);
+                    List<SourceObservationRow> rows = await query
+                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+                        .Take(batchSize)
+                        .ToListAsync(cancellationToken);
+                    batch = new CollectedObservation[rows.Count];
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        SnapshotManifest.ValidateContent(rows[i]);
+                        batch[i] = Observation(rows[i]);
+                    }
+                }
+
+                foreach (CollectedObservation item in batch) yield return item;
+                if (batch.Length < batchSize) break;
+                afterIdentity = batch[^1].SourceIdentity;
             }
         }
 

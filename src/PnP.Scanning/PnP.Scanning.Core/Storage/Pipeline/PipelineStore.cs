@@ -13,6 +13,7 @@ internal sealed partial class PipelineStore
 {
     internal const long DefaultWalCheckpointThresholdBytes = 16L * 1024 * 1024;
     internal const int DefaultWalCheckpointIntervalWrites = 32;
+    private static readonly TimeSpan DefaultWalBusyBackoff = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan WalWarningCooldown = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan ReaderDrainTimeout = TimeSpan.FromSeconds(2);
     private static readonly ConcurrentDictionary<string, DatabaseGate> Gates = new(StringComparer.OrdinalIgnoreCase);
@@ -20,12 +21,16 @@ internal sealed partial class PipelineStore
     private readonly Func<Guid, ScanContext>? writeContextFactory;
     private readonly long walCheckpointThresholdBytes;
     private readonly int walCheckpointIntervalWrites;
+    private readonly TimeSpan walBusyBackoff;
+    internal int TruncateCheckpointAttemptsForTesting => Volatile.Read(ref truncateCheckpointAttempts);
+    private int truncateCheckpointAttempts;
 
     internal PipelineStore(
         string rootDirectory,
         Func<Guid, ScanContext>? writeContextFactory = null,
         long walCheckpointThresholdBytes = DefaultWalCheckpointThresholdBytes,
-        int walCheckpointIntervalWrites = DefaultWalCheckpointIntervalWrites)
+        int walCheckpointIntervalWrites = DefaultWalCheckpointIntervalWrites,
+        TimeSpan? walBusyBackoff = null)
     {
         RootDirectory = Path.GetFullPath(rootDirectory);
         this.writeContextFactory = writeContextFactory;
@@ -35,6 +40,9 @@ internal sealed partial class PipelineStore
         this.walCheckpointIntervalWrites = walCheckpointIntervalWrites > 0
             ? walCheckpointIntervalWrites
             : DefaultWalCheckpointIntervalWrites;
+        this.walBusyBackoff = walBusyBackoff is { TotalMilliseconds: > 0 } backoff
+            ? backoff
+            : DefaultWalBusyBackoff;
     }
 
     internal string RootDirectory { get; }
@@ -116,7 +124,10 @@ internal sealed partial class PipelineStore
             await db.SaveChangesAsync(token);
             token.ThrowIfCancellationRequested();
             await transaction.CommitAsync(token);
-            await MaybeCheckpointWalAsync(db, gate, path, checkpointWal, token);
+            // Point of no return: the transaction is durably committed. Post-commit WAL maintenance runs strictly
+            // best-effort with CancellationToken.None so cancellation or a transient WAL-file race never reports a
+            // committed write as failed.
+            await MaybeCheckpointWalAsync(db, gate, path, checkpointWal);
             return result;
         }
         finally
@@ -129,70 +140,76 @@ internal sealed partial class PipelineStore
         ScanContext db,
         DatabaseGate gate,
         string dbPath,
-        bool force,
-        CancellationToken token)
+        bool force)
     {
         if (writeContextFactory != null) return;
-        gate.WritesSinceWalCheck++;
-        string walPath = dbPath + "-wal";
-        if (!File.Exists(walPath))
-        {
-            if (gate.WritesSinceWalCheck >= walCheckpointIntervalWrites) gate.WritesSinceWalCheck = 0;
-            return;
-        }
-
-        long walBytes = new FileInfo(walPath).Length;
-        if (!force && walBytes < walCheckpointThresholdBytes)
-        {
-            if (gate.WritesSinceWalCheck >= walCheckpointIntervalWrites) gate.WritesSinceWalCheck = 0;
-            return;
-        }
-
-        if (!force && gate.WritesSinceWalCheck < walCheckpointIntervalWrites && walBytes < walCheckpointThresholdBytes * 2)
-            return;
-
-        if (!force && DateTime.UtcNow < gate.NextCheckpointAttemptAfterUtc)
-        {
-            if (gate.WritesSinceWalCheck < walCheckpointIntervalWrites) return;
-        }
-
-        gate.WritesSinceWalCheck = 0;
         try
         {
-            // Step 1: Non-blocking PASSIVE checkpoint first to flush frames without pausing readers.
-            (int passiveBusy, _, _) = await ExecuteWalCheckpointAsync(db, "PASSIVE", busyTimeoutMs: null, token);
-            walBytes = File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
+            gate.WritesSinceWalCheck++;
+            string walPath = dbPath + "-wal";
+            long walBytes = TryGetFileLength(walPath);
+            if (walBytes <= 0)
+            {
+                if (gate.WritesSinceWalCheck >= walCheckpointIntervalWrites) gate.WritesSinceWalCheck = 0;
+                return;
+            }
+
             if (!force && walBytes < walCheckpointThresholdBytes)
+            {
+                if (gate.WritesSinceWalCheck >= walCheckpointIntervalWrites) gate.WritesSinceWalCheck = 0;
+                return;
+            }
+
+            if (!force && gate.WritesSinceWalCheck < walCheckpointIntervalWrites && walBytes < walCheckpointThresholdBytes * 2)
+                return;
+
+            bool inCooldown = !force && DateTime.UtcNow < gate.NextCheckpointAttemptAfterUtc;
+            if (inCooldown && gate.WritesSinceWalCheck < walCheckpointIntervalWrites)
+                return;
+
+            gate.WritesSinceWalCheck = 0;
+
+            // Step 1: Non-blocking PASSIVE checkpoint first to flush frames without pausing readers.
+            // SQLite permits PASSIVE to return busy == 0 even while frames remain uncheckpointed due to active readers,
+            // so inspect both busy AND checkpointed < logFrames to distinguish actual completion from contention.
+            (int passiveBusy, int passiveLogFrames, int passiveCheckpointed) =
+                await ExecuteWalCheckpointAsync(db, "PASSIVE", busyTimeoutMs: null, CancellationToken.None);
+            bool passiveIncomplete = passiveBusy != 0 || (passiveLogFrames > 0 && passiveCheckpointed < passiveLogFrames);
+            walBytes = TryGetFileLength(walPath);
+            if (!force && !passiveIncomplete && walBytes < walCheckpointThresholdBytes)
             {
                 gate.NextCheckpointAttemptAfterUtc = default;
                 return;
             }
 
-            if (!force && passiveBusy != 0 && DateTime.UtcNow < gate.NextCheckpointAttemptAfterUtc)
+            // Enforce the cooldown strictly for blocking TRUNCATE attempts whenever PASSIVE shows contention remains.
+            if (inCooldown && passiveIncomplete)
                 return;
 
             // Step 2: SQLite's PASSIVE autocheckpoint never truncates the WAL file on disk and can be starved by
             // continuous concurrent readers. Briefly drain in-process PipelineStore readers and run TRUNCATE.
-            using (await gate.PauseReadersAsync(ReaderDrainTimeout, token))
+            using (await gate.PauseReadersAsync(ReaderDrainTimeout, CancellationToken.None))
             {
+                Interlocked.Increment(ref truncateCheckpointAttempts);
                 (int busy, int logFrames, int checkpointed) = await ExecuteWalCheckpointAsync(
                     db,
                     "TRUNCATE",
                     busyTimeoutMs: 500,
-                    token);
-                if (busy == 0)
+                    CancellationToken.None);
+                bool truncateIncomplete = busy != 0 || (logFrames > 0 && checkpointed < logFrames);
+                if (!truncateIncomplete)
                 {
                     gate.NextCheckpointAttemptAfterUtc = default;
                 }
                 else
                 {
                     // Back off so an external lock (for example OneDrive sync or a database viewer) cannot add a
-                    // busy-timeout wait to every subsequent observation commit.
-                    gate.NextCheckpointAttemptAfterUtc = DateTime.UtcNow.AddSeconds(30);
+                    // busy-timeout wait to subsequent observation commits.
+                    gate.NextCheckpointAttemptAfterUtc = DateTime.UtcNow + walBusyBackoff;
                     if (DateTime.UtcNow - gate.LastWalWarningUtc >= WalWarningCooldown)
                     {
                         gate.LastWalWarningUtc = DateTime.UtcNow;
-                        long afterBytes = File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
+                        long afterBytes = TryGetFileLength(walPath);
                         Serilog.Log.Warning(
                             "[Storage] SQLite WAL checkpoint for {DatabasePath} could not complete (busy={Busy}, " +
                             "checkpointed={Checkpointed}/{LogFrames} frames, walSize={WalBytes} bytes). Another reader or " +
@@ -206,9 +223,22 @@ internal sealed partial class PipelineStore
                 }
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             Serilog.Log.Warning(ex, "[Storage] Best-effort SQLite WAL checkpoint failed for {DatabasePath}", dbPath);
+        }
+    }
+
+    private static long TryGetFileLength(string path)
+    {
+        try
+        {
+            FileInfo info = new(path);
+            return info.Exists ? info.Length : 0;
+        }
+        catch (IOException)
+        {
+            return 0;
         }
     }
 
@@ -473,18 +503,36 @@ internal sealed partial class PipelineStore
         {
             if (pinned == null) await OpenAsync(cancellationToken);
             string upper = NextPrefix(identityPrefix);
-            using var db = store.CreateContext(assessmentId, readOnly: true);
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
-            ValidateSeal(seal, pinned!);
-            await foreach (SourceObservationRow observation in db.SourceObservations.AsNoTracking()
-                               .Where(x => x.SnapshotId == snapshotId &&
-                                           string.Compare(x.SourceIdentity, identityPrefix) >= 0 &&
-                                           string.Compare(x.SourceIdentity, upper) < 0)
-                               .OrderBy(x => x.SourceIdentity)
-                               .AsAsyncEnumerable()
-                               .WithCancellation(cancellationToken))
-                yield return ValidateAndDetachObservation(seal, observation, pinned!);
+            const int batchSize = 64;
+            string? afterIdentity = null;
+            while (true)
+            {
+                SourceRecord[] batch;
+                using (await store.EnterReadAsync(assessmentId, cancellationToken))
+                using (var db = store.CreateContext(assessmentId, readOnly: true))
+                await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
+                {
+                    var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
+                    ValidateSeal(seal, pinned!);
+                    IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
+                        .Where(x => x.SnapshotId == snapshotId &&
+                                    string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), identityPrefix) >= 0 &&
+                                    string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), upper) < 0);
+                    if (afterIdentity != null)
+                        query = query.Where(x => string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), afterIdentity) > 0);
+                    List<SourceObservationRow> rows = await query
+                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+                        .Take(batchSize)
+                        .ToListAsync(cancellationToken);
+                    batch = new SourceRecord[rows.Count];
+                    for (int i = 0; i < rows.Count; i++)
+                        batch[i] = ValidateAndDetachObservation(seal, rows[i], pinned!);
+                }
+
+                foreach (SourceRecord item in batch) yield return item;
+                if (batch.Length < batchSize) break;
+                afterIdentity = batch[^1].SourceIdentity;
+            }
         }
 
         public async IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(
@@ -566,6 +614,7 @@ internal sealed partial class PipelineStore
 
         public async Task<IReadOnlySet<Guid>> GetCompletedObservationIdsAsync(CancellationToken cancellationToken)
         {
+            using IDisposable readLease = await store.EnterReadAsync(assessmentId, cancellationToken);
             using var db = store.CreateContext(assessmentId, readOnly: true);
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             await EnsurePinnedAsync(db, cancellationToken);
@@ -576,6 +625,7 @@ internal sealed partial class PipelineStore
             ISnapshotReader snapshot,
             CancellationToken cancellationToken)
         {
+            using IDisposable readLease = await store.EnterReadAsync(assessmentId, cancellationToken);
             using var db = store.CreateContext(assessmentId, readOnly: true);
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             PinnedManifest active = await EnsurePinnedAsync(db, cancellationToken);
@@ -588,9 +638,12 @@ internal sealed partial class PipelineStore
         {
             if (pinned == null)
             {
-                using var initDb = store.CreateContext(assessmentId, readOnly: true);
-                await using var initTx = await initDb.Database.BeginTransactionAsync(cancellationToken);
-                await EnsurePinnedAsync(initDb, cancellationToken);
+                using (await store.EnterReadAsync(assessmentId, cancellationToken))
+                using (var initDb = store.CreateContext(assessmentId, readOnly: true))
+                await using (var initTx = await initDb.Database.BeginTransactionAsync(cancellationToken))
+                {
+                    await EnsurePinnedAsync(initDb, cancellationToken);
+                }
             }
 
             Guid snapshotId = pinned!.Manifest.SnapshotId;
@@ -599,6 +652,7 @@ internal sealed partial class PipelineStore
             while (true)
             {
                 (Guid ObservationId, string SourceIdentity)[] batch;
+                using (await store.EnterReadAsync(assessmentId, cancellationToken))
                 using (var db = store.CreateContext(assessmentId, readOnly: true))
                 await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
                 {

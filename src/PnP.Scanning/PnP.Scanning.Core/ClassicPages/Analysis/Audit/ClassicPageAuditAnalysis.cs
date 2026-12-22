@@ -42,22 +42,20 @@ internal static class ClassicPageAuditAnalysis
         {
             if (record.ValueKind != JsonValueKind.Object ||
                 !record.TryGetProperty("operation", out JsonElement operation) ||
-                operation.ValueKind != JsonValueKind.String ||
+                !TryGetJsonString(operation, out string? op) ||
                 !record.TryGetProperty("objectId", out JsonElement objectId) ||
-                objectId.ValueKind != JsonValueKind.String)
+                !TryGetJsonString(objectId, out string? url))
                 continue;
-            string? url = objectId.GetString();
-            string? op = operation.GetString();
             if (string.IsNullOrEmpty(url) || !IsAspxLocator(url)) continue;
             if (!results.TryGetValue(url, out (int Views, int Creates, int Edits, HashSet<string> Users) value))
                 value = (0, 0, 0, new(StringComparer.Ordinal));
             if (record.TryGetProperty("userId", out JsonElement user) &&
-                user.ValueKind == JsonValueKind.String &&
-                !string.IsNullOrEmpty(user.GetString()) &&
+                TryGetJsonString(user, out string? userId) &&
+                !string.IsNullOrEmpty(userId) &&
                 value.Users.Count < 10_000)
                 value.Users.Add(
                     Convert.ToHexString(
-                        SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(user.GetString()!.ToUpperInvariant()))));
+                        SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(userId.ToUpperInvariant()))));
             results[url] = (
                 value.Views + (string.Equals(op, "ClassicPageViewed", StringComparison.OrdinalIgnoreCase) ? 1 : 0),
                 value.Creates + (string.Equals(op, "ClassicPageCreated", StringComparison.OrdinalIgnoreCase) ? 1 : 0),
@@ -77,16 +75,57 @@ internal static class ClassicPageAuditAnalysis
     }
 
     /// <summary>
+    /// Extracts a JSON string safely so an unpaired escaped UTF-16 surrogate in one Purview record is isolated to that
+    /// field/record instead of aborting the entire analysis run.
+    /// </summary>
+    private static bool TryGetJsonString(JsonElement element, out string? value)
+    {
+        value = null;
+        if (element.ValueKind != JsonValueKind.String) return false;
+        try
+        {
+            value = element.GetString();
+            return value != null;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Checks whether a raw URI path (before query/fragment) contains any '.' or '..' traversal segment or backslash.
+    /// </summary>
+    internal static bool HasUnsafePathSegment(ReadOnlySpan<char> rawPath)
+    {
+        if (rawPath.IndexOf('\\') >= 0) return true;
+        int start = 0;
+        while (start <= rawPath.Length)
+        {
+            int slash = rawPath[start..].IndexOf('/');
+            ReadOnlySpan<char> segment = slash < 0 ? rawPath[start..] : rawPath.Slice(start, slash);
+            if (segment.SequenceEqual(".") || segment.SequenceEqual("..")) return true;
+            if (slash < 0) break;
+            start += slash + 1;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Checks the URI path and verified HTTPS locator invariants while retaining the original complete event locator as
-    /// the aggregation key. Rejects non-HTTPS schemes, non-default ports, userinfo and malformed paths so audit entries
-    /// that cannot be attributed cleanly never enter downstream materialization.
+    /// the aggregation key. Rejects non-HTTPS schemes, non-default ports, userinfo, dot-segment path traversal and
+    /// malformed paths so audit entries that cannot be attributed cleanly never enter downstream materialization.
     /// </summary>
     private static bool IsAspxLocator(string locator)
     {
         Uri? uri;
+        ReadOnlySpan<char> rawPath;
         if (locator.StartsWith('/') && !locator.StartsWith("//", StringComparison.Ordinal))
         {
-            if (locator.Contains('\\') ||
+            int end = locator.IndexOfAny(['?', '#']);
+            rawPath = end < 0 ? locator.AsSpan() : locator.AsSpan(0, end);
+            if (HasUnsafePathSegment(rawPath) ||
                 !Uri.TryCreate("https://audit.invalid" + locator, UriKind.Absolute, out uri) ||
                 uri.Scheme != "https" ||
                 !uri.IsDefaultPort ||
@@ -94,11 +133,20 @@ internal static class ClassicPageAuditAnalysis
                 !string.Equals(uri.Host, "audit.invalid", StringComparison.OrdinalIgnoreCase))
                 return false;
         }
-        else if (!Uri.TryCreate(locator, UriKind.Absolute, out uri) ||
-                 uri.Scheme != "https" ||
-                 !uri.IsDefaultPort ||
-                 !string.IsNullOrEmpty(uri.UserInfo))
-            return false;
+        else
+        {
+            if (!Uri.TryCreate(locator, UriKind.Absolute, out uri) ||
+                uri.Scheme != "https" ||
+                !uri.IsDefaultPort ||
+                !string.IsNullOrEmpty(uri.UserInfo))
+                return false;
+            int authorityStart = locator.IndexOf("://", StringComparison.Ordinal) + 3;
+            int suffixStart = locator.IndexOfAny(['/', '?', '#'], authorityStart);
+            if (suffixStart < 0 || locator[suffixStart] != '/') return false;
+            int end = locator.IndexOfAny(['?', '#'], suffixStart);
+            rawPath = end < 0 ? locator.AsSpan(suffixStart) : locator.AsSpan(suffixStart, end - suffixStart);
+            if (HasUnsafePathSegment(rawPath)) return false;
+        }
 
         return ClassicPageRules.IsAspxFile(null, uri.AbsolutePath);
     }
