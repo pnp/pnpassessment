@@ -52,6 +52,14 @@ public sealed class ClassicPageAuditPurviewTests
     [InlineData("https://contoso.sharepoint.com/sites/a/%2E./b/SitePages/Home.aspx")]
     [InlineData("https://contoso.sharepoint.com/sites/a/%2e/SitePages/Home.aspx")]
     [InlineData("https://contoso.sharepoint.com/sites/a/%5cHome.aspx")]
+    [InlineData("https:\\\\contoso.invalid/sites/a/Home.aspx?Source=https://other.invalid/sites/b/Other.aspx")]
+    [InlineData("https:\\\\contoso.invalid/sites/a/Home.aspx")]
+    [InlineData("https://contoso.invalid\\sites/a/Home.aspx")]
+    [InlineData("https://contoso.invalid\\sites/a/Home.aspx?Source=https://other.invalid/sites/b/Other.aspx")]
+    [InlineData(" https://contoso.sharepoint.com/sites/a/SitePages/Home.aspx")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/SitePages/Home.aspx ")]
+    [InlineData("/sites/a/SitePages/Home.aspx ")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/.\t./b/SitePages/Home.aspx")]
     [InlineData("/sites/a/../b/SitePages/Home.aspx")]
     [InlineData("/sites/a/./SitePages/Home.aspx")]
     [InlineData("/sites/a/%2e%2e/b/SitePages/Home.aspx")]
@@ -79,6 +87,7 @@ public sealed class ClassicPageAuditPurviewTests
     [InlineData("https://contoso.sharepoint.com/sites/caf\u00e9/SitePages/\u9875\u9762.aspx")]
     [InlineData("https://contoso.sharepoint.com/sites/a/SitePages/Q1%20100%25%20%231.aspx")]
     [InlineData("https://contoso.sharepoint.com/sites/a/Lists/Posts/Post.aspx?ID=42&Source=A#Top")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/SitePages/Home.aspx?Source=https://other.invalid/sites/b/Other.aspx")]
     [InlineData("https://contoso.sharepoint.com:443/sites/a/SitePages/Explicit443.aspx")]
     [InlineData("/sites/a/SitePages/Relative.aspx")]
     [InlineData("/sites/a/Lists/Posts/Post.aspx?ID=7&Source=B")]
@@ -516,6 +525,115 @@ public sealed class ClassicPageAuditPurviewTests
         // Subsequent EnsureClassicReportReadyAsync reuses the refreshed projection read-only (0 additional rebuilds).
         await data.Store.EnsureClassicReportReadyAsync(assessment, analysisRunId, CancellationToken.None);
         Assert.Equal(beforeUpgradeMaterializations + 1, data.Store.MaterializeExecutionsForTesting);
+    }
+
+    /// <summary>
+    /// Round 4 Issue 2: Malformed HTTPS locators using backslash delimiters (accepted by .NET Uri.TryCreate) must be
+    /// rejected on both fresh parse and persisted normalization so an embedded query URL cannot misattribute usage.
+    /// </summary>
+    [Fact]
+    public async Task Malformed_backslash_https_locator_is_rejected_and_cannot_attribute_to_embedded_query_url()
+    {
+        const string backslashScheme = "https:\\\\contoso.invalid/sites/a/Home.aspx?Source=https://other.invalid/sites/b/Other.aspx";
+        const string backslashAuthority = "https://contoso.invalid\\sites/a/Home.aspx?Source=https://other.invalid/sites/b/Other.aspx";
+        const string validWithQueryUrl = "https://contoso.invalid/sites/a/Home.aspx?Source=https://other.invalid/sites/b/Other.aspx";
+
+        Assert.False(PipelineStore.TryCanonicalizeAuditLocator(backslashScheme, out _));
+        Assert.False(PipelineStore.TryAuditServerRelativeLocator(backslashScheme, out _));
+        Assert.False(PipelineStore.TryCanonicalizeAuditLocator(backslashAuthority, out _));
+        Assert.False(PipelineStore.TryAuditServerRelativeLocator(backslashAuthority, out _));
+        Assert.True(PipelineStore.TryCanonicalizeAuditLocator(validWithQueryUrl, out string? canonical));
+        Assert.Equal(validWithQueryUrl, canonical);
+
+        string[] sites = ["https://contoso.invalid/sites/a", "https://contoso.invalid/sites/b"];
+        ClassicAuditPageStats[] persisted =
+        [
+            new(backslashScheme, 5, 0, 0, ["u1"]),
+            new(backslashAuthority, 3, 0, 0, ["u2"]),
+        ];
+
+        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildFromStatsAsync(
+            persisted,
+            sites,
+            CancellationToken.None);
+        Assert.Null(index.LookupAggregated(ClassicPageAuditAnalysis.LocatorKey("https://contoso.invalid/sites/b/Other.aspx"), null));
+        Assert.Null(index.LookupAggregated(ClassicPageAuditAnalysis.LocatorKey("https://contoso.invalid/sites/a/Home.aspx"), null));
+
+        Guid scanId = Guid.NewGuid();
+        Guid siteId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        Guid webId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        Guid fileId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
+        string aspxEvidence = JsonSerializer.Serialize(new PnP.Scanning.Core.ClassicPages.Contracts.Page.AspxPageEvidence(
+            "Available", "hash", "Microsoft.SharePoint.WebPartPages.WebPartPage", "Declared", null, null, null,
+            false, false, false, "Complete", DateTime.UnixEpoch));
+        ClassicCollectionScope scope = new(
+            sites,
+            sites.Select(s => new PnP.Scanning.Core.ClassicPages.Contracts.Site.SiteCollectionScope(
+                s, [new(s, "/", "STS#0")], PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete)).ToArray(),
+            true,
+            new ClassicCollectionOptions(false, false, false, false, 14),
+            DateTime.UnixEpoch,
+            DateTime.UnixEpoch.AddDays(1),
+            []);
+        ClassicCompatibilityPayload payload = new(
+            [
+                new PnP.Scanning.Core.ClassicPages.Contracts.Page.ClassicPageRow
+                {
+                    ScanId = scanId,
+                    Identity = PnP.Scanning.Core.ClassicPages.Contracts.Page.PageIdentity.File(siteId, fileId),
+                    SiteCollectionId = siteId,
+                    WebId = webId,
+                    FileUniqueId = fileId,
+                    SiteUrl = "https://contoso.invalid/sites/b",
+                    WebUrl = "/",
+                    PageUrl = "/sites/b/Other.aspx",
+                    PageName = "Other.aspx",
+                    PageType = "WebPartPage",
+                    AssessmentStatus = "Complete",
+                },
+            ],
+            [],
+            [],
+            [
+                new SPFile
+                {
+                    ScanId = scanId,
+                    SiteCollectionId = siteId,
+                    WebId = webId,
+                    FileUniqueId = fileId,
+                    SiteUrl = "https://contoso.invalid/sites/b",
+                    WebUrl = "/",
+                    ServerRelativeUrl = "/sites/b/Other.aspx",
+                    FileName = "Other.aspx",
+                    FileReadState = "Complete",
+                    CoverageState = "Observed",
+                    NoExecuteRaw = "0",
+                    AspxEvidenceJson = aspxEvidence,
+                    FirstObservedAtUtc = DateTime.UnixEpoch,
+                    ObservedAtUtc = DateTime.UnixEpoch,
+                },
+            ],
+            [
+                new PnP.Scanning.Core.ClassicPages.Contracts.Web.WebFacts(
+                    "https://contoso.invalid/sites/b", "/", "STS#0", siteId, webId, DateTime.UnixEpoch, [], [],
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, 0, null,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete),
+            ],
+            scope,
+            [],
+            persisted);
+        ClassicReportSource reportSource = new(
+            scanId,
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            payload,
+            [new(0, scope.AuditWindowStart, scope.AuditWindowEnd, "q1", "succeeded", null)]);
+        ClassicPageCsvRow otherRow = Assert.Single(ClassicReportCsvProjection.SelectPages(reportSource));
+        Assert.Equal("CoveredFileNoEvents", otherRow.UsageAttributionState);
+        Assert.Equal(0, otherRow.AuditViewsCount);
     }
 }
 

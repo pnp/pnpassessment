@@ -552,50 +552,45 @@ internal sealed partial class PipelineStore
             while (true)
             {
                 List<CollectedObservation> batch = new();
-                long batchBytes = 0;
-                bool stoppedEarlyByBytes = false;
+                int candidateCount;
+                bool stoppedEarlyByBytes;
                 using (await store.EnterReadAsync(assessmentId, cancellationToken))
                 using (ScanContext db = store.CreateContext(assessmentId, readOnly: true))
+                await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
                 {
-                    IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
-                        .Where(x => x.SnapshotId == snapshotId &&
-                                    string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), identityPrefix) >= 0 &&
-                                    string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), upper) < 0);
-                    if (afterIdentity != null)
-                        query = query.Where(x => string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), afterIdentity) > 0);
-                    // Stream one row at a time within the bounded lease, enforcing the 4 MiB cap BEFORE appending
-                    // additional rows (while still letting a single >4 MiB observation make progress) and dropping each
-                    // entity's RawBytes reference immediately after detachment.
-                    await foreach (SourceObservationRow row in query
-                                       .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
-                                       .Take(maxBatchRows)
-                                       .AsAsyncEnumerable()
-                                       .WithCancellation(cancellationToken))
-                    {
-                        long rowBytes = row.Length ?? row.RawBytes?.LongLength ?? 0;
-                        if (batch.Count > 0 && batchBytes + rowBytes > maxBatchBytes)
-                        {
-                            stoppedEarlyByBytes = true;
-                            row.RawBytes = null;
-                            break;
-                        }
+                    IQueryable<SourceObservationRow> rangeQuery = BuildPrefixBatchQuery(
+                        db, snapshotId, identityPrefix, upper, afterIdentity);
+                    // Step 1: Project only scalar payload lengths to compute the exact admissible batch count without
+                    // materializing over-budget BLOBs twice.
+                    List<long?> lengths = await rangeQuery
+                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+                        .Take(maxBatchRows)
+                        .Select(x => x.Length)
+                        .ToListAsync(cancellationToken);
+                    candidateCount = lengths.Count;
+                    (int selectedCount, stoppedEarlyByBytes) = SelectPrefixBatchCount(lengths, maxBatchBytes);
 
-                        SnapshotManifest.ValidateContent(row);
-                        CollectedObservation detached = Observation(row);
-                        row.RawBytes = null;
-                        batch.Add(detached);
-                        batchBytes += rowBytes;
-                        if (batchBytes >= maxBatchBytes)
+                    if (selectedCount > 0)
+                    {
+                        // Step 2: Materialize only the selected observations inside the same snapshot transaction.
+                        await foreach (SourceObservationRow row in rangeQuery
+                                           .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+                                           .Take(selectedCount)
+                                           .AsAsyncEnumerable()
+                                           .WithCancellation(cancellationToken))
                         {
-                            stoppedEarlyByBytes = true;
-                            break;
+                            Interlocked.Increment(ref store.prefixBlobRowsFetched);
+                            SnapshotManifest.ValidateContent(row);
+                            CollectedObservation detached = Observation(row);
+                            row.RawBytes = null;
+                            batch.Add(detached);
                         }
                     }
                 }
 
                 if (batch.Count > 0) store.PrefixBatchSizesForTesting?.Enqueue(batch.Count);
                 foreach (CollectedObservation item in batch) yield return item;
-                if (batch.Count == 0 || (!stoppedEarlyByBytes && batch.Count < maxBatchRows)) break;
+                if (batch.Count == 0 || (!stoppedEarlyByBytes && candidateCount < maxBatchRows)) break;
                 afterIdentity = batch[^1].SourceIdentity;
             }
         }

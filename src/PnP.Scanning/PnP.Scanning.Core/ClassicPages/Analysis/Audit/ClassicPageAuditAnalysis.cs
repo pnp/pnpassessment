@@ -93,16 +93,21 @@ internal static class ClassicPageAuditAnalysis
         }
     }
 
+    private const int HttpsPrefixLength = 8; // "https://".Length
+
     /// <summary>
     /// Checks whether a raw URI path (before query/fragment) contains any literal or percent-encoded '.' / '..'
-    /// traversal segment (e.g. '.', '..', '%2e', '%2e%2e', '.%2e', '%2e.') or literal/encoded backslash.
+    /// traversal segment (e.g. '.', '..', '%2e', '%2e%2e', '.%2e', '%2e.'), literal/encoded backslash, or ASCII control char.
     /// </summary>
     internal static bool HasUnsafePathSegment(ReadOnlySpan<char> rawPath)
     {
-        if (rawPath.IndexOf('\\') >= 0) return true;
-        for (int i = 0; i + 2 < rawPath.Length; i++)
-            if (rawPath[i] == '%' && rawPath[i + 1] == '5' && rawPath[i + 2] is 'c' or 'C')
+        for (int i = 0; i < rawPath.Length; i++)
+        {
+            char c = rawPath[i];
+            if (c == '\\' || char.IsControl(c)) return true;
+            if (c == '%' && i + 2 < rawPath.Length && rawPath[i + 1] == '5' && rawPath[i + 2] is 'c' or 'C')
                 return true;
+        }
 
         int start = 0;
         while (start <= rawPath.Length)
@@ -115,6 +120,61 @@ internal static class ClassicPageAuditAnalysis
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Validates an absolute HTTPS locator using a literal case-insensitive <c>https://</c> prefix (rejecting backslash
+    /// scheme/authority delimiters that .NET <see cref="Uri.TryCreate"/> accepts, non-default ports, userinfo, leading or
+    /// trailing whitespace, backslashes/control characters before query/fragment, and dot-segment traversal).
+    /// Extracts the server-relative suffix starting at '/' while preserving exact path encoding, query and fragment.
+    /// </summary>
+    internal static bool TryParseStrictHttpsLocator(
+        string? locator,
+        out Uri? uri,
+        out string? serverRelativeSuffix,
+        out bool hasExplicitPath)
+    {
+        uri = null;
+        serverRelativeSuffix = null;
+        hasExplicitPath = false;
+        if (string.IsNullOrEmpty(locator) ||
+            char.IsWhiteSpace(locator[0]) ||
+            char.IsWhiteSpace(locator[^1]) ||
+            !locator.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        int queryOrFragment = locator.IndexOfAny(['?', '#'], HttpsPrefixLength);
+        ReadOnlySpan<char> beforeSuffix = queryOrFragment < 0
+            ? locator.AsSpan(HttpsPrefixLength)
+            : locator.AsSpan(HttpsPrefixLength, queryOrFragment - HttpsPrefixLength);
+        if (beforeSuffix.IsEmpty || beforeSuffix[0] == '/')
+            return false;
+        for (int i = 0; i < beforeSuffix.Length; i++)
+            if (beforeSuffix[i] == '\\' || char.IsControl(beforeSuffix[i]))
+                return false;
+
+        if (!Uri.TryCreate(locator, UriKind.Absolute, out uri) ||
+            uri.Scheme != "https" ||
+            !uri.IsDefaultPort ||
+            !string.IsNullOrEmpty(uri.UserInfo))
+            return false;
+
+        int suffixStart = locator.IndexOfAny(['/', '?', '#'], HttpsPrefixLength);
+        if (suffixStart < 0)
+        {
+            serverRelativeSuffix = "/";
+            return true;
+        }
+
+        hasExplicitPath = locator[suffixStart] == '/';
+        string candidate = hasExplicitPath ? locator[suffixStart..] : "/" + locator[suffixStart..];
+        int pathEnd = candidate.IndexOfAny(['?', '#']);
+        ReadOnlySpan<char> rawPath = pathEnd < 0 ? candidate.AsSpan() : candidate.AsSpan(0, pathEnd);
+        if (HasUnsafePathSegment(rawPath))
+            return false;
+
+        serverRelativeSuffix = candidate;
+        return true;
     }
 
     /// <summary>Matches a path segment that decodes to '.' or '..' via literal dots and/or %2e/%2E escapes.</summary>
@@ -157,11 +217,11 @@ internal static class ClassicPageAuditAnalysis
     private static bool IsAspxLocator(string locator)
     {
         Uri? uri;
-        ReadOnlySpan<char> rawPath;
         if (locator.StartsWith('/') && !locator.StartsWith("//", StringComparison.Ordinal))
         {
+            if (char.IsWhiteSpace(locator[^1])) return false;
             int end = locator.IndexOfAny(['?', '#']);
-            rawPath = end < 0 ? locator.AsSpan() : locator.AsSpan(0, end);
+            ReadOnlySpan<char> rawPath = end < 0 ? locator.AsSpan() : locator.AsSpan(0, end);
             if (HasUnsafePathSegment(rawPath) ||
                 !Uri.TryCreate("https://audit.invalid" + locator, UriKind.Absolute, out uri) ||
                 uri.Scheme != "https" ||
@@ -172,20 +232,11 @@ internal static class ClassicPageAuditAnalysis
         }
         else
         {
-            if (!Uri.TryCreate(locator, UriKind.Absolute, out uri) ||
-                uri.Scheme != "https" ||
-                !uri.IsDefaultPort ||
-                !string.IsNullOrEmpty(uri.UserInfo))
+            if (!TryParseStrictHttpsLocator(locator, out uri, out _, out bool hasExplicitPath) || !hasExplicitPath)
                 return false;
-            int authorityStart = locator.IndexOf("://", StringComparison.Ordinal) + 3;
-            int suffixStart = locator.IndexOfAny(['/', '?', '#'], authorityStart);
-            if (suffixStart < 0 || locator[suffixStart] != '/') return false;
-            int end = locator.IndexOfAny(['?', '#'], suffixStart);
-            rawPath = end < 0 ? locator.AsSpan(suffixStart) : locator.AsSpan(suffixStart, end - suffixStart);
-            if (HasUnsafePathSegment(rawPath)) return false;
         }
 
-        return ClassicPageRules.IsAspxFile(null, uri.AbsolutePath);
+        return ClassicPageRules.IsAspxFile(null, uri!.AbsolutePath);
     }
 
     /// <summary>Retains the full item-address suffix as opaque observed evidence while keeping historical case-insensitive path comparison.</summary>

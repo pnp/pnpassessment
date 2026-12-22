@@ -716,10 +716,9 @@ internal sealed partial class PipelineStore
         string? authority = null;
         foreach (string site in sites)
         {
-            Uri uri = new(site);
-            if (uri.Scheme != "https" || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo))
+            if (!ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(site, out Uri? uri, out _, out _))
                 throw new SnapshotIntegrityException("Audit attribution requires a declared HTTPS authority.");
-            string current = uri.GetLeftPart(UriPartial.Authority);
+            string current = uri!.GetLeftPart(UriPartial.Authority);
             if (authority == null)
                 authority = current;
             else if (!string.Equals(authority, current, StringComparison.OrdinalIgnoreCase))
@@ -761,10 +760,9 @@ internal sealed partial class PipelineStore
         string? authority = null;
         foreach (string site in sites)
         {
-            if (!Uri.TryCreate(site, UriKind.Absolute, out Uri? uri) || uri.Scheme != "https" || !uri.IsDefaultPort ||
-                !string.IsNullOrEmpty(uri.UserInfo))
+            if (!ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(site, out Uri? uri, out _, out _))
                 return null;
-            string current = uri.GetLeftPart(UriPartial.Authority);
+            string current = uri!.GetLeftPart(UriPartial.Authority);
             if (authority == null)
                 authority = current;
             else if (!string.Equals(authority, current, StringComparison.OrdinalIgnoreCase))
@@ -848,31 +846,6 @@ internal sealed partial class PipelineStore
     internal static bool TryAuditServerRelativeLocator(string? locator, out string? relative) =>
         TryAuditServerRelativeLocator(locator, out relative, out _);
 
-    private static bool TryAuditServerRelativeLocator(string? locator, out string? relative, out Uri? uri)
-    {
-        relative = null;
-        uri = null;
-        if (string.IsNullOrWhiteSpace(locator) ||
-            !Uri.TryCreate(locator, UriKind.Absolute, out uri) ||
-            uri.Scheme != "https" ||
-            !uri.IsDefaultPort ||
-            !string.IsNullOrEmpty(uri.UserInfo))
-            return false;
-        int authorityStart = locator.IndexOf("://", StringComparison.Ordinal) + 3;
-        int suffix = locator.IndexOfAny(['/', '?', '#'], authorityStart);
-        if (suffix < 0)
-        {
-            relative = "/";
-            return true;
-        }
-
-        string candidate = locator[suffix] == '/' ? locator[suffix..] : "/" + locator[suffix..];
-        int pathEnd = candidate.IndexOfAny(['?', '#']);
-        ReadOnlySpan<char> rawPath = pathEnd < 0 ? candidate.AsSpan() : candidate.AsSpan(0, pathEnd);
-        if (ClassicPageAuditAnalysis.HasUnsafePathSegment(rawPath))
-            return false;
-
-        relative = candidate;
-        return true;
-    }
+    private static bool TryAuditServerRelativeLocator(string? locator, out string? relative, out Uri? uri) =>
+        ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(locator, out uri, out relative, out _);
 }

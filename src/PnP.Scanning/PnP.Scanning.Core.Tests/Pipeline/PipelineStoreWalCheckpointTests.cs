@@ -1,6 +1,7 @@
 #nullable enable
 using System.Text;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using PnP.Scanning.Core.Pipeline.Collection.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
@@ -371,8 +372,9 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Round 2 Issue 3: Byte-bounded prefix streaming handles multi-MiB stored BLOBs (such as AuditPage receipts)
-    /// across both CollectionJournal and sealed SnapshotReader without loading 64 full BLOBs into memory at once.
+    /// Round 2 Issue 3 + Round 4 Issue 3: Byte-bounded prefix streaming selects exact batch boundaries from metadata
+    /// lengths before materializing BLOBs so over-budget observations are never fetched twice, while still allowing a
+    /// single >4 MiB observation to make progress and packing small observations into shared batches.
     /// </summary>
     [Fact]
     public async Task ReadByPrefixAsync_streams_multi_mib_observations_in_byte_bounded_batches()
@@ -380,43 +382,57 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         using StoreCase data = new("wal-prefix-large-blobs");
         (Guid assessment, Guid snapshot, Guid run, ISnapshotWriter writer) = await data.UnsealedAsync(records: []);
         ICollectionJournal journal = data.Store.CollectionJournal(assessment, snapshot, run);
-        byte[] largeBlob = new byte[3 * 1024 * 1024]; // 3 MiB per observation (exceeds 4 MiB batch cap after 2 rows)
-        Array.Fill(largeBlob, (byte)'X');
+        int[] blobSizes =
+        [
+            3 * 1024 * 1024, // 0: 3 MiB -> batch 1 (size 1)
+            3 * 1024 * 1024, // 1: 3 MiB -> batch 2 (size 1)
+            3 * 1024 * 1024, // 2: 3 MiB -> batch 3 (size 1)
+            3 * 1024 * 1024, // 3: 3 MiB -> batch 4 (size 1)
+            5 * 1024 * 1024, // 4: 5 MiB (> 4 MiB single oversized exception) -> batch 5 (size 1)
+            1024,            // 5: 1 KiB -> batch 6 (size 2)
+            1024,            // 6: 1 KiB -> batch 6 (size 2)
+        ];
 
-        const int count = 4;
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < blobSizes.Length; i++)
         {
-            largeBlob[0] = (byte)('0' + i);
+            byte[] payload = new byte[blobSizes[i]];
+            Array.Fill(payload, (byte)'X');
+            payload[0] = (byte)('0' + i);
             CollectedObservation obs = new(
                 Guid.NewGuid(),
                 $"AuditPage:0|{i:D4}",
                 null,
                 AcquisitionStatus.Complete,
                 VersionedJson.From(new { kind = "AuditPage", index = i }),
-                largeBlob,
+                payload,
                 null);
             await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
         }
 
-        // Verify collection-side strict 4 MiB batch cap (4 x 3 MiB -> 4 separate 1-row batches, never 2 x 3 MiB = 6 MiB).
+        int[] expectedBatches = [1, 1, 1, 1, 1, 2];
+
+        // Verify collection-side strict 4 MiB batch cap AND exact 1:1 BLOB fetch count (zero double-fetches).
         System.Collections.Concurrent.ConcurrentQueue<int> journalBatches = new();
         data.Store.PrefixBatchSizesForTesting = journalBatches;
+        data.Store.ResetPrefixBlobRowsFetchedForTesting();
         List<(string Id, int Length, byte First)> journalRead = [];
         await foreach (CollectedObservation item in journal.ReadByPrefixAsync("AuditPage:0|", CancellationToken.None))
             journalRead.Add((item.SourceIdentity, item.RawBytes!.Length, item.RawBytes[0]));
-        Assert.Equal(count, journalRead.Count);
-        Assert.Equal(new[] { 1, 1, 1, 1 }, journalBatches.ToArray());
-        for (int i = 0; i < count; i++)
+        Assert.Equal(blobSizes.Length, journalRead.Count);
+        Assert.Equal(expectedBatches, journalBatches.ToArray());
+        Assert.Equal(blobSizes.Length, data.Store.PrefixBlobRowsFetchedForTesting);
+        for (int i = 0; i < blobSizes.Length; i++)
         {
             Assert.Equal($"AuditPage:0|{i:D4}", journalRead[i].Id);
-            Assert.Equal(largeBlob.Length, journalRead[i].Length);
+            Assert.Equal(blobSizes[i], journalRead[i].Length);
             Assert.Equal((byte)('0' + i), journalRead[i].First);
         }
 
-        // Seal snapshot and verify snapshot-side strict 4 MiB batch cap (4 separate 1-row batches).
+        // Seal snapshot and verify snapshot-side strict 4 MiB batch cap AND exact 1:1 BLOB fetch count.
         await writer.SealAsync(CancellationToken.None);
         System.Collections.Concurrent.ConcurrentQueue<int> snapshotBatches = new();
         data.Store.PrefixBatchSizesForTesting = snapshotBatches;
+        data.Store.ResetPrefixBlobRowsFetchedForTesting();
         ISnapshotReader reader = data.Store.SnapshotReader(assessment, snapshot);
         try
         {
@@ -427,12 +443,13 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
                 snapshotRead.Add((item.SourceIdentity, bytes.Length, bytes[0]));
             }
 
-            Assert.Equal(count, snapshotRead.Count);
-            Assert.Equal(new[] { 1, 1, 1, 1 }, snapshotBatches.ToArray());
-            for (int i = 0; i < count; i++)
+            Assert.Equal(blobSizes.Length, snapshotRead.Count);
+            Assert.Equal(expectedBatches, snapshotBatches.ToArray());
+            Assert.Equal(blobSizes.Length, data.Store.PrefixBlobRowsFetchedForTesting);
+            for (int i = 0; i < blobSizes.Length; i++)
             {
                 Assert.Equal($"AuditPage:0|{i:D4}", snapshotRead[i].Id);
-                Assert.Equal(largeBlob.Length, snapshotRead[i].Length);
+                Assert.Equal(blobSizes[i], snapshotRead[i].Length);
                 Assert.Equal((byte)('0' + i), snapshotRead[i].First);
             }
         }
@@ -441,5 +458,72 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             data.Store.PrefixBatchSizesForTesting = null;
             (reader as IDisposable)?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Round 4 Issue 1: Continuation prefix queries drop the redundant identityPrefix lower bound so SQLite seeks
+    /// directly via SeekGT on afterIdentity instead of scanning every preceding prefix entry quadratically.
+    /// </summary>
+    [Fact]
+    public async Task Prefix_continuation_query_uses_SeekGT_index_seek_without_redundant_prefix_scan()
+    {
+        using StoreCase data = new("wal-prefix-seekgt");
+        (Guid assessment, Guid snapshot, Guid _, ISnapshotWriter writer) = await data.UnsealedAsync();
+        await writer.SealAsync(CancellationToken.None);
+
+        using PnP.Scanning.Core.Storage.ScanContext db = data.Store.CreateContext(assessment, readOnly: true);
+        string prefix = "AuditPage:0|";
+        string upper = PipelineStore.NextPrefix(prefix);
+
+        IQueryable<long?> continuationQuery = PipelineStore
+            .BuildPrefixBatchQuery(db, snapshot, prefix, upper, afterIdentity: "AuditPage:0|0010")
+            .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+            .Take(32)
+            .Select(x => x.Length);
+
+        await db.Database.OpenConnectionAsync();
+        using System.Data.Common.DbCommand template = continuationQuery.CreateDbCommand();
+
+        List<string> queryPlan = [];
+        using (System.Data.Common.DbCommand planCmd = db.Database.GetDbConnection().CreateCommand())
+        {
+            planCmd.CommandText = "EXPLAIN QUERY PLAN " + template.CommandText;
+            foreach (System.Data.Common.DbParameter p in template.Parameters)
+            {
+                System.Data.Common.DbParameter clone = planCmd.CreateParameter();
+                clone.ParameterName = p.ParameterName;
+                clone.Value = p.Value;
+                planCmd.Parameters.Add(clone);
+            }
+
+            using System.Data.Common.DbDataReader reader = await planCmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync()) queryPlan.Add(reader.GetString(3));
+        }
+
+        string joinedPlan = string.Join(" | ", queryPlan);
+        output.WriteLine($"[EXPLAIN QUERY PLAN] {joinedPlan}");
+        Assert.Contains("IX_SourceObservations_SnapshotId_SourceIdentity", joinedPlan, StringComparison.Ordinal);
+        Assert.Contains("SourceIdentity>?", joinedPlan, StringComparison.Ordinal);
+        Assert.DoesNotContain("SourceIdentity>=?", joinedPlan, StringComparison.Ordinal);
+        Assert.DoesNotContain("TEMP B-TREE", joinedPlan, StringComparison.OrdinalIgnoreCase);
+
+        List<string> opcodes = [];
+        using (System.Data.Common.DbCommand explainCmd = db.Database.GetDbConnection().CreateCommand())
+        {
+            explainCmd.CommandText = "EXPLAIN " + template.CommandText;
+            foreach (System.Data.Common.DbParameter p in template.Parameters)
+            {
+                System.Data.Common.DbParameter clone = explainCmd.CreateParameter();
+                clone.ParameterName = p.ParameterName;
+                clone.Value = p.Value;
+                explainCmd.Parameters.Add(clone);
+            }
+
+            using System.Data.Common.DbDataReader reader = await explainCmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync()) opcodes.Add(reader.GetString(1));
+        }
+
+        Assert.Contains("SeekGT", opcodes);
+        Assert.DoesNotContain("SeekGE", opcodes);
     }
 }

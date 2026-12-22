@@ -25,6 +25,9 @@ internal sealed partial class PipelineStore
     internal int TruncateCheckpointAttemptsForTesting => Volatile.Read(ref truncateCheckpointAttempts);
     private int truncateCheckpointAttempts;
     internal ConcurrentQueue<int>? PrefixBatchSizesForTesting { get; set; }
+    internal int PrefixBlobRowsFetchedForTesting => Volatile.Read(ref prefixBlobRowsFetched);
+    private int prefixBlobRowsFetched;
+    internal void ResetPrefixBlobRowsFetchedForTesting() => Interlocked.Exchange(ref prefixBlobRowsFetched, 0);
 
     internal PipelineStore(
         string rootDirectory,
@@ -62,6 +65,52 @@ internal sealed partial class PipelineStore
         }
 
         throw new ArgumentException("Prefix cannot compute an exclusive ordinal upper bound.", nameof(prefix));
+    }
+
+    /// <summary>
+    /// Builds a single-lower-bound keyset range query over <c>(SnapshotId, SourceIdentity)</c> so the first batch uses
+    /// <c>SeekGE</c> on <paramref name="identityPrefix"/> and continuation batches use <c>SeekGT</c> directly on
+    /// <paramref name="afterIdentity"/> without retaining the redundant prefix lower bound as a residual scan filter.
+    /// </summary>
+    internal static IQueryable<SourceObservationRow> BuildPrefixBatchQuery(
+        ScanContext db,
+        Guid snapshotId,
+        string identityPrefix,
+        string upper,
+        string? afterIdentity) =>
+        afterIdentity == null
+            ? db.SourceObservations.AsNoTracking()
+                .Where(x => x.SnapshotId == snapshotId &&
+                            string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), identityPrefix) >= 0 &&
+                            string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), upper) < 0)
+            : db.SourceObservations.AsNoTracking()
+                .Where(x => x.SnapshotId == snapshotId &&
+                            string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), afterIdentity) > 0 &&
+                            string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), upper) < 0);
+
+    /// <summary>
+    /// Selects the exact prefix batch count from candidate payload byte lengths BEFORE materializing BLOBs, enforcing
+    /// <paramref name="maxBatchBytes"/> strictly while still allowing a single oversized observation to make progress.
+    /// </summary>
+    private static (int SelectedCount, bool StoppedEarlyByBytes) SelectPrefixBatchCount(
+        IReadOnlyList<long?> lengths,
+        long maxBatchBytes)
+    {
+        int selectedCount = 0;
+        long batchBytes = 0;
+        for (int i = 0; i < lengths.Count; i++)
+        {
+            long rowBytes = Math.Max(0L, lengths[i] ?? 0L);
+            if (selectedCount > 0 && batchBytes + rowBytes > maxBatchBytes)
+                return (selectedCount, true);
+
+            selectedCount++;
+            batchBytes += rowBytes;
+            if (batchBytes >= maxBatchBytes)
+                return (selectedCount, i + 1 < lengths.Count);
+        }
+
+        return (selectedCount, false);
     }
 
     internal string DatabasePath(Guid assessmentId)
@@ -510,52 +559,46 @@ internal sealed partial class PipelineStore
             while (true)
             {
                 List<SourceRecord> batch = new();
-                long batchBytes = 0;
-                bool stoppedEarlyByBytes = false;
+                int candidateCount;
+                bool stoppedEarlyByBytes;
                 using (await store.EnterReadAsync(assessmentId, cancellationToken))
                 using (var db = store.CreateContext(assessmentId, readOnly: true))
                 await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
                 {
                     var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
                     ValidateSeal(seal, pinned!);
-                    IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
-                        .Where(x => x.SnapshotId == snapshotId &&
-                                    string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), identityPrefix) >= 0 &&
-                                    string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), upper) < 0);
-                    if (afterIdentity != null)
-                        query = query.Where(x => string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), afterIdentity) > 0);
-                    // Stream one row at a time within the bounded lease/transaction, enforcing the 4 MiB cap BEFORE
-                    // appending additional rows (while still letting a single >4 MiB observation make progress) and
-                    // dropping each entity's RawBytes reference immediately after detachment.
-                    await foreach (SourceObservationRow row in query
-                                       .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
-                                       .Take(maxBatchRows)
-                                       .AsAsyncEnumerable()
-                                       .WithCancellation(cancellationToken))
-                    {
-                        long rowBytes = row.Length ?? row.RawBytes?.LongLength ?? 0;
-                        if (batch.Count > 0 && batchBytes + rowBytes > maxBatchBytes)
-                        {
-                            stoppedEarlyByBytes = true;
-                            row.RawBytes = null;
-                            break;
-                        }
+                    IQueryable<SourceObservationRow> rangeQuery = BuildPrefixBatchQuery(
+                        db, snapshotId, identityPrefix, upper, afterIdentity);
+                    // Step 1: Project only scalar payload lengths to compute the exact admissible batch count without
+                    // materializing over-budget BLOBs twice.
+                    List<long?> lengths = await rangeQuery
+                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+                        .Take(maxBatchRows)
+                        .Select(x => x.Length)
+                        .ToListAsync(cancellationToken);
+                    candidateCount = lengths.Count;
+                    (int selectedCount, stoppedEarlyByBytes) = SelectPrefixBatchCount(lengths, maxBatchBytes);
 
-                        SourceRecord detached = ValidateAndDetachObservation(seal, row, pinned!);
-                        row.RawBytes = null;
-                        batch.Add(detached);
-                        batchBytes += rowBytes;
-                        if (batchBytes >= maxBatchBytes)
+                    if (selectedCount > 0)
+                    {
+                        // Step 2: Materialize only the selected observations inside the same snapshot transaction.
+                        await foreach (SourceObservationRow row in rangeQuery
+                                           .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+                                           .Take(selectedCount)
+                                           .AsAsyncEnumerable()
+                                           .WithCancellation(cancellationToken))
                         {
-                            stoppedEarlyByBytes = true;
-                            break;
+                            Interlocked.Increment(ref store.prefixBlobRowsFetched);
+                            SourceRecord detached = ValidateAndDetachObservation(seal, row, pinned!);
+                            row.RawBytes = null;
+                            batch.Add(detached);
                         }
                     }
                 }
 
                 if (batch.Count > 0) store.PrefixBatchSizesForTesting?.Enqueue(batch.Count);
                 foreach (SourceRecord item in batch) yield return item;
-                if (batch.Count == 0 || (!stoppedEarlyByBytes && batch.Count < maxBatchRows)) break;
+                if (batch.Count == 0 || (!stoppedEarlyByBytes && candidateCount < maxBatchRows)) break;
                 afterIdentity = batch[^1].SourceIdentity;
             }
         }
