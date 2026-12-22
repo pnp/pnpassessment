@@ -47,8 +47,17 @@ public sealed class ClassicPageAuditPurviewTests
     [InlineData("https://contoso.sharepoint.com/sites/a/SitePages/Report #1.aspx")]
     [InlineData("https://contoso.sharepoint.com/sites/a/../b/SitePages/Home.aspx")]
     [InlineData("https://contoso.sharepoint.com/sites/a/./SitePages/Home.aspx")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/%2e%2e/b/SitePages/Home.aspx")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/.%2e/b/SitePages/Home.aspx")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/%2E./b/SitePages/Home.aspx")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/%2e/SitePages/Home.aspx")]
+    [InlineData("https://contoso.sharepoint.com/sites/a/%5cHome.aspx")]
     [InlineData("/sites/a/../b/SitePages/Home.aspx")]
     [InlineData("/sites/a/./SitePages/Home.aspx")]
+    [InlineData("/sites/a/%2e%2e/b/SitePages/Home.aspx")]
+    [InlineData("/sites/a/.%2e/b/SitePages/Home.aspx")]
+    [InlineData("/sites/a/%2e/SitePages/Home.aspx")]
+    [InlineData("/sites/a/%5CHome.aspx")]
     public void Parse_ignores_non_https_malformed_and_non_aspx_purview_object_ids(string objectId)
     {
         string body = JsonSerializer.Serialize(new
@@ -246,6 +255,24 @@ public sealed class ClassicPageAuditPurviewTests
                 "https://contoso.sharepoint.com",
                 out _,
                 out _));
+        Assert.False(
+            PipelineStore.TryNormalizeAuditLocator(
+                "https://contoso.sharepoint.com/sites/eng/%2e%2e/eng-archive/SitePages/Home.aspx",
+                "https://contoso.sharepoint.com",
+                out _,
+                out _));
+        Assert.False(
+            PipelineStore.TryNormalizeAuditLocator(
+                "https://contoso.sharepoint.com/sites/eng/.%2e/eng-archive/SitePages/Home.aspx",
+                "https://contoso.sharepoint.com",
+                out _,
+                out _));
+        Assert.False(
+            PipelineStore.TryNormalizeAuditLocator(
+                "/sites/eng/%2E%2E/eng-archive/SitePages/Home.aspx",
+                "https://contoso.sharepoint.com",
+                out _,
+                out _));
     }
 
     /// <summary>
@@ -418,17 +445,95 @@ public sealed class ClassicPageAuditPurviewTests
     }
 
     /// <summary>
+    /// Round 2 Issue 1: A previously materialized assessment retaining pre-upgrade RunId + ReportDigest markers
+    /// (without ClassicMaterializedVersion = "2") refreshes its SQLite audit table once on EnsureClassicReportReadyAsync
+    /// so SQLite matches the new :443 canonicalization rules, and subsequent exports reuse it read-only.
+    /// </summary>
+    [Fact]
+    public async Task Upgrade_from_unversioned_materialization_markers_refreshes_stale_sqlite_audit_usage_once()
+    {
+        using StoreCase data = new("audit-materialization-upgrade");
+        ClassicContentFixture source = new()
+        {
+            AuditStatus = "succeeded",
+            AuditBody = JsonSerializer.Serialize(new
+            {
+                value = new[]
+                {
+                    new
+                    {
+                        operation = "ClassicPageViewed",
+                        objectId = "https://contoso.sharepoint.com:443/sites/a/SitePages/Home.aspx",
+                        userId = "u1",
+                    },
+                },
+            }),
+        };
+        PipelineCoordinator coordinator = new(
+            data.Store,
+            ClassicPageModule.Registry(source.OpenAsync),
+            new ForbiddenOnlineEnvironment());
+        StartRequest start = ClassicContentFixture.Request().CollectionOptions;
+        start.Properties.Remove(start.Properties.First(p => p.Property == "skipusageinformation"));
+        start.Properties.Add(new PropertyRequest { Property = "skipusageinformation", Type = "System.Boolean", Value = "False" });
+        PhaseReply ticket = await coordinator.StartPipelineAsync(
+            new() { Collection = new() { Module = ClassicPageModule.Key, ParametersJson = VersionedJson.Empty.Json, CollectionOptions = start } });
+        Guid assessment = Guid.Parse(ticket.AssessmentId);
+        Assert.Equal(ScanStatus.Finished, await coordinator.WaitForCompletionAsync(assessment));
+
+        Guid analysisRunId;
+        using (ScanContext db = data.Store.CreateContext(assessment))
+        {
+            analysisRunId = (await db.AnalysisRuns.SingleAsync()).AnalysisRunId;
+            // Simulate a v1.17.1 database: keep ClassicMaterializedRunId + ClassicMaterializedReportDigest,
+            // remove ClassicMaterializedVersion, and remove the :443 audit row that v1.17.1 missed.
+            await db.Properties
+                .Where(p => p.ScanId == assessment && p.Name == PipelineStore.MaterializedVersionProperty)
+                .ExecuteDeleteAsync();
+            await db.ClassicPageAuditUsages
+                .Where(r => r.ScanId == assessment && r.PageUrl == "/sites/a/SitePages/Home.aspx")
+                .ExecuteDeleteAsync();
+        }
+
+        // Upgrade call sees missing version marker and refreshes SQLite once.
+        await data.Store.EnsureClassicReportReadyAsync(assessment, analysisRunId, CancellationToken.None);
+
+        using (ScanContext verify = data.Store.CreateContext(assessment, readOnly: true))
+        {
+            ClassicPageAuditUsage row = await verify.ClassicPageAuditUsages.AsNoTracking()
+                .SingleAsync(r => r.ScanId == assessment && r.PageUrl == "/sites/a/SitePages/Home.aspx");
+            Assert.Equal(1, row.AuditViewsCount);
+            Property version = await verify.Properties.AsNoTracking()
+                .SingleAsync(p => p.ScanId == assessment && p.Name == PipelineStore.MaterializedVersionProperty);
+            Assert.Equal(PipelineStore.CurrentMaterializedVersion, version.Value);
+        }
+
+        // Subsequent EnsureClassicReportReadyAsync reuses the refreshed projection read-only.
+        await data.Store.EnsureClassicReportReadyAsync(assessment, analysisRunId, CancellationToken.None);
+    }
+}
+
+[CollectionDefinition("GlobalLoggerSerial", DisableParallelization = true)]
+public sealed class GlobalLoggerSerialCollection;
+
+/// <summary>
+/// Isolated non-parallel collection for tests that intercept process-wide Serilog.Log.Logger.
+/// </summary>
+[Collection("GlobalLoggerSerial")]
+public sealed class ClassicPageAuditLogRedactionTests
+{
+    /// <summary>
     /// Issue 5: Skipped audit-locator warnings log reason counts and non-reversible SHA-256 fingerprints without
     /// disclosing raw userinfo, credentials, query tokens, or personal-site URLs.
     /// </summary>
     [Fact]
     public async Task Skipped_audit_locator_warning_redacts_userinfo_queries_and_raw_urls()
     {
-        List<string> capturedWarnings = [];
+        System.Collections.Concurrent.ConcurrentQueue<string> capturedWarnings = new();
         Serilog.ILogger previous = Serilog.Log.Logger;
         Serilog.Log.Logger = new Serilog.LoggerConfiguration()
             .MinimumLevel.Warning()
-            .WriteTo.Sink(new DelegatingSink(msg => capturedWarnings.Add(msg)))
+            .WriteTo.Sink(new DelegatingSink(msg => capturedWarnings.Enqueue(msg)))
             .CreateLogger();
         try
         {
@@ -467,7 +572,9 @@ public sealed class ClassicPageAuditPurviewTests
                 AnalysisRunRow run = await db.AnalysisRuns.SingleAsync();
                 analysisRunId = run.AnalysisRunId;
                 await db.Properties.Where(p => p.ScanId == assessment &&
-                                               (p.Name == "ClassicMaterializedRunId" || p.Name == "ClassicMaterializedReportDigest"))
+                                               (p.Name == "ClassicMaterializedRunId" ||
+                                                p.Name == "ClassicMaterializedReportDigest" ||
+                                                p.Name == PipelineStore.MaterializedVersionProperty))
                     .ExecuteDeleteAsync();
                 db.AnalysisReportRows.Add(new AnalysisReportRowEntry
                 {
@@ -503,7 +610,11 @@ public sealed class ClassicPageAuditPurviewTests
                 Assert.Contains(rows, r => r.PageUrl == "/sites/a/SitePages/Home.aspx" && r.AuditViewsCount == 1);
             }
 
-            string auditWarning = Assert.Single(capturedWarnings, msg => msg.Contains("[Audit] skipped", StringComparison.Ordinal));
+            string scanIdText = assessment.ToString("D");
+            string auditWarning = Assert.Single(
+                capturedWarnings,
+                msg => msg.Contains("[Audit] skipped", StringComparison.Ordinal) &&
+                       msg.Contains(scanIdText, StringComparison.OrdinalIgnoreCase));
             Assert.Contains("invalid_https_locator=1", auditWarning, StringComparison.Ordinal);
             Assert.DoesNotContain("secretuser", auditWarning, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("secretpass", auditWarning, StringComparison.OrdinalIgnoreCase);

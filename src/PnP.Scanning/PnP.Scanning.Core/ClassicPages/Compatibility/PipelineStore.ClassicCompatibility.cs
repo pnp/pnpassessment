@@ -20,14 +20,17 @@ internal sealed partial class PipelineStore
 {
     private const string MaterializedRunIdProperty = "ClassicMaterializedRunId";
     private const string MaterializedReportDigestProperty = "ClassicMaterializedReportDigest";
+    internal const string MaterializedVersionProperty = "ClassicMaterializedVersion";
+    internal const string CurrentMaterializedVersion = "2";
 
     /// <summary>
     /// Ensures compatibility tables are ready for report export: avoids rebuilding already-materialized v2 projections
-    /// and skips materialization for finished format v1 assessments (leaving full stream validation to the exporter so
-    /// fingerprint/audit indexes are built only once per export).
+    /// matching the current materialization policy version, refreshes older projections once on upgrade, and skips
+    /// materialization for finished format v1 assessments.
     /// </summary>
     internal async Task EnsureClassicReportReadyAsync(Guid assessmentId, Guid runId, CancellationToken token)
     {
+        using (await EnterReadAsync(assessmentId, token))
         using (ScanContext db = CreateContext(assessmentId, readOnly: true))
         {
             PhaseRunRow phase = await db.PhaseRuns.AsNoTracking()
@@ -50,7 +53,9 @@ internal sealed partial class PipelineStore
 
             Dictionary<string, string> markers = await db.Properties.AsNoTracking()
                 .Where(p => p.ScanId == assessmentId &&
-                            (p.Name == MaterializedRunIdProperty || p.Name == MaterializedReportDigestProperty))
+                            (p.Name == MaterializedRunIdProperty ||
+                             p.Name == MaterializedReportDigestProperty ||
+                             p.Name == MaterializedVersionProperty))
                 .ToDictionaryAsync(p => p.Name, p => p.Value, StringComparer.Ordinal, token);
 
             bool alreadyMaterialized =
@@ -58,7 +63,9 @@ internal sealed partial class PipelineStore
                 markers.TryGetValue(MaterializedRunIdProperty, out string? savedRunId) &&
                 string.Equals(savedRunId, runId.ToString("D"), StringComparison.OrdinalIgnoreCase) &&
                 markers.TryGetValue(MaterializedReportDigestProperty, out string? savedDigest) &&
-                string.Equals(savedDigest, run.ReportDigest, StringComparison.Ordinal);
+                string.Equals(savedDigest, run.ReportDigest, StringComparison.Ordinal) &&
+                markers.TryGetValue(MaterializedVersionProperty, out string? savedVersion) &&
+                string.Equals(savedVersion, CurrentMaterializedVersion, StringComparison.Ordinal);
 
             if (alreadyMaterialized)
                 return;
@@ -317,10 +324,12 @@ internal sealed partial class PipelineStore
                 scan.CLIMode = Services.Mode.Classic.ToString();
                 scan.PreScanStatus = scan.PostScanStatus = SiteWebStatus.Finished;
 
-                // Record the exact materialized run + report digest so repeated report exports reuse tables read-only.
+                // Record the exact materialized run + report digest + version so repeated exports reuse tables read-only.
                 await db.Properties
                     .Where(p => p.ScanId == assessment &&
-                                (p.Name == MaterializedRunIdProperty || p.Name == MaterializedReportDigestProperty))
+                                (p.Name == MaterializedRunIdProperty ||
+                                 p.Name == MaterializedReportDigestProperty ||
+                                 p.Name == MaterializedVersionProperty))
                     .ExecuteDeleteAsync(token);
                 db.Properties.Add(new Property
                 {
@@ -335,6 +344,13 @@ internal sealed partial class PipelineStore
                     Name = MaterializedReportDigestProperty,
                     Type = "System.String",
                     Value = reportDigest,
+                });
+                db.Properties.Add(new Property
+                {
+                    ScanId = assessment,
+                    Name = MaterializedVersionProperty,
+                    Type = "System.String",
+                    Value = CurrentMaterializedVersion,
                 });
                 return true;
             },

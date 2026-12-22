@@ -94,22 +94,59 @@ internal static class ClassicPageAuditAnalysis
     }
 
     /// <summary>
-    /// Checks whether a raw URI path (before query/fragment) contains any '.' or '..' traversal segment or backslash.
+    /// Checks whether a raw URI path (before query/fragment) contains any literal or percent-encoded '.' / '..'
+    /// traversal segment (e.g. '.', '..', '%2e', '%2e%2e', '.%2e', '%2e.') or literal/encoded backslash.
     /// </summary>
     internal static bool HasUnsafePathSegment(ReadOnlySpan<char> rawPath)
     {
         if (rawPath.IndexOf('\\') >= 0) return true;
+        for (int i = 0; i + 2 < rawPath.Length; i++)
+            if (rawPath[i] == '%' && rawPath[i + 1] == '5' && rawPath[i + 2] is 'c' or 'C')
+                return true;
+
         int start = 0;
         while (start <= rawPath.Length)
         {
             int slash = rawPath[start..].IndexOf('/');
             ReadOnlySpan<char> segment = slash < 0 ? rawPath[start..] : rawPath.Slice(start, slash);
-            if (segment.SequenceEqual(".") || segment.SequenceEqual("..")) return true;
+            if (IsDotSegment(segment)) return true;
             if (slash < 0) break;
             start += slash + 1;
         }
 
         return false;
+    }
+
+    /// <summary>Matches a path segment that decodes to '.' or '..' via literal dots and/or %2e/%2E escapes.</summary>
+    private static bool IsDotSegment(ReadOnlySpan<char> segment)
+    {
+        if (segment.IsEmpty) return false;
+        int dots = 0;
+        int pos = 0;
+        while (pos < segment.Length)
+        {
+            if (segment[pos] == '.')
+            {
+                dots++;
+                pos++;
+            }
+            else if (pos + 2 < segment.Length &&
+                     segment[pos] == '%' &&
+                     segment[pos + 1] == '2' &&
+                     segment[pos + 2] is 'e' or 'E')
+            {
+                dots++;
+                pos += 3;
+            }
+            else
+            {
+                return false;
+            }
+
+            if (dots > 2) return false;
+        }
+
+        return dots is 1 or 2;
     }
 
     /// <summary>

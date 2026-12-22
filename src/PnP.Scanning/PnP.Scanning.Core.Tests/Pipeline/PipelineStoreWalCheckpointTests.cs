@@ -369,4 +369,70 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         SnapshotInfo sealedInfo = await writer.SealAsync(CancellationToken.None);
         Assert.True(sealedInfo.MemberCount > 0);
     }
+
+    /// <summary>
+    /// Round 2 Issue 3: Byte-bounded prefix streaming handles multi-MiB stored BLOBs (such as AuditPage receipts)
+    /// across both CollectionJournal and sealed SnapshotReader without loading 64 full BLOBs into memory at once.
+    /// </summary>
+    [Fact]
+    public async Task ReadByPrefixAsync_streams_multi_mib_observations_in_byte_bounded_batches()
+    {
+        using StoreCase data = new("wal-prefix-large-blobs");
+        (Guid assessment, Guid snapshot, Guid run, ISnapshotWriter writer) = await data.UnsealedAsync(records: []);
+        ICollectionJournal journal = data.Store.CollectionJournal(assessment, snapshot, run);
+        byte[] largeBlob = new byte[3 * 1024 * 1024]; // 3 MiB per observation (exceeds 4 MiB batch cap after 2 rows)
+        Array.Fill(largeBlob, (byte)'X');
+
+        const int count = 4;
+        for (int i = 0; i < count; i++)
+        {
+            largeBlob[0] = (byte)('0' + i);
+            CollectedObservation obs = new(
+                Guid.NewGuid(),
+                $"AuditPage:0|{i:D4}",
+                null,
+                AcquisitionStatus.Complete,
+                VersionedJson.From(new { kind = "AuditPage", index = i }),
+                largeBlob,
+                null);
+            await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
+        }
+
+        // Verify collection-side byte-bounded prefix stream.
+        List<(string Id, int Length, byte First)> journalRead = [];
+        await foreach (CollectedObservation item in journal.ReadByPrefixAsync("AuditPage:0|", CancellationToken.None))
+            journalRead.Add((item.SourceIdentity, item.RawBytes!.Length, item.RawBytes[0]));
+        Assert.Equal(count, journalRead.Count);
+        for (int i = 0; i < count; i++)
+        {
+            Assert.Equal($"AuditPage:0|{i:D4}", journalRead[i].Id);
+            Assert.Equal(largeBlob.Length, journalRead[i].Length);
+            Assert.Equal((byte)('0' + i), journalRead[i].First);
+        }
+
+        // Seal snapshot and verify snapshot-side byte-bounded prefix stream.
+        await writer.SealAsync(CancellationToken.None);
+        ISnapshotReader reader = data.Store.SnapshotReader(assessment, snapshot);
+        try
+        {
+            List<(string Id, int Length, byte First)> snapshotRead = [];
+            await foreach (SourceRecord item in reader.ReadByPrefixAsync("AuditPage:0|", CancellationToken.None))
+            {
+                byte[] bytes = item.Artifact.GetBytes()!;
+                snapshotRead.Add((item.SourceIdentity, bytes.Length, bytes[0]));
+            }
+
+            Assert.Equal(count, snapshotRead.Count);
+            for (int i = 0; i < count; i++)
+            {
+                Assert.Equal($"AuditPage:0|{i:D4}", snapshotRead[i].Id);
+                Assert.Equal(largeBlob.Length, snapshotRead[i].Length);
+                Assert.Equal((byte)('0' + i), snapshotRead[i].First);
+            }
+        }
+        finally
+        {
+            (reader as IDisposable)?.Dispose();
+        }
+    }
 }

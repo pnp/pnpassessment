@@ -503,11 +503,14 @@ internal sealed partial class PipelineStore
         {
             if (pinned == null) await OpenAsync(cancellationToken);
             string upper = NextPrefix(identityPrefix);
-            const int batchSize = 64;
+            const int maxBatchRows = 32;
+            const long maxBatchBytes = 4L * 1024 * 1024;
             string? afterIdentity = null;
             while (true)
             {
-                SourceRecord[] batch;
+                List<SourceRecord> batch = new();
+                long batchBytes = 0;
+                bool stoppedEarlyByBytes = false;
                 using (await store.EnterReadAsync(assessmentId, cancellationToken))
                 using (var db = store.CreateContext(assessmentId, readOnly: true))
                 await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
@@ -520,17 +523,29 @@ internal sealed partial class PipelineStore
                                     string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), upper) < 0);
                     if (afterIdentity != null)
                         query = query.Where(x => string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), afterIdentity) > 0);
-                    List<SourceObservationRow> rows = await query
-                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
-                        .Take(batchSize)
-                        .ToListAsync(cancellationToken);
-                    batch = new SourceRecord[rows.Count];
-                    for (int i = 0; i < rows.Count; i++)
-                        batch[i] = ValidateAndDetachObservation(seal, rows[i], pinned!);
+                    // Stream one row at a time within the bounded lease/transaction, immediately detaching and dropping
+                    // the entity's RawBytes reference so multi-MiB observations never double-buffer an entire batch.
+                    await foreach (SourceObservationRow row in query
+                                       .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+                                       .Take(maxBatchRows)
+                                       .AsAsyncEnumerable()
+                                       .WithCancellation(cancellationToken))
+                    {
+                        long rowBytes = row.Length ?? row.RawBytes?.LongLength ?? 0;
+                        SourceRecord detached = ValidateAndDetachObservation(seal, row, pinned!);
+                        row.RawBytes = null;
+                        batch.Add(detached);
+                        batchBytes += rowBytes;
+                        if (batchBytes >= maxBatchBytes)
+                        {
+                            stoppedEarlyByBytes = true;
+                            break;
+                        }
+                    }
                 }
 
                 foreach (SourceRecord item in batch) yield return item;
-                if (batch.Length < batchSize) break;
+                if (batch.Count == 0 || (!stoppedEarlyByBytes && batch.Count < maxBatchRows)) break;
                 afterIdentity = batch[^1].SourceIdentity;
             }
         }
