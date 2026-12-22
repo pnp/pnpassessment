@@ -88,6 +88,129 @@ public sealed class ClassicPagesRefactorEquivalenceTests
             });
     }
 
+    /// <summary>
+    /// R2 #6: Many-site report finalization spills site-level scope discovery into bounded chunks (&lt;= 1,000 rows each)
+    /// rather than retaining all site discovery rows in one giant Scope payload, while computing exact Summary totals.
+    /// </summary>
+    [Fact]
+    public async Task Many_site_finalization_spills_scope_discovery_into_bounded_chunks()
+    {
+        const int siteCount = 1150;
+        string[] siteUrls = Enumerable.Range(0, siteCount)
+            .Select(i => $"https://contoso.sharepoint.com/sites/many-{i:D4}")
+            .ToArray();
+        SiteCollectionScope[] sites = siteUrls
+            .Select((url, idx) => new SiteCollectionScope(
+                url,
+                idx == 0 ? [new(url, "/", "STS#0")] : [],
+                idx == 0 ? SourceReadState.Complete : new SourceReadState("Denied", "403"),
+                [
+                    new DiscoveryEvidence
+                    {
+                        ScanId = Assessment,
+                        SiteUrl = url,
+                        WebUrl = "",
+                        RecordKey = $"template-policy:{idx:D4}",
+                        RowType = DiscoveryRowType.Scope,
+                        ScopeType = "WebTemplate",
+                        ObservationMethod = "SiteEnumeration",
+                        DiscoveryStatus = "Complete",
+                        EvidenceJson = "{\"template\":\"STS#0\",\"policy\":\"enumerated\"}",
+                        ObservedAtUtc = Observed,
+                    },
+                ]))
+            .ToArray();
+        string firstWebKey = CollectionJson.WebKey(siteUrls[0], "/");
+        WebFacts firstWeb = new(
+            siteUrls[0],
+            "/",
+            "STS#0",
+            SiteId,
+            WebId,
+            Observed,
+            [],
+            [],
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            0,
+            null,
+            SourceReadState.NotAttempted,
+            SourceReadState.Complete);
+        DiscoveryEvidence selection = new()
+        {
+            ScanId = Assessment,
+            SiteUrl = "",
+            WebUrl = "",
+            RecordKey = "assessment:site-selection",
+            RowType = DiscoveryRowType.Scope,
+            ScopeType = "SiteSelection",
+            ObservationMethod = "SiteList",
+            DiscoveryStatus = "Complete",
+            ExpectedChildCount = siteCount,
+            ObservedChildCount = siteCount,
+            ObservedAtUtc = Observed,
+        };
+        ClassicCollectionScope scope = new(
+            siteUrls,
+            sites,
+            true,
+            new ClassicCollectionOptions(false, true, true, false, 14),
+            Observed,
+            Observed,
+            [selection],
+            ClassicComponentsRequested: false);
+        MemorySnapshot snapshot = new(
+        [
+            Record(1, "CollectionScope", "assessment", scope),
+            Record(2, "WebFacts", firstWebKey, firstWeb),
+            Record(3, "FileInventory", firstWebKey, new WebFileInventory(siteUrls[0], "/", [], [])),
+            Record(4, "ListItemQueries", firstWebKey, new WebListItemQueries(siteUrls[0], "/", [], SourceReadState.Complete)),
+        ]);
+
+        ClassicPageAnalysisModule module = new();
+        await module.PrepareAsync(snapshot, default);
+        await module.FinalizeAsync(snapshot, snapshot, snapshot, VersionedJson.Empty, default);
+
+        AnalysisReportRow[] discoveryChunks = snapshot.Reports
+            .Where(r => r.Kind == "ClassicCompatibilityDiscovery")
+            .ToArray();
+        Assert.True(discoveryChunks.Length >= 2, "Expected site-level discovery to spill across bounded chunks.");
+        int chunkedRows = 0;
+        foreach (AnalysisReportRow chunk in discoveryChunks)
+        {
+            int count = chunk.Payload.Value.GetArrayLength();
+            Assert.InRange(count, 1, 1000);
+            chunkedRows += count;
+        }
+
+        Assert.Equal(siteCount * 2, chunkedRows);
+        AnalysisReportRow scopeReport = Assert.Single(snapshot.Reports, r => r.Kind == "ClassicCompatibilityScope");
+        JsonElement[] inlineDiscovery = scopeReport.Payload.Value
+            .GetProperty("ScopeDiscovery")
+            .EnumerateArray()
+            .ToArray();
+        Assert.True(inlineDiscovery.Length <= 5, "Scope payload should retain only assessment-level rows after spill.");
+        // R3 #7: Verify the compacted Scope itself drops per-site Webs and enumeration Evidence arrays after spill.
+        foreach (JsonElement serializedSite in scopeReport.Payload.Value
+                     .GetProperty("Scope")
+                     .GetProperty("SiteCollections")
+                     .EnumerateArray())
+        {
+            Assert.Equal(0, serializedSite.GetProperty("Webs").GetArrayLength());
+            Assert.Equal(0, serializedSite.GetProperty("Evidence").GetArrayLength());
+        }
+        JsonElement summaryRow = Assert.Single(
+            inlineDiscovery,
+            row => row.GetProperty("RecordKey").GetString() == "summary:coverage");
+        Assert.Equal("Incomplete", summaryRow.GetProperty("DiscoveryStatus").GetString());
+        using JsonDocument evidence = JsonDocument.Parse(summaryRow.GetProperty("EvidenceJson").GetString()!);
+        Assert.Equal(siteCount - 1, evidence.RootElement.GetProperty("incompleteScopeCount").GetInt32());
+        Assert.Equal(siteCount - 1, evidence.RootElement.GetProperty("incompleteSiteCollectionCount").GetInt32());
+    }
+
     /// <summary>Preserves null, omitted, failed, conflicting, multiline and time evidence through one pure consolidation algorithm.</summary>
     [Fact]
     public void Physical_evidence_merge_keeps_the_baseline_bytes_and_does_not_mutate_inputs()

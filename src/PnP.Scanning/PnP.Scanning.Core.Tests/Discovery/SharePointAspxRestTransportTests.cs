@@ -980,6 +980,135 @@ public sealed class SharePointAspxRestTransportTests
         fixture.Delays.Should().BeEmpty();
     }
 
+    /// <summary>
+    /// Under a policy that retries them, as the collection's does, a gateway timeout (HTTP 504) is sent again after the
+    /// policy's back-off with a budget of its own, and the host is not held.
+    /// </summary>
+    [Fact]
+    public async Task A_gateway_timeout_is_sent_again_after_the_back_off_without_holding_the_host()
+    {
+        using var fixture = new TransportFixture(5, TimeSpan.FromMinutes(10), 3);
+        fixture.Enqueue(HttpStatusCode.GatewayTimeout);
+        fixture.Enqueue(HttpStatusCode.OK);
+
+        var page = await fixture.ReadAsync();
+
+        page.Outcome.Should().Be(DiscoveryTerminalOutcome.Complete);
+        page.AttemptCount.Should().Be(2);
+        page.AttemptLimit.Should().Be(5);
+        fixture.Delays.Should().Equal(TimeSpan.FromSeconds(1));
+        fixture.Handler.Requests.Should().HaveCount(2);
+        fixture.Policy.HoldRemaining(RequestUri.Authority).Should().Be(TimeSpan.Zero);
+        fixture.Responses.Should().OnlyContain(response => response.Disposed);
+    }
+
+    /// <summary>A gateway timeout with Retry-After waits as the server directs before the request is sent again.</summary>
+    [Fact]
+    public async Task A_gateway_timeout_waits_the_servers_retry_after()
+    {
+        using var fixture = new TransportFixture(5, TimeSpan.FromMinutes(10), 3);
+        fixture.Enqueue(HttpStatusCode.GatewayTimeout, retryAfter: "7");
+        fixture.Enqueue(HttpStatusCode.OK);
+
+        var page = await fixture.ReadAsync();
+
+        page.Outcome.Should().Be(DiscoveryTerminalOutcome.Complete);
+        fixture.Delays.Should().Equal(TimeSpan.FromSeconds(7));
+    }
+
+    /// <summary>A request that keeps ending by a gateway timeout is sent again three times, then given up as it ended.</summary>
+    [Fact]
+    public async Task A_gateway_timeout_is_sent_again_at_most_three_times()
+    {
+        using var fixture = new TransportFixture(5, TimeSpan.FromMinutes(10), 3);
+        for (int index = 0; index < 4; index++) fixture.Enqueue(HttpStatusCode.GatewayTimeout);
+
+        var page = await fixture.ReadAsync();
+
+        page.Outcome.Should().Be(DiscoveryTerminalOutcome.Failed);
+        page.StatusCode.Should().Be(HttpStatusCode.GatewayTimeout);
+        page.AttemptCount.Should().Be(4);
+        fixture.Delays.Should().Equal(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4));
+        fixture.Handler.Requests.Should().HaveCount(4);
+    }
+
+    /// <summary>
+    /// A request whose budget ran out while its answer was read is sent again with a new budget after the back-off, and
+    /// the next attempt counts on from the first.
+    /// </summary>
+    [Fact]
+    public async Task A_timeout_is_sent_again_with_a_new_budget()
+    {
+        using var fixture = new TransportFixture(5, TimeSpan.FromMinutes(10), 3);
+        fixture.Enqueue(HttpStatusCode.OK);
+        fixture.Enqueue(HttpStatusCode.OK);
+        fixture.Streams[0].BeforeRead = () => fixture.Clock.Advance(TimeSpan.FromSeconds(20));
+
+        var page = await fixture.ReadAsync();
+
+        page.Outcome.Should().Be(DiscoveryTerminalOutcome.Complete);
+        page.Items.Should().ContainSingle();
+        page.AttemptCount.Should().Be(2);
+        fixture.Delays.Should().Equal(TimeSpan.FromSeconds(1));
+        fixture.Streams[0].Disposed.Should().BeTrue();
+        fixture.Handler.Requests.Should().HaveCount(2);
+    }
+
+    /// <summary>The retries of timeouts stay within the attempt limit of the policy.</summary>
+    [Fact]
+    public async Task Timeouts_are_sent_again_within_the_attempt_limit()
+    {
+        using var fixture = new TransportFixture(2, TimeSpan.FromMinutes(10), 3);
+        fixture.Handler.SendError = new TaskCanceledException("offline HTTP timeout");
+
+        var page = await fixture.ReadAsync();
+
+        page.ErrorCode.Should().Be("json_response_timeout");
+        page.AttemptCount.Should().Be(2);
+        page.AttemptLimit.Should().Be(2);
+        fixture.Handler.Requests.Should().HaveCount(2);
+        fixture.Delays.Should().Equal(TimeSpan.FromSeconds(1));
+    }
+
+    /// <summary>
+    /// M6: Transient transport failures (HttpRequestException) and interrupted streams (IOException) are retried under
+    /// the collection policy and stop at the policy's retry/attempt limit.
+    /// </summary>
+    [Fact]
+    public async Task Transport_failures_and_incomplete_streams_are_retried_within_policy_limits()
+    {
+        // Connection reset (HttpRequestException) fails once then succeeds on retry.
+        using var resetFixture = new TransportFixture(5, TimeSpan.FromMinutes(10), 3);
+        resetFixture.Enqueue(HttpStatusCode.OK);
+        resetFixture.Handler.BeforeSend = attempt =>
+            resetFixture.Handler.SendError = attempt == 1 ? new HttpRequestException("connection reset") : null;
+        var recoveredReset = await resetFixture.ReadAsync();
+        recoveredReset.Outcome.Should().Be(DiscoveryTerminalOutcome.Complete);
+        recoveredReset.AttemptCount.Should().Be(2);
+        resetFixture.Handler.Requests.Should().HaveCount(2);
+        resetFixture.Delays.Should().Equal(TimeSpan.FromSeconds(1));
+
+        // Verify repeated HttpRequestException respects attempt limit (2 attempts).
+        using var cappedReset = new TransportFixture(2, TimeSpan.FromMinutes(10), 3);
+        cappedReset.Handler.SendError = new HttpRequestException("connection reset");
+        var failedReset = await cappedReset.ReadAsync();
+        failedReset.ErrorCode.Should().Be("json_transport_failure");
+        failedReset.AttemptCount.Should().Be(2);
+        cappedReset.Handler.Requests.Should().HaveCount(2);
+        cappedReset.Delays.Should().Equal(TimeSpan.FromSeconds(1));
+
+        // Interrupted response stream (IOException) fails once then succeeds on retry.
+        using var streamFixture = new TransportFixture(5, TimeSpan.FromMinutes(10), 3);
+        streamFixture.Enqueue(HttpStatusCode.OK);
+        streamFixture.Enqueue(HttpStatusCode.OK);
+        streamFixture.Streams[0].BeforeRead = () => throw new IOException("premature EOF");
+        var recovered = await streamFixture.ReadAsync();
+        recovered.Outcome.Should().Be(DiscoveryTerminalOutcome.Complete);
+        recovered.AttemptCount.Should().Be(2);
+        streamFixture.Handler.Requests.Should().HaveCount(2);
+        streamFixture.Delays.Should().Equal(TimeSpan.FromSeconds(1));
+    }
+
     /// <summary>Exercises GetPageAsync through an offline SDK context and proves discovery disposes only its owned HTTP client and granted context.</summary>
     [Theory]
     [InlineData(false)]
@@ -1066,11 +1195,11 @@ public sealed class SharePointAspxRestTransportTests
 
         /// <summary>Connects a scripted handler and deterministic delay to the real bounded-reader seam.</summary>
         internal TransportFixture(int attemptLimit = SharePointRestThrottlePolicy.DefaultAttemptLimit,
-            TimeSpan serverWaitLimit = default)
+            TimeSpan serverWaitLimit = default, int transientRetryLimit = 0)
         {
             Handler = new QueueHandler(Clock);
             Http = new HttpClient(Handler);
-            Policy = new SharePointRestThrottlePolicy(attemptLimit, Clock, DelayAsync, serverWaitLimit);
+            Policy = new SharePointRestThrottlePolicy(attemptLimit, Clock, DelayAsync, serverWaitLimit, transientRetryLimit);
         }
 
         /// <summary>Queues a disposable in-memory JSON response with optional untrusted Retry-After header evidence.</summary>

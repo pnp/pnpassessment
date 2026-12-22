@@ -97,6 +97,72 @@ internal sealed class PnPContextSharePointAspxRestClient : ISharePointAspxRestCl
         CancellationToken cancellationToken = default,
         SharePointRestThrottlePolicy throttlePolicy = null)
     {
+        // A timeout or a gateway timeout (HTTP 504) is the request's, not the host's: under a policy that retries them,
+        // the request is sent again with the full budget after the policy's back-off, or the server's Retry-After,
+        // within the policy's attempt limit, and no host is held.
+        SharePointRestThrottlePolicy policy = throttlePolicy ?? SharePointRestThrottlePolicy.Default;
+        int attemptsUsed = 0;
+        for (int retries = 0;; retries++)
+        {
+            SharePointRestPage page = await ReadBoundedAttemptsAsync(
+                    client,
+                    web,
+                    uri,
+                    authenticate,
+                    maxBytes,
+                    timeout,
+                    cancellationToken,
+                    policy,
+                    attemptsUsed)
+                .ConfigureAwait(false);
+            if (!IsTransientFailure(page) || retries >= policy.TransientRetryLimit ||
+                page.AttemptCount >= policy.AttemptLimit)
+                return page;
+            TimeSpan wait = page.RetryAfter ?? SharePointRestThrottlePolicy.Backoff(page.AttemptCount);
+            if (wait > SharePointRestThrottlePolicy.TransientWaitLimit) return page;
+            Serilog.Log.Warning(
+                "[Retry] request {Request} ended {Code} after attempt {Attempt} of {Limit} and is sent again in " +
+                "{Seconds} seconds",
+                uri,
+                page.ErrorCode,
+                page.AttemptCount,
+                page.AttemptLimit,
+                (int)Math.Ceiling(wait.TotalSeconds));
+            await policy.DelayAsync(wait, cancellationToken).ConfigureAwait(false);
+            attemptsUsed = page.AttemptCount;
+        }
+    }
+
+    /// <summary>
+    /// Identifies a request that ended by a transient transport or gateway error: a timeout (its budget ran out before
+    /// its answer was read), a gateway timeout (HTTP 504), a transport failure (connection reset/network error), or an
+    /// interrupted response stream. None of these say anything about what the request asks, so sending it again can
+    /// answer it.
+    /// </summary>
+    internal static bool IsTransientFailure(SharePointRestPage page) =>
+        page is
+        {
+            Outcome: DiscoveryTerminalOutcome.Truncated,
+            ErrorCode: JsonReadErrors.Timeout or JsonReadErrors.IncompleteStream
+        } ||
+        page is { Outcome: DiscoveryTerminalOutcome.Failed, ErrorCode: JsonReadErrors.TransportFailure } ||
+        page is { Outcome: DiscoveryTerminalOutcome.Failed, StatusCode: HttpStatusCode.GatewayTimeout };
+
+    /// <summary>
+    /// Sends one request with its throttling retries (HTTP 429 and 503), counting attempts on from
+    /// <paramref name="attemptsUsed"/> so every attempt of a request stays within the policy's attempt limit.
+    /// </summary>
+    private static async Task<SharePointRestPage> ReadBoundedAttemptsAsync(
+        HttpClient client,
+        Uri web,
+        Uri uri,
+        Func<HttpRequestMessage, CancellationToken, Task> authenticate,
+        int maxBytes,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken,
+        SharePointRestThrottlePolicy throttlePolicy,
+        int attemptsUsed)
+    {
         SharePointAspxUrlPolicy.ValidateWeb(web);
         if (uri == null || !uri.IsAbsoluteUri || uri.Scheme != "https" || !uri.IsDefaultPort ||
             !string.Equals(uri.Authority, web.Authority, StringComparison.OrdinalIgnoreCase) ||
@@ -125,7 +191,7 @@ internal sealed class PnPContextSharePointAspxRestClient : ISharePointAspxRestCl
             BoundedJsonErrorSchema,
             DiscoveryTerminalOutcome.Unknown,
             ReceivedAtUtc: policy.Clock.GetUtcNow(),
-            AttemptCount: 0,
+            AttemptCount: attemptsUsed,
             AttemptLimit: policy.AttemptLimit);
         CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(budget);
@@ -327,6 +393,17 @@ internal sealed class PnPContextSharePointAspxRestClient : ISharePointAspxRestCl
                             evidence.ReceivedAtUtc,
                             evidence.AttemptCount,
                             evidence.AttemptLimit);
+                        if (response.StatusCode == HttpStatusCode.GatewayTimeout && response.Headers.RetryAfter != null)
+                        {
+                            page = page with
+                            {
+                                RetryAfter = policy.GetRetryDelay(
+                                    response,
+                                    evidence.ReceivedAtUtc,
+                                    evidence.AttemptCount)
+                            };
+                        }
+
                         deadline.Token.ThrowIfCancellationRequested();
                         return policy.Clock.GetElapsedTime(started) >= budget
                             ? JsonFailure(

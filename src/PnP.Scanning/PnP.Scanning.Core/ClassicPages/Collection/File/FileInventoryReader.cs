@@ -121,15 +121,73 @@ internal sealed class FileInventoryReader(
                     Properties = new Dictionary<string, object> { ["PipelineAssessmentId"] = context.AssessmentId }
                 });
             using ClassicContentReader.CsomLease? csom = ClassicContentReader.Csom(pnp, services, token);
+            // Resolve omitted ListItemIds (from reduced folder listings) BEFORE role classification and source reads
+            // so a content page hosting a hidden list view is never mistaken for a list's own view page.
+            HashSet<(Guid SiteCollectionId, Guid FileUniqueId)> omittedItemFiles = [];
+            foreach (DiscoveryEvidence candidate in rows.Values.Where(row =>
+                         row.RowType == DiscoveryRowType.Page &&
+                         row.ListId != null &&
+                         row.ListItemId == null &&
+                         (!string.IsNullOrWhiteSpace(row.Url) || row.FileUniqueId is Guid fid && fid != Guid.Empty) &&
+                         SetupPathEvidence.HasCode(row.ErrorCodes, SetupPathEvidence.ListItemNotReadCode)))
+            {
+                FilePageSourceReader.ListItemIdLookupResult lookup =
+                    await FilePageSourceReader.TryResolveListItemIdAsync(
+                        csom.Context,
+                        candidate.Url ?? string.Empty,
+                        candidate.FileUniqueId,
+                        token);
+                if (lookup.ListItemId is int foundId)
+                {
+                    candidate.ListItemId = foundId;
+                    candidate.ErrorCodes = SetupPathEvidence.RemoveCode(
+                        candidate.ErrorCodes,
+                        SetupPathEvidence.ListItemNotReadCode);
+                    if (candidate.SiteCollectionId is Guid sid && candidate.FileUniqueId is Guid fid &&
+                        files.TryGetValue((sid, fid), out PhysicalFileFacts? physical))
+                    {
+                        physical.ListItemId = foundId;
+                    }
+                }
+                else if (lookup.ConfirmedAbsent)
+                {
+                    candidate.ErrorCodes = SetupPathEvidence.RemoveCode(
+                        candidate.ErrorCodes,
+                        SetupPathEvidence.ListItemNotReadCode);
+                }
+                else
+                {
+                    if (lookup.ChangedDuringScan)
+                    {
+                        AssessmentWebDiscovery.AddError(
+                            candidate,
+                            "PageItemMetadata",
+                            DiscoveryGapCodes.ChangedDuringScan,
+                            lookup.Failure?.Error ?? "File UniqueId changed between discovery and list-item recovery.");
+                    }
+
+                    AssessmentWebDiscovery.AddError(
+                        candidate,
+                        "PageItemMetadata",
+                        SetupPathEvidence.LookupFailedCode(lookup.Failure?.Status ?? "Failed"),
+                        lookup.Failure?.Error ?? lookup.Failure?.Status);
+                    if (candidate.SiteCollectionId is Guid sid && candidate.FileUniqueId is Guid fid)
+                    {
+                        omittedItemFiles.Add((sid, fid));
+                    }
+                }
+            }
+
             AspxPageEnricher? enricher = new AspxPageEnricher(pnp, csom.Context, new Uri(web.SiteUrl), uri);
             if (!ClassicPageModule.Options(context.Options).HomePageOnly) await enricher.LoadRolesAsync(token);
             foreach (PhysicalFileFacts? file in
                      files.Values.Where(f => SharePointAspxUrlPolicy.IsAspxPath(f.ServerRelativeUrl)))
             {
+                bool itemIdOmitted = omittedItemFiles.Contains((file.SiteCollectionId, file.FileUniqueId));
                 string fullEvidenceJson = await journal.ReadOrAcquireAsync(
                     "AspxSource",
                     file.SiteCollectionId.ToString("D") + "|" + file.FileUniqueId.ToString("D"),
-                    () => enricher.ReadAsync(file, token),
+                    () => enricher.ReadAsync(file, token, itemIdOmitted),
                     token,
                     json => IsSettledSource(
                         System.Text.Json.JsonSerializer.Deserialize<AspxPageEvidence>(json)!.SourceReadState)

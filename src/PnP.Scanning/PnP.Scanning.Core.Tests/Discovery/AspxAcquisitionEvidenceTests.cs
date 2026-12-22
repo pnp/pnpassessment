@@ -79,6 +79,32 @@ public sealed class AspxAcquisitionEvidenceTests : IClassFixture<ScanContextFixt
         denied.Outcome.Should().Be(DiscoveryTerminalOutcome.Denied);
     }
 
+    /// <summary>
+    /// A request that ended without a response (a transport failure, or a timeout before the answer) has no HTTP status:
+    /// that is its evidence, not a broken chain, so its listing keeps its own outcome. A receipt without a status and
+    /// without such a code is still a gap.
+    /// </summary>
+    [Theory]
+    [InlineData("transport_failure", DiscoveryTerminalOutcome.Failed)]
+    [InlineData("json_transport_failure", DiscoveryTerminalOutcome.Failed)]
+    [InlineData("json_response_timeout", DiscoveryTerminalOutcome.Truncated)]
+    public void A_request_without_a_response_keeps_the_outcome_of_its_listing(
+        string code,
+        DiscoveryTerminalOutcome outcome)
+    {
+        AspxPaginationValidation ended = AspxPaginationContract.Validate(
+            new[] { Page(0, null, null, terminal: true) with { HttpStatusCode = null, ErrorCode = code } },
+            outcome);
+        AspxPaginationValidation silent = AspxPaginationContract.Validate(
+            new[] { Page(0, null, null, terminal: true) with { HttpStatusCode = null } },
+            outcome);
+
+        ended.GapCodes.Should().BeEmpty();
+        ended.Outcome.Should().Be(outcome);
+        silent.GapCodes.Should().Contain("pagination_http_status_missing_without_transport_error");
+        silent.Outcome.Should().Be(DiscoveryTerminalOutcome.Unknown);
+    }
+
     /// <summary>Verifies pagination evidence hashes continuation values.</summary>
     [Fact]
     public void Pagination_evidence_hashes_continuation_values()

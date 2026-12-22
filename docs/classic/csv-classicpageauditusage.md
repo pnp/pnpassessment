@@ -11,9 +11,11 @@ site's audit data could not be fully collected) a site-level summary row that su
 It reports how often each classic page was **viewed, created and edited** during the queried audit window,
 based on data from the **Microsoft Graph audit log** (`security/auditLog/queries`).
 
-The file is only generated when audit log usage collection runs — that is, when `--skipusageinformation`
-is **not** specified and the Entra app has the `AuditLogsQuery-SharePoint.Read.All` Microsoft Graph
-application permission (see [requirements](requirements.md)).
+The file is only generated when audit log usage collection runs — that is, when the assessment includes
+`Pages`, `--skipusageinformation` is **not** specified and the Entra app has the
+`AuditLogsQuery-SharePoint.Read.All` Microsoft Graph application permission (see [requirements](requirements.md)).
+An assessment of the other Classic components alone (for example `--classicinclude Lists InfoPath Extensibility`)
+sends no usage query and does not wait for one.
 
 The assessment sends its usage queries once it has found the sites, before it reads the first one, and checks
 them once a minute while it reads the sites. The audit window ends when the assessment starts. A query that the

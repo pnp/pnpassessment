@@ -57,7 +57,7 @@ internal static class FilePageProjection
                     SiteUrl = web.SiteUrl,
                     WebUrl = web.WebUrl,
                     ListId = source.ListId,
-                    ListItemId = discovered.ListItemId,
+                    ListItemId = result.Discovery?.ListItemId ?? discovered.ListItemId,
                     ListTitle = source.ListTitle,
                     ListUrl = source.ListUrl,
                     PageUrl = discovered.Url,
@@ -91,6 +91,20 @@ internal static class FilePageProjection
     {
         // The analysis mutates only a detached projection, never the source facts.
         DiscoveryEvidence? row = JsonSerializer.Deserialize<DiscoveryEvidence>(JsonSerializer.Serialize(discovered))!;
+        // When enrichment recovered a backing list item ID that a reduced folder listing had omitted, reconcile it
+        // onto the detached discovery row after validating site, file and list identities so item-backed analysis runs.
+        if (row.ListItemId == null &&
+            !source.FileLevelOnly &&
+            source.FileFacts is { ListItemId: > 0 } recoveredFacts &&
+            recoveredFacts.SiteCollectionId == row.SiteCollectionId &&
+            recoveredFacts.FileUniqueId == row.FileUniqueId &&
+            (row.ListId == null || recoveredFacts.ListId == null || recoveredFacts.ListId == row.ListId))
+        {
+            row.ListItemId = recoveredFacts.ListItemId;
+            row.ListId ??= recoveredFacts.ListId;
+            row.ErrorCodes = RemoveErrorCode(row.ErrorCodes, "list_item_id_not_read");
+        }
+
         row.HomePage = SnapshotHomePage.ResolveHomePageState(
             row.Url,
             web.WelcomePage,
@@ -118,21 +132,56 @@ internal static class FilePageProjection
 
         if (source.FileLevelOnly)
         {
-            FileLevelPageProjection.ListAssociationState association = FileLevelPageProjection.ClassifyListAssociation(
+            FileLevelPageProjection.ListAssociationState association =
+                row.ListId != null && source.OwningListMatched != true
+                    ? FileLevelPageProjection.ListAssociationState.OwningListUnresolved
+                    : source.ListItemMetadataOmitted
+                        ? FileLevelPageProjection.ListAssociationState.Unknown
+                        : FileLevelPageProjection.ClassifyListAssociation(
+                            row,
+                            source.OwningListMatched == true,
+                            source.ListRootFolderUrls);
+            ClassicPageRow? filePage = FileLevelPageProjection.Project(
                 row,
-                source.OwningListMatched == true,
-                source.ListRootFolderUrls);
-            ClassicPageRow? filePage = FileLevelPageProjection.Project(row, association);
+                association,
+                source.ListItemMetadataOmitted);
             if (filePage == null) return new(null, [], row, false);
+            if (source.ListItemMetadataOmitted && !source.MetadataState.Succeeded)
+                AddError(row, "PageItemMetadata", source.MetadataState);
             ClassicPageWebPartRow[] fileParts = [];
             string? fileError = null;
-            if (source.WebPartsState.Succeeded)
+            if (ClassicWebPartReadStates.Read(source.WebPartsState))
             {
                 try
                 {
-                    fileParts = PageWebPartProjection.Build(filePage, source, options.ExportWebPartProperties)
+                    List<string> partErrors = [];
+                    fileParts = PageWebPartProjection.Build(
+                            filePage,
+                            source,
+                            options.ExportWebPartProperties,
+                            partErrors: partErrors)
                         .ToArray();
-                    if (fileParts.Length > 0) PageMappingCalculator.ApplyMapping(filePage, fileParts, mapping);
+                    if (partErrors.Count > 0 && partErrors.Count == fileParts.Length)
+                    {
+                        // Every web part on the page had unreadable export XML; preserve the page-level failure.
+                        fileParts = [];
+                        fileError = string.Join("; ", partErrors);
+                        row.AssessmentStatus = "Failed";
+                        AddError(row, "WebPartAssessment", new("Failed", fileError));
+                    }
+                    else
+                    {
+                        if (fileParts.Length > 0) PageMappingCalculator.ApplyMapping(filePage, fileParts, mapping);
+                        AddUnreadProperties(row, source.WebPartsState);
+                        if (partErrors.Count > 0)
+                        {
+                            fileError = string.Join("; ", partErrors);
+                            AddError(
+                                row,
+                                ClassicWebPartReadStates.ExportXmlStage,
+                                new(ClassicWebPartReadStates.ExportXmlUnreadableCode, fileError));
+                        }
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -218,12 +267,37 @@ internal static class FilePageProjection
         string? error = null;
         if (type is ClassicPageRules.WebPartPage or ClassicPageRules.WikiPage or ClassicPageRules.PublishingPage)
         {
-            if (source.WebPartsState.Succeeded)
+            if (ClassicWebPartReadStates.Read(source.WebPartsState))
             {
                 try
                 {
-                    parts = PageWebPartProjection.Build(page, source, options.ExportWebPartProperties).ToArray();
-                    PageMappingCalculator.ApplyMapping(page, parts, mapping);
+                    List<string> partErrors = [];
+                    parts = PageWebPartProjection.Build(
+                            page,
+                            source,
+                            options.ExportWebPartProperties,
+                            partErrors: partErrors)
+                        .ToArray();
+                    if (partErrors.Count > 0 && partErrors.Count == parts.Length)
+                    {
+                        parts = [];
+                        error = string.Join("; ", partErrors);
+                        row.AssessmentStatus = "Failed";
+                        AddError(row, "WebPartAssessment", new("Failed", error));
+                    }
+                    else
+                    {
+                        PageMappingCalculator.ApplyMapping(page, parts, mapping);
+                        AddUnreadProperties(row, source.WebPartsState);
+                        if (partErrors.Count > 0)
+                        {
+                            error = string.Join("; ", partErrors);
+                            AddError(
+                                row,
+                                ClassicWebPartReadStates.ExportXmlStage,
+                                new(ClassicWebPartReadStates.ExportXmlUnreadableCode, error));
+                        }
+                    }
                     if (page.HomePage == true)
                     {
                         if (web.CanModernizeState.Succeeded)
@@ -282,6 +356,17 @@ internal static class FilePageProjection
             source.ContentTypeDisplayFormTemplateName);
     }
 
+    /// <summary>Removes one code from a semicolon-delimited discovery error code list without referencing Discovery.</summary>
+    private static string? RemoveErrorCode(string? errorCodes, string code)
+    {
+        if (string.IsNullOrWhiteSpace(errorCodes)) return errorCodes;
+        string[] remaining = errorCodes
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(item => !string.Equals(item, code, StringComparison.Ordinal))
+            .ToArray();
+        return remaining.Length == 0 ? null : string.Join(';', remaining);
+    }
+
     /// <summary>
     /// Reads the captured editor identity unless user information was excluded.
     /// </summary>
@@ -294,6 +379,19 @@ internal static class FilePageProjection
         string? email = field.Value.TryGetProperty("Email", out JsonElement e) ? e.GetString() : null;
         if (!string.IsNullOrEmpty(email)) return email;
         return field.Value.TryGetProperty("LookupValue", out JsonElement lookup) ? lookup.GetString() : null;
+    }
+
+    /// <summary>
+    /// Says on the page's row which web parts SharePoint could not read the properties of, when the web parts were read
+    /// in part. The page is not a failure: its other web parts were read whole and are assessed.
+    /// </summary>
+    private static void AddUnreadProperties(DiscoveryEvidence row, SourceReadState partsState)
+    {
+        if (!ClassicWebPartReadStates.IsPartial(partsState)) return;
+        AddError(
+            row,
+            ClassicWebPartReadStates.PropertiesStage,
+            new(ClassicWebPartReadStates.PropertiesUnreadableCode, partsState.Error));
     }
 
     /// <summary>

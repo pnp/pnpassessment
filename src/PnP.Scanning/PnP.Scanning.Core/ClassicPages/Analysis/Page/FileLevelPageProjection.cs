@@ -65,9 +65,14 @@ internal static class FileLevelPageProjection
         };
 
     /// <summary>
-    /// Builds a file-level page result while preserving missing-association diagnostics.
+    /// Builds a file-level page result while preserving missing-association diagnostics. When
+    /// <paramref name="listItemMetadataOmitted"/> is true, <see cref="ListItemAbsentCode"/> is withheld so the row
+    /// does not contradict <c>list_item_id_not_read</c> by asserting that no backing list item exists.
     /// </summary>
-    internal static ClassicPageRow Project(DiscoveryEvidence row, ListAssociationState association)
+    internal static ClassicPageRow Project(
+        DiscoveryEvidence row,
+        ListAssociationState association,
+        bool listItemMetadataOmitted = false)
     {
         void Error(string code, string detail)
         {
@@ -89,10 +94,12 @@ internal static class FileLevelPageProjection
         else if (association == ListAssociationState.Unknown)
             Error(
                 ListAssociationUnknownCode,
-                "The file lies inside a loaded list, but its list association was not observed.");
+                listItemMetadataOmitted
+                    ? "The file lies inside a loaded list, but ListItemAllFields was omitted and backing item identity could not be resolved."
+                    : "The file lies inside a loaded list, but its list association was not observed.");
         else if (row.ListId == null)
             Error(ListAssociationAbsentCode, "The file is not list-backed; no list-item surface exists to read.");
-        if (row.ListItemId == null)
+        if (row.ListItemId == null && !listItemMetadataOmitted)
             Error(
                 ListItemAbsentCode,
                 "The file has no backing list item; item fields and WikiField are not applicable.");

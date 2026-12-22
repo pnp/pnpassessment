@@ -103,6 +103,34 @@ namespace PnP.Scanning.Core.Tests.Scanners
             request.Properties.Single(p => p.Property == Constants.StartExcludeSiteTemplates).Type.Should().Be("string");
         }
 
+        /// <summary>
+        /// Usage is asked of the audit log only when pages are assessed and usage information is not skipped: an
+        /// assessment of the other Classic components has no page to count usage for.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false, true)]
+        [InlineData(true, true, false)]
+        [InlineData(false, false, false)]
+        [InlineData(false, true, false)]
+        public void Usage_is_collected_only_when_pages_are_assessed(bool pages, bool skipUsageInformation, bool expected)
+        {
+            var request = new StartRequest { Mode = Mode.Classic.ToString() };
+            ClassicStartRequestBuilder.AddClassicProperties(
+                request,
+                pages
+                    ? new[] { ClassicComponent.Pages, ClassicComponent.Lists }
+                    : new[] { ClassicComponent.Lists, ClassicComponent.InfoPath, ClassicComponent.Extensibility },
+                exportWebPartProperties: false,
+                skipUsageInformation: skipUsageInformation,
+                skipUserInformation: false,
+                homePageOnly: false);
+
+            var options = (ClassicOptions)OptionsBase.FromScannerInput(request);
+
+            options.Pages.Should().Be(pages);
+            options.CollectsUsageInformation.Should().Be(expected);
+        }
+
         private static StartRequest ClassicRequest(params (string Key, string Value)[] properties)
         {
             var request = new StartRequest { Mode = Mode.Classic.ToString() };

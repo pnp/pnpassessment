@@ -17,4 +17,5 @@ internal sealed record SharePointRestPage(
     int AttemptCount = 1,
     int AttemptLimit = 1,
     string RequestId = null,
-    string CorrelationId = null);
+    string CorrelationId = null,
+    TimeSpan? RetryAfter = null);
