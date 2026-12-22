@@ -122,6 +122,10 @@
 <td>Completeness of role acquisition, independent of source and item acquisition.</td>
 </tr>
 <tr>
+<td>SetupPath / FileErrorCodes</td>
+<td><code>SetupPath</code> is the template SharePoint serves the file from; empty for a file it never served from a template. <code>setup_path_not_read</code> in <code>FileErrorCodes</code> means the file was found only by the reduced second listing of its folder, which does not read the property bag, so its empty <code>SetupPath</code> is unknown rather than absent. See <a href="csv-discovery.html#listings-the-second-listing-recovered">Listings the second listing recovered</a>.</td>
+</tr>
+<tr>
 <td>Official / OfficialReadState</td>
 <td>Authoritative official-file evidence has its own fields. The current acquisition state is <code>NotAcquired</code>, with an empty Official value. SetupPath, catalog role and handler identity retain their independent meanings.</td>
 </tr>

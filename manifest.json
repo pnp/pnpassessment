@@ -438,7 +438,7 @@
       "output": {
         ".html": {
           "relative_path": "classic/csv-aspx.html",
-          "hash": "pdcZzAROW/guUqNKgslcuA=="
+          "hash": "q4RgdghHXEOo+6+bf4vERA=="
         }
       },
       "is_incremental": false,
@@ -450,7 +450,7 @@
       "output": {
         ".html": {
           "relative_path": "classic/csv-classicpageauditusage.html",
-          "hash": "PVthvDBTyrzSUbSQSRduVQ=="
+          "hash": "mHdPFCSMcEH2GGZe7uG0LA=="
         }
       },
       "is_incremental": false,
@@ -462,7 +462,7 @@
       "output": {
         ".html": {
           "relative_path": "classic/csv-classicpages.html",
-          "hash": "Ej4muQEwGzfsqA4hMi1muA=="
+          "hash": "UryUbQ1s1R9pZ2ZDEBTudA=="
         }
       },
       "is_incremental": false,
@@ -474,7 +474,7 @@
       "output": {
         ".html": {
           "relative_path": "classic/csv-classicpagewebparts.html",
-          "hash": "lJrid2eOyz4CeeWTkAWViA=="
+          "hash": "dnTO7csY9iiZmnyMo2thBQ=="
         }
       },
       "is_incremental": false,
@@ -534,7 +534,7 @@
       "output": {
         ".html": {
           "relative_path": "classic/csv-discovery.html",
-          "hash": "HSGX1oFi7luh5pQqu5ZZgQ=="
+          "hash": "jXPTAhXIsy+JL6XF9pfg3Q=="
         }
       },
       "is_incremental": false,
@@ -582,7 +582,7 @@
       "output": {
         ".html": {
           "relative_path": "classic/requirements.html",
-          "hash": "QFG84cfY/jDN+NaNP8ACiQ=="
+          "hash": "RzfMUCEefPtOVu3z+bcllg=="
         }
       },
       "is_incremental": false,
@@ -625,12 +625,24 @@
       "version": ""
     },
     {
+      "type": "Conceptual",
+      "source_relative_path": "contributing/sharepoint-requests.md",
+      "output": {
+        ".html": {
+          "relative_path": "contributing/sharepoint-requests.html",
+          "hash": "2kIqebMIvbOG45lJBwkloA=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
       "type": "Toc",
       "source_relative_path": "contributing/toc.yml",
       "output": {
         ".html": {
           "relative_path": "contributing/toc.html",
-          "hash": "ECLQ/FVL6WIJMZi9swQQBw=="
+          "hash": "LBXJAXqNEdqNOWvP8ir2FQ=="
         }
       },
       "is_incremental": false,
@@ -1608,7 +1620,7 @@
       "output": {
         ".html": {
           "relative_path": "using-the-assessment-tool/assess-operations.html",
-          "hash": "h2gNIB3BJDuLPGJR6FFw8g=="
+          "hash": "TAUSHceCROJsfKEe55mKBg=="
         }
       },
       "is_incremental": false,
@@ -1620,7 +1632,7 @@
       "output": {
         ".html": {
           "relative_path": "using-the-assessment-tool/assess-report.html",
-          "hash": "IrvdLxKA2S6LNFrBRwvmJg=="
+          "hash": "tYJRqpekVwK/DOJ/R3ZwJA=="
         }
       },
       "is_incremental": false,
@@ -1632,7 +1644,7 @@
       "output": {
         ".html": {
           "relative_path": "using-the-assessment-tool/assess-start.html",
-          "hash": "RuHsyXb6FHlcIeaSoLLXTg=="
+          "hash": "IYenHfXBKtLyD4iPIu5csw=="
         }
       },
       "is_incremental": false,
@@ -1737,7 +1749,7 @@
         "ConceptualDocumentProcessor": {
           "can_incremental": false,
           "incrementalPhase": "build",
-          "total_file_count": 96,
+          "total_file_count": 97,
           "skipped_file_count": 0
         },
         "ResourceDocumentProcessor": {

@@ -82,9 +82,11 @@
 site's audit data could not be fully collected) a site-level summary row that surfaces the coverage gap.
 It reports how often each classic page was <strong>viewed, created and edited</strong> during the queried audit window,
 based on data from the <strong>Microsoft Graph audit log</strong> (<code>security/auditLog/queries</code>).</p>
-<p>The file is only generated when audit log usage collection runs — that is, when <code>--skipusageinformation</code>
-is <strong>not</strong> specified and the Entra app has the <code>AuditLogsQuery-SharePoint.Read.All</code> Microsoft Graph
-application permission (see <a href="requirements.html">requirements</a>).</p>
+<p>The file is only generated when audit log usage collection runs — that is, when the assessment includes
+<code>Pages</code>, <code>--skipusageinformation</code> is <strong>not</strong> specified and the Entra app has the
+<code>AuditLogsQuery-SharePoint.Read.All</code> Microsoft Graph application permission (see <a href="requirements.html">requirements</a>).
+An assessment of the other Classic components alone (for example <code>--classicinclude Lists InfoPath Extensibility</code>)
+sends no usage query and does not wait for one.</p>
 <p>The assessment sends its usage queries once it has found the sites, before it reads the first one, and checks
 them once a minute while it reads the sites. The audit window ends when the assessment starts. A query that the
 audit service has not finished 90 minutes after it was sent is recorded as failed, and its part of the window

@@ -172,6 +172,29 @@ https://bertonline.sharepoint.com/sites/apacsales
 <li>Open a text editor (e.g. Notepad) and paste the copied column</li>
 <li>Final step will be to remove the first line as that's the column title (URL) and save the file</li>
 </ul>
+<h3 id="assessing-selected-site-collections-again">Assessing selected site collections again</h3>
+<p>A Classic assessment can end with parts it could not read: the <code>report</code> command warns about locations whose files could not be listed completely, and the Issues column of <code>list</code> counts reads incomplete and items not assessed. Instead of assessing the whole tenant again, start a new assessment of only the site collections concerned with <code>--sitesfile</code> (or <code>--siteslist</code> for a few), and keep the other arguments of the first assessment: the mode, the <code>--classicinclude</code> components and the authentication.</p>
+<p><a href="../classic/csv-discovery.html">discovery.csv</a> and <a href="../classic/csv-aspx.html">aspx.csv</a> of the first assessment name those site collections:</p>
+<ul>
+<li>In <code>discovery.csv</code>: the <code>SiteUrl</code> of <code>Scope</code> or <code>Gap</code> rows whose <code>DiscoveryStatus</code> is <code>Denied</code>, <code>Failed</code>, <code>Partial</code>, <code>Cancelled</code> or <code>Unknown</code> (excluding metadata-only <code>FolderIdentityMetadataLookup</code> / <code>folder_identity_unavailable</code> rows), and of <code>Page</code> rows whose <code>AssessmentStatus</code> is <code>Failed</code>.</li>
+<li>In <code>aspx.csv</code>: the <code>SiteUrl</code> of <code>.aspx</code> rows whose <code>SourceReadState</code> is a read failure (<code>Failed</code> or <code>Denied</code> — not <code>Available</code> or intentional <code>NotRequested</code>) or whose <code>RoleReadState</code> is <code>Failed</code> or <code>Partial</code> (not <code>Complete</code>, and not intentional <code>NotAttempted</code> from <code>--homepageonly</code> assessments). Persistent conditions such as an unmapped custom page class (<code>UnmappedHandler</code>) or an acquired-but-unparseable file (<code>SourceReadState = Available</code> with <code>HandlerResolution = Unresolved</code>) read the same way on a new run and do not need to be added for retry.</li>
+</ul>
+<p>Write each such URL once, one per line, in the sites file. A sample:</p>
+<table>
+<thead>
+<tr>
+<th>Task</th>
+<th>CLI</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Assess again the site collections a Classic page assessment could not read completely</td>
+<td>microsoft365-assessment.exe start --mode Classic --classicinclude Pages --authmode application <br> --tenant contoso.sharepoint.com --applicationid <application id=""> <br> --certpath &quot;My|CurrentUser|<certificate thumbprint="">&quot; <br> --sitesfile &quot;C:\Microsoft365AssessmentTool\sitesagain.txt&quot;</certificate></application></td>
+</tr>
+</tbody>
+</table>
+<p>The new assessment has its own id and its own report; the first assessment and its report are unchanged. A location that throttling or a timeout cut short, and a page whose source or list role could not be read, are read again.</p>
 <h2 id="authentication-configuration">Authentication configuration</h2>
 <p>The main authentication argument to use the <code>--authmode</code> argument that allows you to choose how the Microsoft 365 Assessment tool will authenticate to your tenant. Possible values are:</p>
 <table>

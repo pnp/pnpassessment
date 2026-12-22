@@ -1,0 +1,907 @@
+﻿<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html lang="en">
+  
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+    <title>SharePoint requests of the Classic assessment | Microsoft 365 Assessment Tool </title>
+    <meta name="viewport" content="width=device-width">
+    <meta name="title" content="SharePoint requests of the Classic assessment | Microsoft 365 Assessment Tool ">
+    <meta name="generator" content="docfx 2.56.5.0">
+    <meta name="description" content="The Microsoft 365 SharePoint Assessment tool is enabling various deprecation and adoption scenarios by enabling you to assess your tenant.">
+    <link rel="shortcut icon" href="https://c.s-microsoft.com/favicon.ico?v2">
+    <link rel="stylesheet" href="../styles/docfx.vendor.css">
+    <link rel="stylesheet" href="../styles/docfx.css">
+    <link rel="stylesheet" href="../styles/main.css">
+    <link href="https://fonts.googleapis.com/css?family=Roboto" rel="stylesheet"> 
+    <meta property="docfx:navrel" content="../toc.html">
+    <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    <meta property="docfx:newtab" content="true">
+  </head>  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+        
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+              <!--
+        <a class="navbar-brand" href="../index.html">
+          <img id="logo" class="svg" src="../logo.svg" alt="" >
+        </a>
+        -->
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <label class="glyphicon glyphicon-search" for="search-query"></label>
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>      </header>
+      <div class="container body-content">
+        
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first="First" data-prev="Previous" data-next="Next" data-last="Last"></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+        
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="">
+                  <div class="contribution-panel mobile-hide pull-right">
+                      <a href="https://github.com/pnp/pnpassessment/blob/main/docs/contributing/sharepoint-requests.md/#L1" title="Improve this Doc" class="improve-doc-lg"><i class="glyphicon glyphicon-pencil"></i></a>
+                  </div>
+                    <h1 id="sharepoint-requests-of-the-classic-assessment">SharePoint requests of the Classic assessment</h1>
+
+<p>SharePoint refuses a request that reads a list or folder holding more than 5,000 items. This is the list view threshold. The page size does not matter: <code>$top</code>, smaller pages and <code>$skip</code> do not avoid it. This file lists every SharePoint request that the Classic assessment sends, for the pages and for the other Classic components, so we can see which requests can fail on large lists and folders.</p>
+<p>Keep this file current. Every new or changed SharePoint request must get or update its entry here. The &quot;SharePoint request checkpoint&quot; in <code>AGENTS.md</code> points to this file.</p>
+<p>This inventory describes the code after 1.17.1, with the two requests Package 1 of the next release changes: the forms of the User Information List are no longer requested, and a folder outside any list is listed without the list item expand; with the queries Package 2 drops: an assessment without pages asks the audit log for no page usage; and with the requests Package 3 changes: a list one of whose folders the threshold refuses is read by item ID ranges, the web parts of a page are read so that one part SharePoint cannot read does not fail the page, the identity of a web's root folder is read by its decoded path, and timeouts and gateway timeouts of the listings are sent again. Where 1.17.1 behaved differently, the entry says so. Paths are relative to <code>src/PnP.Scanning/PnP.Scanning.Core/</code> unless they say otherwise. &quot;Where&quot; names a class (its file has the same name) and a method.</p>
+<h2 id="how-to-read-the-entries">How to read the entries</h2>
+<ul>
+<li><strong>Bound</strong>: what limits the rows SharePoint must read for one request. This is an index (the item ID, the file ID, a folder path plus a file name), the folder, a set of metadata objects (lists, forms, views), or nothing.</li>
+<li><strong>Above 5,000 items</strong>: what we expect when the list or folder holds more than 5,000 items: passes, fails (list view threshold), or depends.</li>
+<li><strong>Requests</strong>: how many requests one web, list, folder or page costs. Symbols: <code>L</code> is the number of lists in a web, <code>F</code> the number of files directly in a folder, <code>N</code> the number of items in a list.</li>
+<li><code>&lt;web&gt;</code> is the absolute URL of a web. <code>&lt;folder path&gt;</code> is a server-relative folder path.</li>
+<li><strong>Test tenant result</strong>: what we measured in December 2026, or &quot;not measured&quot;.</li>
+<li><strong>Later fix</strong>: given only for requests that fail above 5,000 items. <strong>Since Package 3</strong> says what the next release does instead.</li>
+</ul>
+<h2 id="what-we-measured">What we measured</h2>
+<p>December 2026, one test site collection.</p>
+<ul>
+<li>The list view threshold is decided from the item count of the list or of the folder being read, before the query runs. <code>$top</code>, smaller pages and <code>$skip</code> do not avoid it.</li>
+<li>A folder holds 5,101 items directly, in a library of 5,129 items. Its <code>Files</code> are refused with HTTP 500 and the error code <code>-2147024860, Microsoft.SharePoint.SPQueryThrottledException</code> (&quot;exceeds the list view threshold&quot;). This happens with or without the expands, with <code>$orderby=Name asc&amp;$skip=0&amp;$top=1000</code>, and with only <code>$top=1000</code>. Its <code>Folders</code> are refused too, although it holds no folders. The <code>Folders</code> of a library root holding 5,101 items are refused as well. Each refusal takes about 0.3 s. A folder of 22 items in the same library answers.</li>
+<li>Release 1.17.1 ran against three fixtures: a library folder with 5,101 items, a library root with 5,101 items, and a custom list with 5,100 items. On these fixtures the threshold refused DocumentLibraryFilesAuthority, ListRootFilesAuthority, PhysicalFolderFilesAuthorityFallback and RecursiveFolderAuthority. That is 18 refused requests in total, 6 per fixture. See <a href="#folders-reached-twice">Folders reached twice</a> for how the code arrives at 6.</li>
+<li>Reading the items of the same large library through the list items endpoint:
+<ul>
+<li><code>$orderby=Id desc&amp;$top=1</code> answers. Whenever the list holds more than one item, the answer also offers <code>odata.nextLink</code> (<code>$skiptoken=Paged=TRUE&amp;p_ID=&lt;id&gt;</code> with the same <code>$top=1</code>); following it walks the list one item a request. A build of Package 3 that followed it sent about 2,700 requests on a list of 5,100 items before it was stopped.</li>
+<li><code>$filter=Id ge n and Id lt n+5000 and (File_x0020_Type eq 'aspx' or FSObjType eq 1)</code> with <code>$top=5000</code> returns every page and folder in 3 requests, in about 1.1 s.</li>
+<li>The same ID ranges without the type filter return all 5,129 items in 3 requests.</li>
+<li><code>$expand=File</code> with <code>File/CustomizedPageStatus,File/UniqueId</code> inside an ID range answers.</li>
+<li><code>$filter=FileDirRef eq '&lt;folder&gt;'</code> is refused by the threshold.</li>
+<li><code>$top=5000</code> following <code>odata.nextLink</code> reads all 5,129 items in 2 requests.</li>
+</ul>
+</li>
+<li>The forms and views of a custom list of 5,100 items answer.</li>
+<li>The forms of the User Information List (<code>_api/web/lists(guid'&lt;list id&gt;')/Forms</code>) are always refused with HTTP 400 and the error code <code>-2147467261, System.ArgumentNullException</code>, with or without <code>Id</code> in <code>$select</code>.</li>
+<li>Folders outside any list: a folder at the root of a web, a content type folder under <code>_cts</code>, the root folder of a classic web. Their <code>Files</code> with <code>$expand=ListItemAllFields,Properties</code> are refused with HTTP 500 and the error code <code>-2146232832, Microsoft.SharePoint.SPException</code> (&quot;The object specified does not belong to a list.&quot;). Without the list item expand, and with <code>Properties</code> kept, the files answer with their setup path. The bare <code>$select</code> answers too. <code>ItemCount</code> of such a folder reads 0.</li>
+<li>All other discovery requests on that site collection answered: the all-lists read, the folders and files of small folders, forms, views, the welcome page and the folder identity lookup.</li>
+<li>With the Package 1 changes on the same site collection: no forms request for the User Information List; the first <code>Files</code> listing of each folder outside any list (<code>$select=UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,Length,Properties&amp;$expand=Properties</code>) answered, so no reduced listing was sent for them, and the pages served from a template kept their setup paths. Only the requests on the three large fixtures were refused.</li>
+<li>A <code>Files</code> listing that returns files costs one request more than its pages: the reader asks for the next offset and gets an empty page. Its first page row is written <code>Pending</code> by version 1.17.1 and <code>Continued</code> since Package 2, the empty last one <code>Complete</code>.</li>
+<li>The reads of one page answered for a page in the folder of 5,101 items and for a page in the library root of 5,101 items, each in one request of 0.3 to 1.2 s: the list-item metadata (<code>RenderListDataAsStream</code>, filtered and ordered by item ID, one row), the page source by file ID, the web parts of the page and the content type of its list item. The web parts and the content type were read in their REST form (<code>GetLimitedWebPartManager(1)/WebParts</code>, <code>ListItemAllFields/ContentType</code>); the assessment sends them through CSOM.</li>
+<li>The Posts read (<code>RenderListDataAsStream</code> without a filter, ordered by item ID, 1,000 rows a page, following <code>NextHref</code>) read all 5,100 items of the custom list in 6 requests (3.5 s, about 16 MB) and all 5,129 items of the library in 6 requests (6.6 s, about 23 MB). With the user column (<code>Editor</code>) an item costs about 3.2 KB in the list and 4.5 KB in the library, so a Posts list of 100,000 items is read in 100 requests and several hundred MB.</li>
+<li>An assessment of the pages of that site collection, with the Package 1 changes, read both webs to the end: the web enumeration, the web identity, the lists of each web, the enrichment list roles and list registrations (including those of the 5,100-item custom list), the page sources, the list-item metadata and the web parts of the pages (including pages in a small folder of the 5,129-item library) and the audit log query answered. Only the requests on the three large fixtures were refused.</li>
+<li>The requests of the other Classic components that touch a list answered on the three large fixtures, in their REST form: the lists of the web with their content types, fields and custom actions (19 lists in one request, 0.7 s, 271,654 bytes: about 14 KB a list, 22 times the all-lists read of discovery, which loads no fields), the <code>PageRenderType</code> of the default view page of each fixture (100, <code>Modern</code>, 0.3 to 0.4 s each), and the property bag of the <code>Item</code> folder of the 5,100-item custom list (0.3 s).</li>
+<li>An assessment with every Classic component (<code>--classicinclude Pages Lists InfoPath Workflow Extensibility</code>), with the Package 1 changes, printed that the Workflow 2013 assessment is retired, skipped it, and read both webs to the end. The Lists component counted 11 lists that render modern and stored none; InfoPath, extensibility and user custom actions wrote no rows, because the site collection has none. The pages gave the same results as an assessment of the pages alone.</li>
+<li>The web parts of a page, read through CSOM: when SharePoint cannot read the properties of one web part (the list view web part of a list that no longer exists), it refuses the read of every web part with its properties, <code>Exception has been thrown by the target of an invocation.</code> (<code>-1, System.Reflection.TargetInvocationException</code>), and the read without the properties answers every part. The same read with the parts read in an exception handling scope, whose catch reads them without their properties, answered in one request; reading each part by its id with its properties in a scope of its own then kept every readable part whole and said the one that cannot be read. On the twenty pages of eight kinds tried, those SharePoint reads whole cost the requests the read costs without the scope (1, or 2 with an export), and the four with a part SharePoint cannot read cost 2.</li>
+<li>The identity read of a web's root folder, by the path of the web's address as the PnP Core SDK sends it: a web whose address holds a space (<code>%20</code>) is found, and SharePoint answers the path with the space; a web whose address holds a letter outside ASCII (<code>%C3%A9</code>) is refused with HTTP 400, <code>-2147024809, System.ArgumentException</code> (&quot;Server relative urls must start with SPWeb.ServerRelativeUrl&quot;), because the SDK sends the escape as the characters of a name. By the decoded path, both are found.</li>
+<li>The same assessment without pages (<code>--classicinclude Lists InfoPath Extensibility</code>) read both webs in 7 s, with 22 SharePoint requests as the engine log lists them: to find the webs, the web and the site of the site collection and the subwebs of each web (4), the web and the site of each web's context (4), the shared lists read of each web in one <code>$batch</code> (2), the <code>Item</code> folder of the custom list (1) and the <code>PageRenderType</code> of the default view page of each of the 11 lists (11). The components wrote what they wrote with pages. After the webs, version 1.17.1 still asked the audit log for page usage, although no page was assessed: 7 queries, which succeeded after about 3 minutes (see <a href="#usage-audit-log">Usage (audit log)</a>). Since Package 2 an assessment without pages sends no usage query.</li>
+</ul>
+<h2 id="summary">Summary</h2>
+<table>
+<thead>
+<tr>
+<th>Request</th>
+<th>Where</th>
+<th>Bound</th>
+<th>Above 5,000 items</th>
+<th>Test tenant result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="#site-collection-enumeration">Site collection enumeration</a></td>
+<td><code>SiteEnumerationManager.EnumerateSiteCollectionsToScanAsync</code></td>
+<td>decided inside the PnP Core SDK</td>
+<td>depends on the SDK endpoint</td>
+<td>not measured (not sent: the test named its site collection)</td>
+</tr>
+<tr>
+<td><a href="#web-enumeration">Web enumeration</a></td>
+<td><code>SiteEnumerationManager.EnumerateWebsToScanAsync</code></td>
+<td>webs of a site collection</td>
+<td>passes</td>
+<td>answered</td>
+</tr>
+<tr>
+<td><a href="#web-identity">Web identity</a></td>
+<td><code>ClassicContentReader.ReadIdentityAsync</code></td>
+<td>site and web objects</td>
+<td>passes</td>
+<td>answered</td>
+</tr>
+<tr>
+<td><a href="#web-context-with-lists">Web context with lists</a></td>
+<td><code>ClassicContentReader.OpenAsync</code></td>
+<td>lists of the web (metadata)</td>
+<td>passes</td>
+<td>answered</td>
+</tr>
+<tr>
+<td><a href="#web-facts">Web facts</a></td>
+<td><code>ClassicContentReader.ReadWebFactsAsync</code></td>
+<td>web objects</td>
+<td>passes</td>
+<td>answered</td>
+</tr>
+<tr>
+<td><a href="#pnpcorewelcomepageauthority">PnPCoreWelcomePageAuthority</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.AcquireWelcomePageAsync</code></td>
+<td>web object</td>
+<td>passes</td>
+<td>answered</td>
+</tr>
+<tr>
+<td><a href="#welcome-page-file-resolution">Welcome page file resolution</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ResolveReferenceAsync</code></td>
+<td>file path</td>
+<td>passes</td>
+<td>not measured (home page only)</td>
+</tr>
+<tr>
+<td><a href="#alllistsauthority">AllListsAuthority</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.EnumerateWebAsync</code></td>
+<td>lists of the web (metadata)</td>
+<td>passes</td>
+<td>answered</td>
+</tr>
+<tr>
+<td><a href="#physicallistsauthorityfallback">PhysicalListsAuthorityFallback</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.EnumerateWebAsync</code></td>
+<td>lists of the web (metadata)</td>
+<td>passes</td>
+<td>not measured (not sent)</td>
+</tr>
+<tr>
+<td><a href="#alllistformsauthority">AllListFormsAuthority</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadReferencesAsync</code></td>
+<td>forms of one list</td>
+<td>passes</td>
+<td>answered on a 5,100-item list; User Information List refused (HTTP 400), now not sent</td>
+</tr>
+<tr>
+<td><a href="#alllistviewsauthority">AllListViewsAuthority</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadReferencesAsync</code></td>
+<td>views of one list</td>
+<td>passes</td>
+<td>answered on a 5,100-item list</td>
+</tr>
+<tr>
+<td><a href="#folderidentitymetadatalookup">FolderIdentityMetadataLookup</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadFolderIdentityAsync</code></td>
+<td>folder path</td>
+<td>passes</td>
+<td>answered; by the escaped address, a web with <code>%C3%A9</code> refused (HTTP 400), now sent by the decoded path</td>
+</tr>
+<tr>
+<td><a href="#documentlibraryfilesauthority">DocumentLibraryFilesAuthority</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync</code></td>
+<td>the folder</td>
+<td>fails (since Package 3 once per list, which is then read by item ID ranges)</td>
+<td>refused on all three fixtures; on folders outside lists refused with the list item expand (&quot;does not belong to a list&quot;), answered without it</td>
+</tr>
+<tr>
+<td><a href="#listrootfilesauthority">ListRootFilesAuthority</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync</code></td>
+<td>the folder</td>
+<td>fails (since Package 3 once per list, which is then read by item ID ranges)</td>
+<td>refused on the 5,100-item custom list</td>
+</tr>
+<tr>
+<td><a href="#physicalformstreeauthority">PhysicalFormsTreeAuthority</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync</code></td>
+<td>the <code>Forms</code> folder</td>
+<td>fails (only when the <code>Forms</code> folder itself holds more than 5,000 items)</td>
+<td>answered</td>
+</tr>
+<tr>
+<td><a href="#physicalfolderfilesauthorityfallback">PhysicalFolderFilesAuthorityFallback</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync</code></td>
+<td>the folder</td>
+<td>fails (since Package 3 not sent after a refusal by the threshold)</td>
+<td>refused on all three fixtures; answered on folders outside lists (1.17.1)</td>
+</tr>
+<tr>
+<td><a href="#recursivefolderauthority">RecursiveFolderAuthority</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadFolderCollectionAsync</code></td>
+<td>the folder</td>
+<td>fails (since Package 3 not sent for a list read by item ID ranges)</td>
+<td>refused on all three fixtures</td>
+</tr>
+<tr>
+<td><a href="#listitemrangesauthority">ListItemRangesAuthority</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadItemRangesAsync</code></td>
+<td>item ID</td>
+<td>passes</td>
+<td>the same requests answered on the 5,129-item library and its 5,101-item root (Package 3)</td>
+</tr>
+<tr>
+<td><a href="#page-details-after-item-id-ranges">Page details after item ID ranges</a></td>
+<td><code>SharePointLiveAspxDiscoveryProvider.ReadItemRangesAsync</code></td>
+<td>file path</td>
+<td>passes</td>
+<td>the property bag of a page in a 5,101-item folder answered (Package 3)</td>
+</tr>
+<tr>
+<td><a href="#enrichment-list-roles">Enrichment list roles</a></td>
+<td><code>AspxPageEnricher.LoadRolesAsync</code></td>
+<td>lists of the web (metadata)</td>
+<td>passes</td>
+<td>answered</td>
+</tr>
+<tr>
+<td><a href="#list-registrations">List registrations</a></td>
+<td><code>AspxPageEnricher.ReadListRegistrationsAsync</code></td>
+<td>views, content types and forms of one list</td>
+<td>passes</td>
+<td>answered, also on a 5,100-item list</td>
+</tr>
+<tr>
+<td><a href="#page-source">Page source</a></td>
+<td><code>AspxSourceReader.ReadAsync</code></td>
+<td>file ID</td>
+<td>passes</td>
+<td>answered, also for a page in a 5,101-item folder</td>
+</tr>
+<tr>
+<td><a href="#page-list-item-metadata">Page list-item metadata</a></td>
+<td><code>FilePageSourceReader.ReadFileItemMetadataAsync</code></td>
+<td>item ID</td>
+<td>passes</td>
+<td>answered, also for a page in a 5,101-item folder</td>
+</tr>
+<tr>
+<td><a href="#web-parts">Web parts</a></td>
+<td><code>PageWebPartSourceReader.ReadAsync</code></td>
+<td>page file path</td>
+<td>passes</td>
+<td>answered; REST form answered for a page in a 5,101-item folder; refused whole when one part's properties cannot be read (1.17.1), kept part by part since Package 3</td>
+</tr>
+<tr>
+<td><a href="#home-page-display-form">Home page display form</a></td>
+<td><code>FilePageSourceReader.ReadFileEnrichmentInputsAsync</code></td>
+<td>page file path</td>
+<td>passes</td>
+<td>REST form answered for a page in a 5,101-item folder</td>
+</tr>
+<tr>
+<td><a href="#publishing-layout-status">Publishing layout status</a></td>
+<td><code>ClassicContentReader.ReadFileEnrichmentAsync</code></td>
+<td>layout file path</td>
+<td>passes</td>
+<td>not measured</td>
+</tr>
+<tr>
+<td><a href="#posts-lists-read">Posts lists read</a></td>
+<td><code>ListItemContentReader.ReadListsAsync</code></td>
+<td>lists of the web (metadata)</td>
+<td>passes</td>
+<td>not measured</td>
+</tr>
+<tr>
+<td><a href="#posts-items">Posts items</a></td>
+<td><code>ListItemContentReader.ReadBatchAsync</code></td>
+<td>nothing (ordered by item ID)</td>
+<td>passes</td>
+<td>the same request answered on a 5,100-item list and a 5,129-item library</td>
+</tr>
+<tr>
+<td><a href="#client-tag-request">Client tag request</a></td>
+<td><code>ScannerBase.SendRequestWithClientTagAsync</code></td>
+<td>web object</td>
+<td>passes</td>
+<td>answered</td>
+</tr>
+<tr>
+<td><a href="#publishing-layouts-after-the-assessment">Publishing layouts after the assessment</a></td>
+<td><code>ClassicScanner.EnrichPublishingLayoutsAsync</code></td>
+<td>layout file path</td>
+<td>passes</td>
+<td>not measured</td>
+</tr>
+<tr>
+<td><a href="#shared-lists-read">Shared lists read</a></td>
+<td><code>ClassicAssessmentMetadata.LoadAsync</code></td>
+<td>lists of the web (metadata)</td>
+<td>passes</td>
+<td>answered; REST form: 19 lists in 1 request, 271,654 bytes</td>
+</tr>
+<tr>
+<td><a href="#workflow-retired">Workflow (retired)</a></td>
+<td><code>WorkflowScanComponent</code></td>
+<td>none</td>
+<td>not applicable</td>
+<td>not sent: the start skips the retired component</td>
+</tr>
+<tr>
+<td><a href="#infopath-item-folder">InfoPath Item folder</a></td>
+<td><code>InfoPathScanComponent.ExecuteAsync</code></td>
+<td>folder path</td>
+<td>passes</td>
+<td>answered; REST form answered on a 5,100-item list</td>
+</tr>
+<tr>
+<td><a href="#list-default-view-render-type">List default view render type</a></td>
+<td><code>ListScanComponent.ExecuteAsync</code></td>
+<td>view page file path</td>
+<td>passes</td>
+<td>answered; REST form answered <code>Modern</code> on all three fixtures</td>
+</tr>
+<tr>
+<td><a href="#usage-audit-log">Usage (audit log)</a></td>
+<td><code>ClassicPageAuditCollector.CollectChunkAsync</code>; without pages <code>StorageManager.CollectAndStoreAuditLogUsageAsync</code></td>
+<td>time window</td>
+<td>not applicable (Microsoft Graph)</td>
+<td>answered, with and without pages</td>
+</tr>
+</tbody>
+</table>
+<h2 id="shared-behaviour">Shared behaviour</h2>
+<h3 id="discovery-listings-rest">Discovery listings (REST)</h3>
+<p>The discovery provider sends its list, form, view, file and folder listings with <code>PnPContextSharePointAspxRestClient.GetPageAsync</code>, which calls <code>ReadBoundedPageAsync</code> (<code>Discovery/SharePoint/PnPContextSharePointAspxRestClient.cs</code>).</p>
+<ul>
+<li>Each request is one <code>GET</code> with <code>Accept: application/json;odata=nometadata</code>. Redirects are not followed.</li>
+<li>A response may hold at most 16 MiB. A larger response ends as truncated (<code>json_response_size_limit</code>).</li>
+<li>Each attempt has a 20 s deadline. A slower request ends as truncated (<code>json_response_timeout</code>). Version 1.17.1 did not repeat it. Since Package 3 the collection's policy sends it again, see below.</li>
+<li>The Classic pages collection uses <code>SharePointRestThrottlePolicy.Collection</code> (set in <code>FileInventoryReader.ReadAsync</code>). HTTP 429 and 503 are retried, up to 5 attempts. The request waits as long as <code>Retry-After</code> says (1, 2, 4 and 8 s without the header), up to 10 minutes per wait. Meanwhile every other listing request to the same host waits too. A longer wait, or a fifth throttled answer, gives the request up (<code>json_throttle_delay_exceeds_budget</code>, <code>json_throttle_attempts_exhausted</code>).</li>
+<li>When the PnP Core SDK reports a retry of its own for HTTP 429 or 503, the listing requests to that host wait as well. <code>CollectionEnvironment.OpenAsync</code> registers this with <code>SharePointRestThrottlePolicy.ListenForThrottling</code>.</li>
+<li>HTTP 500 and every other error status are not retried. The page ends as failed, with the error code from the response body or <code>http_&lt;status&gt;</code>. HTTP 401 and 403 end as denied. Transport errors end as failed.</li>
+<li>Since Package 3, a request of the collection that ends by a timeout or by HTTP 504 is sent again, up to 3 times within its 5 attempts (<code>SharePointRestThrottlePolicy.TransientRetryLimit</code>, <code>PnPContextSharePointAspxRestClient.ReadBoundedPageAsync</code>). It waits the back-off of its attempt (1 s after the first, doubled after each), or the <code>Retry-After</code> of a 504 up to 1 minute, and each new attempt has its own 20 s deadline. No other request waits meanwhile. Each new attempt is logged with <code>[Retry]</code>. Version 1.17.1 retried neither.</li>
+<li>A receipt without an HTTP status is accepted when its code says the request ended without a response (<code>transport_failure</code>, <code>json_transport_failure</code>, <code>json_response_timeout</code>, <code>json_response_incomplete_stream</code>; <code>AspxPaginationContract.Validate</code>). Version 1.17.1 accepted only <code>transport_failure</code>, so a transport failure of the client made its listing unknown.</li>
+<li>Collections other than <code>Files</code> follow <code>odata.nextLink</code> (or <code>__next</code>) when SharePoint returns one. They add no <code>$top</code>, <code>$skip</code> or <code>$orderby</code> (<code>SharePointLiveAspxDiscoveryProvider.ReadCollectionPagesAsync</code>). A repeated continuation stops the read as unknown. Since Package 3, a read whose answer is its first page (<code>firstPageOnly</code>: the highest item ID of a list) does not follow the next page, and a read with a page limit (<code>pageLimit</code>: the ranges of a list) stops there as <code>Partial</code> with its gap code.</li>
+<li><code>Files</code> collections are paged by <code>SharePointFolderFilePageReader</code> (<code>Discovery/SharePoint/SharePointFolderFilePageReader.cs</code>). <code>OffsetEndpoint</code> adds <code>$orderby=Name asc</code>, <code>$skip=&lt;rows read so far&gt;</code> and <code>$top=1000</code>. <code>ReadAsync</code> reads until a page comes back empty. When a response exceeds 16 MiB, it reads the same offset again with <code>$top=500</code>, then <code>$top=200</code>. If SharePoint returns <code>odata.nextLink</code>, the reader follows it and sets <code>$orderby=Name asc</code> and <code>$top</code> again. It stops after 10,000 requests for one folder.</li>
+<li>The listings, the welcome page read, the folder identity lookup and the file resolution all pass through <code>ClassicPageDiscoveryJournal</code> (<code>ClassicPages/Collection/Page/ClassicPageDiscoveryJournal.cs</code>). The journal keeps each answer under the web and the full request URL. When the same URL is requested again in the same assessment, the journal returns the kept answer and nothing is sent. A listing given up because of throttling is recorded as a partial read.</li>
+</ul>
+<h3 id="folders-reached-twice">Folders reached twice</h3>
+<p>Discovery reaches most folders from two entrances: from the list (its root folder and the subfolders below it) and from the web root folder tree (<code>_api/web/RootFolder/Folders</code> and the folders below it). The <code>Forms</code> folder of a list is also its own scope.</p>
+<ul>
+<li>A complete <code>Files</code> or <code>Folders</code> result is kept per folder and reused by the other entrance (<code>completedFileCollections</code>, <code>folderCollections</code>).</li>
+<li>A failed result is not kept. The other entrance builds the same request URLs, and the journal answers them with the first answers.</li>
+<li>So, from the code, a folder refused by the threshold costs 3 requests: the first <code>Files</code> listing, the reduced <code>Files</code> listing and the <code>Folders</code> listing. Each entrance records its own 3 refusals. The 6 refusals per fixture we measured match 3 requests seen from 2 entrances. We did not confirm that the second 3 were answered from the journal.</li>
+<li>Since Package 3 the first refusal in a list switches the whole list to <a href="#listitemrangesauthority">ListItemRangesAuthority</a>: the reduced listing and the <code>Folders</code> listing of that folder are not sent, every other folder of the list on both entrances takes its files and subfolders from that read, and the refused listing is written <code>Recovered</code>. A large list costs 1 refused request, not 6.</li>
+<li>The entrance decides the adapter name. Through the web root folder tree, every folder's files are listed as DocumentLibraryFilesAuthority, also the root folder of a custom list. This is why the custom list fixture shows both ListRootFilesAuthority and DocumentLibraryFilesAuthority.</li>
+</ul>
+<h3 id="sdk-csom-and-other-requests">SDK, CSOM and other requests</h3>
+<ul>
+<li>PnP Core SDK calls (<code>GetAsync</code>, <code>LoadAsync</code>, <code>GetFolderByServerRelativeUrlAsync</code>, <code>GetFileByServerRelativeUrlOrDefaultAsync</code>, <code>LoadListDataAsStreamAsync</code>, context creation) use the SDK's retry handler with its default settings. By default the SDK retries HTTP 429, 503 and 504. This repository does not change those settings. It removes the HTTP timeout: <code>options.HttpRequests.Timeout = -1</code> in <code>src/PnP.Scanning/PnP.Scanning.Process/Program.cs</code>, <code>ConfigureScannerHost</code>.</li>
+<li>Every PnP context creation sends the SDK's initialization request for the site and the web. The exact URLs are built by the SDK.</li>
+<li>CSOM requests use a <code>ClientContext</code> from <code>ClassicContentReader.Csom</code>. They are sent through <code>CollectionHttpClient</code> (<code>Pipeline/Collection/Shared/CollectionHttpClient.cs</code>) on the SDK's SharePoint REST <code>HttpClient</code> (<code>pnp.RestClient.Client</code>). Our code has no retry loop for them.</li>
+<li>Page enrichment keeps one connection per web (<code>WebSessionPool</code>, <code>ClassicPages/Collection/Module/WebSessionPool.cs</code>). A read on a kept connection that fails, is denied or does not return its item is repeated once on a new connection.</li>
+<li>Most reads are journaled by <code>AcquisitionJournal.ReadOrAcquireAsync</code>. An answer already in the journal is not requested again, also when an assessment resumes.</li>
+</ul>
+<h2 id="site-and-web-enumeration">Site and web enumeration</h2>
+<h3 id="site-collection-enumeration">Site collection enumeration</h3>
+<ul>
+<li><strong>Where</strong>: <code>Services/SiteEnumerationManager.cs</code>, <code>EnumerateSiteCollectionsToScanAsync</code>. Called once per assessment from <code>ClassicContentReader.ReadSiteSelectionAsync</code>.</li>
+<li><strong>Request</strong>: sent only for a tenant scope. A sites list or a sites file sends nothing. Creates a PnP context for the tenant root site, then calls the PnP Core SDK <code>GetSiteCollectionManager().GetSiteCollectionsAsync</code> with <code>SiteCollectionFilter.Default</code> (page scans keep personal sites) and the optional vanity URLs.</li>
+<li><strong>Query options and paging</strong>: chosen inside the SDK. Not visible in this repository.</li>
+<li><strong>Bound</strong>: decided by the SDK.</li>
+<li><strong>Above 5,000 items</strong>: depends on the endpoint the SDK uses, for a tenant with more than 5,000 site collections. Not determined from our code.</li>
+<li><strong>Requests</strong>: context creation plus the SDK's enumeration requests, once per assessment.</li>
+<li><strong>Retries</strong>: SDK defaults.</li>
+<li><strong>Known failures</strong>: when enumeration fails, the tenant root site is scheduled and the error is recorded on the site selection row. The assessment does not report an empty tenant.</li>
+<li><strong>Test tenant result</strong>: not measured. Not sent: the test named its site collection.</li>
+</ul>
+<h3 id="web-enumeration">Web enumeration</h3>
+<ul>
+<li><strong>Where</strong>: <code>Services/SiteEnumerationManager.cs</code>, <code>EnumerateWebsToScanAsync</code> and <code>LoadAllWebsInSiteCollectionAsync</code>. Called from <code>ClassicContentReader.ReadWebScopesAsync</code>.</li>
+<li><strong>Request</strong>: creates a PnP context for the site collection that also loads <code>WebTemplateConfiguration</code>. Then calls the PnP Core SDK <code>GetSiteCollectionWebsWithDetailsAsync(skipAppWebs: false)</code>. The site template exclusions are applied afterwards, without a request.</li>
+<li><strong>Query options and paging</strong>: chosen inside the SDK.</li>
+<li><strong>Bound</strong>: the webs of the site collection. No list items are read.</li>
+<li><strong>Above 5,000 items</strong>: passes. It reads webs, not list items.</li>
+<li><strong>Requests</strong>: per site collection, context creation plus the SDK's enumeration requests.</li>
+<li><strong>Retries</strong>: SDK defaults.</li>
+<li><strong>Known failures</strong>: a failure marks the site collection failed or denied, with no webs.</li>
+<li><strong>Test tenant result</strong>: answered. It found the root web and one subweb.</li>
+</ul>
+<p><code>Services/ScanEnumerationManager.cs</code> sends no SharePoint request. It lists the assessment databases on disk.</p>
+<h2 id="web-reads">Web reads</h2>
+<h3 id="web-identity">Web identity</h3>
+<ul>
+<li><strong>Where</strong>: <code>ClassicPages/Collection/Module/ClassicContentReader.cs</code>, <code>ReadIdentityAsync</code>.</li>
+<li><strong>Request</strong>: context creation without extra properties, then SDK <code>Site.GetAsync(Id)</code> and <code>Web.GetAsync(Id, Url, ServerRelativeUrl)</code>.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the site and web objects.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: per web, context creation plus 2.</li>
+<li><strong>Retries</strong>: SDK defaults.</li>
+<li><strong>Known failures</strong>: a failure marks the web unavailable. Nothing else is read for that web.</li>
+<li><strong>Test tenant result</strong>: answered on both webs.</li>
+</ul>
+<h3 id="web-context-with-lists">Web context with lists</h3>
+<ul>
+<li><strong>Where</strong>: <code>ClassicContentReader.OpenAsync</code> (the <code>ContextOptions</code> property). Used by <code>ReadWebFactsAsync</code>, <code>ReadListItemQueriesAsync</code>, <code>ReadClassicComponentsAsync</code> and <code>OpenSessionAsync</code> (page enrichment).</li>
+<li><strong>Request</strong>: context creation that also loads the site features (<code>DefinitionId</code>), the web's <code>LastItemUserModifiedDate</code> and features, and all lists with <code>Id, Title, TemplateType, BaseType, RootFolder/ServerRelativeUrl</code>.</li>
+<li><strong>Paging</strong>: none. The lists arrive as an SDK expansion.</li>
+<li><strong>Bound</strong>: the lists of the web (metadata only).</li>
+<li><strong>Above 5,000 items</strong>: passes. No items are read.</li>
+<li><strong>Requests</strong>: per web, one for web facts, one for the Posts lists read, one when page enrichment opens its connection, one more for each enrichment read repeated on a new connection, and one when other Classic components run.</li>
+<li><strong>Retries</strong>: SDK defaults.</li>
+<li><strong>Known failures</strong>: page enrichment finds each page's list in these lists (<code>FilePageSourceReader.WebListIndex</code>). A list missing here means no item metadata for its pages.</li>
+<li><strong>Test tenant result</strong>: answered. The pages that have a list item found their lists here.</li>
+</ul>
+<h3 id="web-facts">Web facts</h3>
+<ul>
+<li><strong>Where</strong>: <code>ClassicContentReader.ReadWebFactsAsync</code> (both overloads).</li>
+<li><strong>Request</strong>: after the web context with lists, SDK <code>Site.GetAsync(Id)</code> and <code>Web.GetAsync(Id)</code>. Then CSOM with the client tag <code>SPDev:M365Scanner</code>: <code>Web.RootFolder.WelcomePage</code>, then <code>Web.CanModernizeHomepage</code>. Only when the second read fails: <code>Web.MasterUrl</code> and <code>Web.Language</code>, then <code>Utility.GetLocalizedString(&quot;$Resources:WikiPageHomePageName&quot;, &quot;core&quot;, &lt;language&gt;)</code>.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the web objects.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: per web, context creation plus 2 SDK requests plus 2 CSOM requests, and 2 more CSOM requests when <code>CanModernizeHomepage</code> fails.</li>
+<li><strong>Retries</strong>: see <a href="#sdk-csom-and-other-requests">SDK, CSOM and other requests</a>. Each CSOM read records its own outcome. None is repeated.</li>
+<li><strong>Test tenant result</strong>: answered on both webs. <code>CanModernizeHomepage</code> answered (<code>CanModernizeReadState</code> is <code>Complete</code> in <code>classicpages.csv</code>), so the fallback reads were not sent.</li>
+</ul>
+<h2 id="discovery">Discovery</h2>
+<p>The discovery provider is <code>Discovery/SharePoint/SharePointLiveAspxDiscoveryProvider.cs</code>. <code>FileInventoryReader.ReadAsync</code> (<code>ClassicPages/Collection/File/FileInventoryReader.cs</code>) runs it once per web through <code>AssessmentWebDiscovery.RunAsync</code> (<code>ClassicPages/Collection/Discovery/AssessmentWebDiscovery.cs</code>). For each scope, the files are read first (<code>ReadSurfaceAsync</code>), then the child scopes (<code>EnumerateChildrenAsync</code>). The provider opens one PnP context per web (<code>PnPContextSharePointAspxRestClientFactory.GetAsync</code>).</p>
+<p>Per web, a full inventory sends:</p>
+<ul>
+<li>1 context creation, 1 welcome page read and 1 all-lists read, plus 1 physical lists read when the all-lists read does not complete;</li>
+<li>2 per list: forms and views (only views for the User Information List);</li>
+<li>1 folder identity lookup, for the web root folder;</li>
+<li>per folder: the <code>Files</code> listing (<code>ceil(F / 1000) + 1</code> requests, because the last page comes back empty; 1 for an empty folder), the reduced <code>Files</code> listing with the same count when the first listing fails, is cut short or ends unknown (since Package 3; before, only when it failed), and 1 <code>Folders</code> listing;</li>
+<li>since Package 3, for a list one of whose folders the threshold refuses, instead of the listings of its folders: the read by item ID ranges, <code>1 + ceil(highest ID / 5000)</code> requests (twice the ranges for a library), and 1 per page served from a template; the <code>Forms</code> folder is still listed.</li>
+</ul>
+<p>The folders are every list root folder, the <code>Forms</code> folder of every list, every subfolder, and the web root folder tree, including folders outside any list. Each folder is requested once (see <a href="#folders-reached-twice">Folders reached twice</a>). When the lists of the web were read completely, a folder outside any list is listed without the list item expand and gets no reduced listing; otherwise its first listing keeps the expand, fails, and the reduced listing follows.</p>
+<p>A home-page-only assessment sends only the context creation, the welcome page read and the welcome page file resolution.</p>
+<h3 id="pnpcorewelcomepageauthority">PnPCoreWelcomePageAuthority</h3>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.AcquireWelcomePageAsync</code>, which calls <code>PnPContextSharePointAspxRestClient.ReadWelcomePageAsync</code>.</li>
+<li><strong>Request</strong>: SDK <code>IWeb.GetAsync(w =&gt; w.WelcomePage)</code>: one REST read of the web with the welcome page selected.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the web object.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per web.</li>
+<li><strong>Retries</strong>: SDK defaults. Journaled.</li>
+<li><strong>Known failures</strong>: a failure is recorded as <code>welcome_page_failed</code> or <code>welcome_page_denied</code>. A full inventory continues. A home-page-only assessment ends for that web.</li>
+<li><strong>Test tenant result</strong>: answered.</li>
+</ul>
+<h3 id="welcome-page-file-resolution">Welcome page file resolution</h3>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ResolveReferenceAsync</code>, which calls <code>PnPContextSharePointAspxRestClient.ResolveFileAsync</code>. Home-page-only assessments only.</li>
+<li><strong>Request</strong>: SDK <code>IWeb.GetFileByServerRelativeUrlOrDefaultAsync(&lt;welcome page path&gt;)</code> with <code>UniqueId, Name, ServerRelativeUrl, CustomizedPageStatus, ListId, ListItemAllFields</code>. Not sent when the welcome page is not an <code>.aspx</code> path.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the file path.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 0 or 1 per web.</li>
+<li><strong>Retries</strong>: SDK defaults. Journaled.</li>
+<li><strong>Test tenant result</strong>: not measured. Only home-page-only assessments send it.</li>
+</ul>
+<h3 id="alllistsauthority">AllListsAuthority</h3>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.EnumerateWebAsync</code>, through <code>ReadCollectionAsync</code>.</li>
+<li><strong>Request</strong>: <code>GET &lt;web&gt;/_api/web/lists?$select=Id,Title,BaseType,BaseTemplate,Hidden,IsCatalog,RootFolder/ServerRelativeUrl,RootFolder/UniqueId,DefaultViewUrl,DefaultDisplayFormUrl,ContentTypes/Id,ContentTypes/DisplayFormUrl&amp;$expand=RootFolder,ContentTypes</code>. No <code>$filter</code>, <code>$orderby</code>, <code>$top</code> or <code>$skip</code>.</li>
+<li><strong>Paging</strong>: follows <code>odata.nextLink</code> when SharePoint returns one.</li>
+<li><strong>Bound</strong>: the lists of the web (metadata only).</li>
+<li><strong>Above 5,000 items</strong>: passes. No items are read.</li>
+<li><strong>Requests</strong>: 1 per web, plus 1 per continuation page.</li>
+<li><strong>Retries</strong>: see <a href="#discovery-listings-rest">Discovery listings (REST)</a>.</li>
+<li><strong>Known failures</strong>: when it does not complete, PhysicalListsAuthorityFallback is sent. The provider can take a shared lists snapshot instead of this request (<code>PnPCoreSharedListMetadataAuthority</code>), but <code>FileInventoryReader.ReadAsync</code> passes none. The Classic pages collection therefore always sends this request.</li>
+<li><strong>Test tenant result</strong>: answered.</li>
+</ul>
+<h3 id="physicallistsauthorityfallback">PhysicalListsAuthorityFallback</h3>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.EnumerateWebAsync</code>.</li>
+<li><strong>Request</strong>: <code>GET &lt;web&gt;/_api/web/lists?$select=Id,Title,BaseType,BaseTemplate,Hidden,IsCatalog,RootFolder/ServerRelativeUrl,RootFolder/UniqueId&amp;$expand=RootFolder</code>. Sent only when AllListsAuthority did not complete. The rows are merged with the all-lists rows by list ID.</li>
+<li><strong>Paging</strong>: follows <code>odata.nextLink</code>.</li>
+<li><strong>Bound</strong>: the lists of the web (metadata only).</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 0 or 1 per web.</li>
+<li><strong>Retries</strong>: see <a href="#discovery-listings-rest">Discovery listings (REST)</a>.</li>
+<li><strong>Test tenant result</strong>: not measured. It was not sent, because the all-lists read answered.</li>
+</ul>
+<h3 id="alllistformsauthority">AllListFormsAuthority</h3>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ReadReferencesAsync</code> (<code>isForm: true</code>).</li>
+<li><strong>Request</strong>: <code>GET &lt;web&gt;/_api/web/lists(guid'&lt;list id&gt;')/Forms?$select=Id,ServerRelativeUrl,FormType</code>. Sent for every list, whatever its base type, except the User Information List.</li>
+<li><strong>Paging</strong>: follows <code>odata.nextLink</code>.</li>
+<li><strong>Bound</strong>: the forms of one list. No items are read.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per list, none for the User Information List.</li>
+<li><strong>Retries</strong>: see <a href="#discovery-listings-rest">Discovery listings (REST)</a>. An HTTP 400 is not retried.</li>
+<li><strong>Known failures</strong>: the forms of the User Information List are always refused with HTTP 400. Rule <code>sharepoint-user-information-list-forms</code> v2 (<code>AspxSystemListFormsPolicy</code>) decides from the list alone (template 112, root folder <code>_catalogs/users</code>) that the request is not sent, and discovery writes one <code>PolicyExcluded</code> row for it. Release 1.17.1 sent the request and labelled the refusal with version 1 of the rule (<code>sharepoint-user-information-list-forms-http-400</code>).</li>
+<li><strong>Test tenant result</strong>: answered on a custom list with 5,100 items. Refused on the User Information List (HTTP 400, <code>-2147467261, System.ArgumentNullException</code>).</li>
+</ul>
+<h3 id="alllistviewsauthority">AllListViewsAuthority</h3>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ReadReferencesAsync</code> (<code>isForm: false</code>).</li>
+<li><strong>Request</strong>: <code>GET &lt;web&gt;/_api/web/lists(guid'&lt;list id&gt;')/Views?$select=Id,ServerRelativeUrl,Hidden,DefaultView,PersonalView,Title</code>. Sent for every list.</li>
+<li><strong>Paging</strong>: follows <code>odata.nextLink</code>.</li>
+<li><strong>Bound</strong>: the views of one list. No items are read.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per list.</li>
+<li><strong>Retries</strong>: see <a href="#discovery-listings-rest">Discovery listings (REST)</a>.</li>
+<li><strong>Test tenant result</strong>: answered on a custom list with 5,100 items.</li>
+</ul>
+<h3 id="folderidentitymetadatalookup">FolderIdentityMetadataLookup</h3>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ReadFolderIdentityAsync</code>, which calls <code>PnPContextSharePointAspxRestClient.ReadFolderAsync</code>.</li>
+<li><strong>Request</strong>: SDK <code>IWeb.GetFolderByServerRelativeUrlAsync(&lt;folder path&gt;)</code> with <code>UniqueId, ServerRelativeUrl</code>. It reads the folder object only. Its children are not expanded. Since Package 3 the path of the web root folder is the decoded path of the web's address, and the answer is compared with it; version 1.17.1 sent the path as escaped in the address, which SharePoint refuses for a letter outside ASCII (HTTP 400) and answers decoded for a space, so the identity of such webs was unknown.</li>
+<li><strong>When</strong>: only for folders of the web root folder tree whose ID is not known yet. In practice this is the web root folder. Other folders get their ID from the <code>Folders</code> listing of their parent.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the folder path.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per web. The answer is kept per folder and journaled.</li>
+<li><strong>Retries</strong>: SDK defaults.</li>
+<li><strong>Test tenant result</strong>: answered.</li>
+</ul>
+<h3 id="documentlibraryfilesauthority">DocumentLibraryFilesAuthority</h3>
+<p>The first listing of the files of a folder.</p>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync</code> (first attempt), through <code>ReadCollectionPagesAsync</code> (<code>filePaging: true</code>) and <code>SharePointFolderFilePageReader.ReadAsync</code>.</li>
+<li><strong>Used for</strong>: folders of document libraries (base type 1) reached from the library, and every folder reached through the web root folder tree. That includes the web root folder and folders outside any list.</li>
+<li><strong>Request</strong>: <code>GET &lt;web&gt;/_api/web/GetFolderByServerRelativePath(decodedUrl=@u)/Files?@u='&lt;folder path&gt;'&amp;$select=UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,ListItemAllFields/Id,ListItemAllFields/ContentTypeId,Length,Properties&amp;$expand=ListItemAllFields,Properties&amp;$orderby=Name asc&amp;$skip=&lt;offset&gt;&amp;$top=1000</code>. The web root folder uses <code>&lt;web&gt;/_api/web/RootFolder/Files</code> with the same options. No <code>$filter</code>. A folder that belongs to no list, once the lists of the web were read completely, is asked for <code>$select=UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,Length,Properties&amp;$expand=Properties</code> instead (<code>OutsideListFilesSelect</code>, <code>OutsideListFilesExpand</code>).</li>
+<li><strong>Paging</strong>: skip/top loop by <code>SharePointFolderFilePageReader</code>, until an empty page. See <a href="#discovery-listings-rest">Discovery listings (REST)</a>.</li>
+<li><strong>Bound</strong>: the folder. Nothing else narrows the rows SharePoint reads.</li>
+<li><strong>Above 5,000 items</strong>: fails. The threshold is decided from the folder's item count before the query runs.</li>
+<li><strong>Requests</strong>: per folder, <code>ceil(F / 1000) + 1</code>, or 1 for an empty folder. Per library, the sum over its root folder and every subfolder.</li>
+<li><strong>Retries</strong>: see <a href="#discovery-listings-rest">Discovery listings (REST)</a>. HTTP 500 is not retried. Under the collection policy, HTTP 504, timeouts, transport failures and interrupted response streams are retried up to three times within the attempt limit. A failed, denied, truncated or unknown first listing triggers <code>PhysicalFolderFilesAuthorityFallback</code> (or <a href="#listitemrangesauthority">ListItemRangesAuthority</a> for a threshold/unknown failure inside a list), except when the first listing observed a file with a missing <code>UniqueId</code>.</li>
+<li><strong>Known failures</strong>:
+<ul>
+<li>A folder holding more than 5,000 items: HTTP 500, <code>-2147024860, Microsoft.SharePoint.SPQueryThrottledException</code>.</li>
+<li>A folder outside any list (the web root folder, folders at the root of a web, content type folders under <code>_cts</code>) listed with the list item expand: HTTP 500, <code>-2146232832, Microsoft.SharePoint.SPException</code> (&quot;The object specified does not belong to a list.&quot;). That happens only when the lists of the web were not read completely (in 1.17.1, always). The reduced listing then answers; it does not select <code>Properties</code>, so a file it alone found that is served from a template carries <code>setup_path_not_read</code>, and the first listing is written <code>Recovered</code>.</li>
+</ul>
+</li>
+<li><strong>Test tenant result</strong>: refused on all three fixtures (the library folder, the library root, and the custom list root reached through the web root folder tree). Each refusal took about 0.3 s. A 22-item folder in the same library answered. On folders outside lists: refused with the list item expand (1.17.1), answered without it.</li>
+<li><strong>Later fix</strong>: read by ID ranges.</li>
+<li><strong>Since Package 3</strong>: a refusal by the threshold of a folder of a list switches the list to <a href="#listitemrangesauthority">ListItemRangesAuthority</a>; the listing is written <code>Recovered</code> and names the files the folder took from that read (<code>ListItemRangesFilesAuthority</code>). A listing that is cut short or ends unknown gets the reduced listing too; in a list, one that ends unknown is read again by item ID ranges.</li>
+</ul>
+<h3 id="listrootfilesauthority">ListRootFilesAuthority</h3>
+<p>The first listing of the files of a folder of a list that is not a document library.</p>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync</code> (first attempt).</li>
+<li><strong>Used for</strong>: the root folder and the subfolders of lists whose base type is not 1, reached from the list. The root folder of such a list holds the list's view and form pages, and all its items count in the folder.</li>
+<li><strong>Request</strong>: as <a href="#documentlibraryfilesauthority">DocumentLibraryFilesAuthority</a>.</li>
+<li><strong>Paging</strong>: as DocumentLibraryFilesAuthority.</li>
+<li><strong>Bound</strong>: the folder.</li>
+<li><strong>Above 5,000 items</strong>: fails.</li>
+<li><strong>Requests</strong>: per folder, <code>ceil(F / 1000) + 1</code>, or 1 for an empty folder.</li>
+<li><strong>Retries</strong>: as DocumentLibraryFilesAuthority.</li>
+<li><strong>Known failures</strong>: a list root holding more than 5,000 items is refused by the threshold. The view and form pages it would list are still declared by the forms and views reads.</li>
+<li><strong>Test tenant result</strong>: refused on the custom list with 5,100 items.</li>
+<li><strong>Later fix</strong>: read by ID ranges.</li>
+<li><strong>Since Package 3</strong>: as DocumentLibraryFilesAuthority. The list's item ID ranges are read without the type filter (the filter is not measured outside libraries) and its pages and folders are picked from each range.</li>
+</ul>
+<h3 id="physicalformstreeauthority">PhysicalFormsTreeAuthority</h3>
+<p>The first listing of the files of the <code>Forms</code> folder of a list.</p>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync</code> (first attempt). The <code>Forms</code> scope is added for every list root in <code>EnumerateContainerAsync</code>.</li>
+<li><strong>Request</strong>: as <a href="#documentlibraryfilesauthority">DocumentLibraryFilesAuthority</a>, for <code>&lt;list root&gt;/Forms</code>.</li>
+<li><strong>Paging</strong>: as DocumentLibraryFilesAuthority.</li>
+<li><strong>Bound</strong>: the <code>Forms</code> folder.</li>
+<li><strong>Above 5,000 items</strong>: fails only when the <code>Forms</code> folder itself holds more than 5,000 items. A large list does not make its <code>Forms</code> folder large.</li>
+<li><strong>Requests</strong>: per list, <code>ceil(F / 1000) + 1</code>, or 1 when the folder is empty. It is sent for every list root, also for lists that have no <code>Forms</code> folder. We did not record what SharePoint answers in that case.</li>
+<li><strong>Retries</strong>: as DocumentLibraryFilesAuthority.</li>
+<li><strong>Test tenant result</strong>: answered. The <code>Forms</code> folders of the test site collection are small.</li>
+<li><strong>Later fix</strong>: named gap.</li>
+</ul>
+<h3 id="physicalfolderfilesauthorityfallback">PhysicalFolderFilesAuthorityFallback</h3>
+<p>The reduced second listing of the files of a folder.</p>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ReadFolderFilesAsync</code> (second attempt).</li>
+<li><strong>When</strong>: the first listing ended failed or denied (any HTTP error status, throttling exhaustion, or transport error), or ended truncated or unknown without a missing-file-identity gap, except when the list switches to <a href="#listitemrangesauthority">ListItemRangesAuthority</a> instead.</li>
+<li><strong>Request</strong>: the same folder endpoint with <code>$select=UniqueId,Name,ServerRelativeUrl,CustomizedPageStatus,Length</code> and no <code>$expand</code>, plus <code>$orderby=Name asc&amp;$skip=&lt;offset&gt;&amp;$top=1000</code>.</li>
+<li><strong>Paging</strong>: as DocumentLibraryFilesAuthority.</li>
+<li><strong>Bound</strong>: the folder.</li>
+<li><strong>Above 5,000 items</strong>: fails.</li>
+<li><strong>Requests</strong>: per folder whose first listing failed, <code>ceil(F / 1000) + 1</code>, or 1 for an empty folder.</li>
+<li><strong>Retries</strong>: see <a href="#discovery-listings-rest">Discovery listings (REST)</a>. There is no third listing.</li>
+<li><strong>Known failures</strong>: refused by the threshold on folders above 5,000 items. Its rows have no list item ID, content type ID or setup path; a file served from a template that only it found carries <code>setup_path_not_read</code>, and a list-owned file carries <code>list_item_id_not_read</code>. List-owned pages found only by it get one bounded single-file <code>ListItemAllFields</code> lookup to recover their backing list item ID (falling back to a file-level read with an explicit metadata gap if the lookup cannot confirm absence). When it completes, the failed first listing of the folder is written <code>Recovered</code>.</li>
+<li><strong>Test tenant result</strong>: refused on all three fixtures. Answered on folders outside lists (1.17.1, where their first listing failed).</li>
+<li><strong>Later fix</strong>: read by ID ranges.</li>
+<li><strong>Since Package 3</strong>: not sent after a refusal by the threshold in a list, which is read by item ID ranges instead. Sent also after a first listing cut short or ended unknown; when it completes, that first listing is <code>Recovered</code> too.</li>
+</ul>
+<h3 id="recursivefolderauthority">RecursiveFolderAuthority</h3>
+<p>The listing of the subfolders of a folder.</p>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.EnumerateFolderAsync</code>, through <code>ReadFolderCollectionAsync</code> and <code>ReadCollectionAsync</code>.</li>
+<li><strong>Request</strong>: <code>GET &lt;web&gt;/_api/web/GetFolderByServerRelativePath(decodedUrl=@u)/Folders?@u='&lt;folder path&gt;'&amp;$select=UniqueId,Name,ServerRelativeUrl</code>. The web root folder uses <code>&lt;web&gt;/_api/web/RootFolder/Folders?$select=UniqueId,Name,ServerRelativeUrl</code>. No <code>$filter</code>, <code>$orderby</code>, <code>$top</code> or <code>$skip</code>.</li>
+<li><strong>Paging</strong>: follows <code>odata.nextLink</code> when SharePoint returns one.</li>
+<li><strong>Bound</strong>: the folder.</li>
+<li><strong>Above 5,000 items</strong>: fails, also when the folder holds no subfolders.</li>
+<li><strong>Requests</strong>: 1 per folder, plus 1 per continuation page.</li>
+<li><strong>Retries</strong>: see <a href="#discovery-listings-rest">Discovery listings (REST)</a>.</li>
+<li><strong>Known failures</strong>: a refusal leaves the folder's subfolders unknown. The folders below it are not reached from this entrance.</li>
+<li><strong>Test tenant result</strong>: refused on all three fixtures, also on the folder and the library root that hold no folders. Answered on small folders.</li>
+<li><strong>Later fix</strong>: read by ID ranges.</li>
+<li><strong>Since Package 3</strong>: not sent for a folder of a list read by item ID ranges; a refusal by the threshold switches the list to that read and is written <code>Recovered</code>, naming the subfolders the folder took from it (<code>ListItemRangesFoldersAuthority</code>).</li>
+</ul>
+<h3 id="listitemrangesauthority">ListItemRangesAuthority</h3>
+<p>The read of a list by item ID ranges (Package 3).</p>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ReadItemRangesAsync</code>, through <code>ReadCollectionAsync</code>. Run once per list, the first time the threshold refuses a listing of one of its folders (or a listing of one of its folders ends unknown).</li>
+<li><strong>Request</strong>: <code>GET &lt;web&gt;/_api/web/lists(guid'&lt;list id&gt;')/items?$select=Id&amp;$orderby=Id desc&amp;$top=1</code>, then for each range of 5,000 IDs, in a library <code>...?$select=Id,FileRef,FileDirRef,FileLeafRef,UniqueId,ContentTypeId,File/CustomizedPageStatus,File/Length&amp;$expand=File&amp;$filter=Id ge &lt;n&gt; and Id lt &lt;n+5000&gt; and File_x0020_Type eq 'aspx'&amp;$top=5000</code> and <code>...?$select=Id,FileRef,FileDirRef,FileLeafRef,UniqueId&amp;$filter=Id ge &lt;n&gt; and Id lt &lt;n+5000&gt; and FSObjType eq 1&amp;$top=5000</code>; in another list <code>...?$select=Id,FileRef,FileDirRef,FileLeafRef,FSObjType,UniqueId,ContentTypeId&amp;$filter=Id ge &lt;n&gt; and Id lt &lt;n+5000&gt;&amp;$top=5000</code>.</li>
+<li><strong>Paging</strong>: the highest ID is the first page of its request; the next page SharePoint offers after it is not followed. A range follows <code>odata.nextLink</code> to its last page.</li>
+<li><strong>Bound</strong>: the item ID.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: per list, 1 plus 1 per range (2 in a library), plus 1 for each further page of a range, at most 1,000 with <a href="#page-details-after-item-id-ranges">Page details after item ID ranges</a>. Each page counts as it is sent; a list that needs more is read up to there and named a gap (<code>item_ranges_request_limit</code>).</li>
+<li><strong>Retries</strong>: see <a href="#discovery-listings-rest">Discovery listings (REST)</a>.</li>
+<li><strong>Known failures</strong>: files of a list's folder that are not list items (such as a list's views and forms) are not returned by <code>/items</code>. A library's <code>Forms</code> folder is still listed normally; on non-library lists, declared view and form <code>.aspx</code> files from <code>/Forms</code> and <code>/Views</code> are resolved authoritatively via <code>GetFileByServerRelativePath</code> within the same 1,000-request cap (and any failure retains an explicit gap).</li>
+<li><strong>Test tenant result</strong>: the highest ID, the ranges with the type filter, the ranges without it and <code>$expand=File</code> inside a range answered on the 5,129-item library (see <a href="#what-we-measured">What we measured</a>).</li>
+</ul>
+<h3 id="page-details-after-item-id-ranges">Page details after item ID ranges</h3>
+<ul>
+<li><strong>Where</strong>: <code>SharePointLiveAspxDiscoveryProvider.ReadItemRangesAsync</code> (Package 3), with <code>PnPContextSharePointAspxRestClient.GetPageAsync</code>.</li>
+<li><strong>Request</strong>: <code>GET &lt;web&gt;/_api/web/GetFileByServerRelativePath(decodedUrl=@u)?@u='&lt;page path&gt;'&amp;$select=CustomizedPageStatus,Length,Properties&amp;$expand=Properties</code>, for each page the item ID ranges found that is served from a template or whose customization status is unknown.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the file path.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per such page, within the 1,000 of its list's read. A page left unread keeps <code>setup_path_not_read</code>.</li>
+<li><strong>Retries</strong>: see <a href="#discovery-listings-rest">Discovery listings (REST)</a>. No row is written for this request; a failure leaves the page's setup path unread.</li>
+<li><strong>Test tenant result</strong>: the property bag of a page in the 5,101-item folder answered, with its setup path.</li>
+</ul>
+<h2 id="page-enrichment">Page enrichment</h2>
+<p>After discovery, <code>FileInventoryReader.ReadAsync</code> opens one more PnP context and a CSOM context for the web (<code>AspxPageEnricher</code>, <code>ClassicPages/Collection/Page/AspxPageEnricher.cs</code>). It reads the list roles, then the source of each ASPX file.</p>
+<h3 id="enrichment-list-roles">Enrichment list roles</h3>
+<ul>
+<li><strong>Where</strong>: <code>AspxPageEnricher.LoadRolesAsync</code>. Not in home-page-only assessments.</li>
+<li><strong>Request</strong>: CSOM <code>Web.Lists</code> with <code>Id, BaseTemplate, IsCatalog, RootFolder.ServerRelativeUrl, DefaultDisplayFormUrl, DefaultEditFormUrl, DefaultNewFormUrl</code>.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the lists of the web (metadata only).</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: per web, context creation plus 1.</li>
+<li><strong>Retries</strong>: see <a href="#sdk-csom-and-other-requests">SDK, CSOM and other requests</a>.</li>
+<li><strong>Known failures</strong>: a failure marks the roles incomplete. The sources are still read.</li>
+<li><strong>Test tenant result</strong>: answered on both webs (<code>RoleReadState</code> is <code>Complete</code> for every page).</li>
+</ul>
+<h3 id="list-registrations">List registrations</h3>
+<ul>
+<li><strong>Where</strong>: <code>AspxPageEnricher.ReadListRegistrationsAsync</code>, through <code>ReadWithFormIdentityFallbackAsync</code>.</li>
+<li><strong>Request</strong>: one CSOM batch per list: <code>List.Views</code> (<code>ServerRelativeUrl, Hidden</code>), <code>List.ContentTypes</code> (<code>DisplayFormUrl, EditFormUrl, NewFormUrl</code>) and <code>List.Forms</code> (<code>ServerRelativeUrl</code>). For the User Information List, the forms are not requested; the list's default form URLs are read instead.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the views, content types and forms of one list. No items are read.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per list. One more when the forms read fails with the null GUID argument error; the batch is then repeated without the forms.</li>
+<li><strong>Retries</strong>: only that repeat.</li>
+<li><strong>Known failures</strong>: a failure on one list marks the roles incomplete and moves on.</li>
+<li><strong>Test tenant result</strong>: answered for every list of both webs, including the custom list with 5,100 items and the libraries with 5,129 and 5,102 items.</li>
+</ul>
+<h3 id="page-source">Page source</h3>
+<ul>
+<li><strong>Where</strong>: <code>AspxSourceReader.ReadAsync</code> (<code>ClassicPages/Collection/Page/AspxSourceReader.cs</code>), called from <code>AspxPageEnricher.ReadAsync</code>.</li>
+<li><strong>Request</strong>: <code>GET &lt;web&gt;/_api/web/GetFileById('&lt;file id&gt;')/$value</code>.</li>
+<li><strong>When</strong>: for every discovered <code>.aspx</code> file, except registered list views and list forms, and files whose observed length is above the source limit.</li>
+<li><strong>Paging</strong>: none. The body is read up to the source limit.</li>
+<li><strong>Bound</strong>: the file ID.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per ASPX file. Journaled.</li>
+<li><strong>Retries</strong>: see <a href="#sdk-csom-and-other-requests">SDK, CSOM and other requests</a>. HTTP errors are recorded on the file.</li>
+<li><strong>Test tenant result</strong>: answered for every page whose source was read. The same request answered for a page in the folder of 5,101 items and for a page in the library root of 5,101 items.</li>
+</ul>
+<h2 id="per-page">Per page</h2>
+<p><code>ClassicContentReader.ReadFileEnrichmentAsync</code> runs these reads for each discovered page, on the web's kept connection. Registered list views and list forms without a list item are recorded without a request (<code>ClassicContentCollectionModule.IsListViewOrFormWithoutItem</code>).</p>
+<h3 id="page-list-item-metadata">Page list-item metadata</h3>
+<ul>
+<li><strong>Where</strong>: <code>FilePageSourceReader.ReadFileItemMetadataAsync</code>, which calls <code>ListItemContentReader.LoadItemFieldsAsync</code> with <code>ListItemQueryBuilder.ForFileItem</code>.</li>
+<li><strong>Request</strong>: SDK <code>IList.LoadListDataAsStreamAsync</code> (<code>RenderListDataAsStream</code>) on the page's list, with <code>RenderOptions = ListData</code> and no paging token. The CAML is <code>&lt;View Scope='RecursiveAll'&gt;</code>, with <code>ViewFields</code> <code>ID, ContentTypeId, FileRef, FileLeafRef, File_x0020_Type, Modified, Created, Title, BSN, WikiField, HTML_x0020_File_x0020_Type, ClientSideApplicationId, NoExecute</code> (plus <code>Editor</code> unless user information is skipped), <code>&lt;Where&gt;&lt;Eq&gt;&lt;FieldRef Name='ID' /&gt;&lt;Value Type='Counter'&gt;&lt;item id&gt;&lt;/Value&gt;&lt;/Eq&gt;&lt;/Where&gt;</code>, <code>&lt;OrderBy Override='TRUE'&gt;&lt;FieldRef Name='ID' Ascending='FALSE' /&gt;&lt;/OrderBy&gt;</code> and <code>&lt;RowLimit Paged='TRUE'&gt;2&lt;/RowLimit&gt;</code>.</li>
+<li><strong>Paging</strong>: none. Two rows are allowed so that a duplicate shows.</li>
+<li><strong>Bound</strong>: the item ID.</li>
+<li><strong>Above 5,000 items</strong>: passes. The filter and the order are on the item ID.</li>
+<li><strong>Requests</strong>: 1 per page that has a list and a list item ID; 1 bounded single-file CSOM <code>ListItemAllFields</code> lookup for a list-owned page whose item ID was omitted by the reduced folder listing (<code>list_item_id_not_read</code>), followed by the normal item metadata read if an ID is recovered; 0 for confirmed file-level pages.</li>
+<li><strong>Retries</strong>: SDK defaults, and the repeat on a new connection.</li>
+<li><strong>Known failures</strong>: an item that is not returned exactly once is recorded as <code>NotReturned</code>.</li>
+<li><strong>Test tenant result</strong>: answered for every page that has a list item, including pages in a small folder of the library with 5,129 items. The same request returned its one row for a page in the folder of 5,101 items and for a page in the library root of 5,101 items.</li>
+</ul>
+<h3 id="web-parts">Web parts</h3>
+<ul>
+<li><strong>Where</strong>: <code>PageWebPartSourceReader.ReadAsync</code>, called from <code>FilePageSourceReader.ReadFileEnrichmentInputsAsync</code>.</li>
+<li><strong>Request</strong>: CSOM on the page file (<code>GetFileByServerRelativeUrl</code>, or <code>GetFileByServerRelativePath</code> when the path holds <code>#</code> or a literal <code>%</code>; <code>CsomFileLocator.GetFile</code>). It loads <code>LimitedWebPartManager(Shared).WebParts</code> with <code>Id, ZoneId, WebPart.ExportMode, WebPart.Title, WebPart.ZoneIndex, WebPart.IsClosed, WebPart.Hidden, WebPart.Properties</code>. Web part pages also load <code>File.Properties</code>. Publishing pages also load <code>File.ListItemAllFields</code>. Wiki pages load each web part by control ID from the placeholders in <code>WikiField</code>. A second batch exports each web part whose export mode is <code>All</code> (<code>ExportWebPart</code>), except title bar web parts of web part pages. Since Package 3, the read of the web parts with their properties is in an exception handling scope whose catch reads them without their properties; when the scope caught, the second batch also reads each web part by its id with its properties, and every read and export of a part is in a scope of its own, so a part SharePoint cannot read is kept without its properties (<code>WebPartsReadState</code> <code>Partial</code>).</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the page file path.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: per wiki, web part or publishing page (and file-level pages whose setup path gives a page type), 1, plus 1 when a web part can be exported, or since Package 3 when SharePoint could not read the properties of a part. 0 for a wiki page without web part placeholders.</li>
+<li><strong>Retries</strong>: see <a href="#sdk-csom-and-other-requests">SDK, CSOM and other requests</a>, and the repeat on a new connection.</li>
+<li><strong>Test tenant result</strong>: answered for every page it was sent for. The REST form of the read (<code>GetLimitedWebPartManager(1)/WebParts</code> of the file, by path) answered for a page in the folder of 5,101 items.</li>
+</ul>
+<h3 id="home-page-display-form">Home page display form</h3>
+<ul>
+<li><strong>Where</strong>: <code>FilePageSourceReader.ReadFileEnrichmentInputsAsync</code>.</li>
+<li><strong>When</strong>: the web's <code>CanModernizeHomepage</code> read failed and the page is the home page.</li>
+<li><strong>Request</strong>: CSOM on the page file: <code>ListItemAllFields.ContentType.DisplayFormTemplateName</code>.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the page file path.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 0 or 1 per web.</li>
+<li><strong>Retries</strong>: as Web parts.</li>
+<li><strong>Test tenant result</strong>: not sent by the assessment, because <code>CanModernizeHomepage</code> answered. The REST form of the read (<code>ListItemAllFields/ContentType</code> of the file, by path) answered for a page in the folder of 5,101 items.</li>
+</ul>
+<h3 id="publishing-layout-status">Publishing layout status</h3>
+<ul>
+<li><strong>Where</strong>: <code>ClassicContentReader.ReadFileEnrichmentAsync</code> (the private overload), through <code>PublishingLayoutReader.ReadAsync</code>.</li>
+<li><strong>When</strong>: the page metadata names a publishing page layout and discovery did not already see that layout file. Discovery records the status of files under <code>/_catalogs/masterpage/</code>, so this request is often not needed.</li>
+<li><strong>Request</strong>: CSOM on the root web of the site collection: the layout file's <code>CustomizedPageStatus</code> (<code>CsomFileLocator.GetFile</code>).</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the layout file path.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: at most 1 per distinct layout per site collection. The answers are shared and kept for up to 4,096 layouts.</li>
+<li><strong>Retries</strong>: see <a href="#sdk-csom-and-other-requests">SDK, CSOM and other requests</a>.</li>
+<li><strong>Test tenant result</strong>: not measured. The test site collection has no publishing pages.</li>
+</ul>
+<h2 id="posts-list-items">Posts list items</h2>
+<p>Blog posts are read as list items, not as files. Not in home-page-only assessments.</p>
+<h3 id="posts-lists-read">Posts lists read</h3>
+<ul>
+<li><strong>Where</strong>: <code>ListItemContentReader.ReadListsAsync</code> (<code>ClassicPages/Collection/List/ListItemContentReader.cs</code>), called from <code>ClassicContentReader.ReadListItemQueriesAsync</code>.</li>
+<li><strong>Request</strong>: the web context with lists, then an SDK context clone and <code>Web.LoadAsync</code> of the lists with <code>Id, Title, TemplateType, DefaultDisplayFormUrl, ContentTypes(StringId, DisplayFormUrl), RootFolder(ServerRelativeUrl)</code>. Lists with the Posts template are kept.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the lists of the web (metadata only).</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: per web, context creation plus 1.</li>
+<li><strong>Retries</strong>: SDK defaults.</li>
+<li><strong>Test tenant result</strong>: not measured.</li>
+</ul>
+<h3 id="posts-items">Posts items</h3>
+<ul>
+<li><strong>Where</strong>: <code>ListItemContentReader.ReadBatchAsync</code> and <code>LoadItemFieldsAsync</code> with <code>ListItemQueryBuilder.ForPosts</code>. The loop is in <code>ClassicContentCollectionModule.CollectWebAsync</code>.</li>
+<li><strong>Request</strong>: per batch, a context creation without extra properties (<code>ClassicContentReader.OpenLightweightAsync</code>), an SDK context clone, <code>Lists.GetByIdAsync(&lt;list id&gt;)</code> with <code>Id, Title, TemplateType, BaseType, RootFolder</code>, and SDK <code>LoadListDataAsStreamAsync</code> (<code>RenderListDataAsStream</code>). The CAML is <code>&lt;View Scope='RecursiveAll'&gt;</code>, with <code>ViewFields</code> <code>ID, ContentTypeId, Title, Modified, Created</code> (plus <code>Editor</code> unless user information is skipped), no <code>Where</code>, <code>&lt;OrderBy Override='TRUE'&gt;&lt;FieldRef Name='ID' Ascending='FALSE' /&gt;&lt;/OrderBy&gt;</code> and <code>&lt;RowLimit Paged='TRUE'&gt;1000&lt;/RowLimit&gt;</code>.</li>
+<li><strong>Paging</strong>: <code>RenderListDataAsStream</code> paging. The <code>NextHref</code> of a batch (without its leading <code>?</code>) is the <code>Paging</code> value of the next one. A repeated value stops the collection with an integrity error.</li>
+<li><strong>Bound</strong>: nothing but the order by item ID. There is no filter.</li>
+<li><strong>Above 5,000 items</strong>: passes: no filter, ordered by item ID, 1,000 rows per page.</li>
+<li><strong>Requests</strong>: per Posts list, <code>max(1, ceil(N / 1000))</code> batches, each with context creation plus 2 requests.</li>
+<li><strong>Retries</strong>: SDK defaults. A failed batch is recorded and ends that list.</li>
+<li><strong>Test tenant result</strong>: the test site collection has no Posts list. The same request, with the same view, read a custom list of 5,100 items and a library of 5,129 items in 6 requests each (3.5 s and 6.6 s; about 16 MB and 23 MB).</li>
+</ul>
+<h2 id="before-and-after-the-webs">Before and after the webs</h2>
+<h3 id="client-tag-request">Client tag request</h3>
+<ul>
+<li><strong>Where</strong>: <code>ScannerBase.SendRequestWithClientTagAsync</code> (<code>Scanners/ScannerBase.cs</code>), called from <code>ClassicScanner.PreScanningAsync</code>, and from <code>InfoPathScanner</code> in its mode.</li>
+<li><strong>When</strong>: once per assessment, before the webs are assessed.</li>
+<li><strong>Request</strong>: CSOM with the client tag <code>SPDev:M365Scanner</code>: the web's <code>Id</code>.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the web object.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per assessment.</li>
+<li><strong>Retries</strong>: see <a href="#sdk-csom-and-other-requests">SDK, CSOM and other requests</a>.</li>
+<li><strong>Known failures</strong>: with pages selected, a failure is recorded on the web (stage <code>PreScanClientTag</code>) and the assessment goes on.</li>
+<li><strong>Test tenant result</strong>: answered.</li>
+</ul>
+<h3 id="publishing-layouts-after-the-assessment">Publishing layouts after the assessment</h3>
+<ul>
+<li><strong>Where</strong>: <code>ClassicScanner.EnrichPublishingLayoutsAsync</code>, called from <code>ClassicScanner.PostScanningAsync</code>, with <code>PublishingLayoutStatusReader.EnrichSiteAsync</code> (<code>ClassicPages/Compatibility/Legacy/PublishingLayoutStatusReader.cs</code>).</li>
+<li><strong>When</strong>: pages selected, after every web was assessed, for each site collection with publishing pages. A layout whose status a discovery row holds is not requested. The others are requested: in home-page-only assessments, or when discovery did not reach the master page gallery.</li>
+<li><strong>Request</strong>: a context creation for the site collection, made at the first layout that needs it, then CSOM on its root web: the layout file's <code>CustomizedPageStatus</code> (<code>GetFileByServerRelativeUrl</code>).</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the layout file path.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 0 when discovery saw every layout. Otherwise, per site collection, context creation plus 1 per distinct layout.</li>
+<li><strong>Retries</strong>: see <a href="#sdk-csom-and-other-requests">SDK, CSOM and other requests</a>.</li>
+<li><strong>Known failures</strong>: a failure is recorded on the page and logged. A site collection that fails does not stop the others.</li>
+<li><strong>Test tenant result</strong>: not measured. The test site collection has no publishing pages.</li>
+</ul>
+<h2 id="other-classic-components">Other Classic components</h2>
+<p><code>--classicinclude Lists</code>, <code>InfoPath</code> and <code>Extensibility</code>, or no <code>--classicinclude</code> (all components), add these requests per web. The start drops <code>Workflow</code> (retired, see <a href="#workflow-retired">Workflow (retired)</a>) and <code>AzureACS</code> and <code>SharePointAddIns</code> (<code>--mode AddInsACS</code> assesses those) from a Classic assessment and prints that it skips them when <code>--classicinclude</code> named them (<code>StartCommandHandler.HandleStartAsync</code>, <code>src/PnP.Scanning/PnP.Scanning.Process/Commands/Handlers/</code>). <code>properties.csv</code> names the components that ran. With pages, <code>ClassicContentReader.ReadClassicComponentsAsync</code> runs them after the page collection of the web. Without pages, <code>ClassicScanner.ExecuteAsync</code> runs them after a context creation that loads the web's <code>ServerRelativeUrl</code>. Both call <code>ClassicScanner.ExecuteOtherComponentsAsync</code>. The components see the lists that are not hidden, not under <code>_catalogs</code> and not the microfeed list (<code>ScannerBase.CleanLoadedLists</code>).</p>
+<p><code>--mode InfoPath</code> runs the InfoPath component through <code>InfoPathScanner</code>. There, the context creation loads the lists itself, with fewer properties and no fields. Then the component sends the request below.</p>
+<h3 id="shared-lists-read">Shared lists read</h3>
+<ul>
+<li><strong>Where</strong>: <code>ClassicAssessmentMetadata.LoadAsync</code> (<code>Scanners/Classic/ClassicAssessmentMetadata.cs</code>), with <code>ClassicScanner.AssessmentContextOptions</code>.</li>
+<li><strong>When</strong>: when other Classic components are selected, with or without pages.</li>
+<li><strong>Request</strong>: one SDK batch. It loads the root web content types (<code>StringId, Name</code>), the web's <code>LastItemUserModifiedDate</code>, and all lists with <code>Title, Hidden, IsCatalog, DefaultViewUrl, TemplateType, TemplateFeatureId, ListExperience, ItemCount, LastItemUserModifiedDate, DocumentTemplate, BaseType, DefaultDisplayFormUrl, RootFolder(ServerRelativeUrl, UniqueId), ContentTypes(Id, StringId, DocumentTemplateUrl, DisplayFormUrl), Fields(InternalName, FieldTypeKind, TypeAsString, Title), UserCustomActions</code>. With pages, it also loads the site and web features. With extensibility, it also loads the site and web custom actions and the web's <code>AlternateCssUrl</code>, <code>CustomMasterUrl</code> and <code>MasterUrl</code>.</li>
+<li><strong>Paging</strong>: none. <code>SharePointListMetadataSnapshot.TryCreate</code> rejects a response with continuation markers. In 1.17.1 discovery does not use this snapshot.</li>
+<li><strong>Bound</strong>: the lists of the web (metadata; <code>ItemCount</code> is a list property).</li>
+<li><strong>Above 5,000 items</strong>: passes. The size of the answer grows with the number of lists and of their fields, not with their items.</li>
+<li><strong>Requests</strong>: per web, context creation plus 1.</li>
+<li><strong>Retries</strong>: SDK defaults. The whole load is repeated up to twice when the response body ends early (<code>ClassicAssessmentInitialization.RetryAsync</code>).</li>
+<li><strong>Test tenant result</strong>: answered. The assessment with every Classic component read both webs to the end. The REST form (<code>_api/web/lists</code> with the same list properties, and <code>RootFolder</code>, <code>ContentTypes</code>, <code>Fields</code> and <code>UserCustomActions</code> expanded) answered for 19 lists in one request: 0.7 s, 271,654 bytes. That is about 14 KB a list, most of it the fields; the all-lists read of discovery, without fields, was 12,362 bytes for the same lists. A web of a few hundred lists with many fields answers with several MB in this one request.</li>
+</ul>
+<h3 id="workflow-retired">Workflow (retired)</h3>
+<p>The Workflow 2013 assessment is retired (<code>Services/AssessmentAvailability.cs</code>). The start refuses <code>--mode Workflow</code>, leaves <code>Workflow</code> out of the default Classic components, and drops it from <code>--classicinclude</code> with the message &quot;The Workflow 2013 assessment has been retired and is no longer available. Skipping it.&quot; <code>WorkflowScanComponent</code> and <code>WorkflowScanner</code> stay in the code so that assessments made before can still be reported on; they send no request.</p>
+<ul>
+<li><strong>Test tenant result</strong>: an assessment with <code>--classicinclude Pages Lists InfoPath Workflow Extensibility</code> printed that message; <code>properties.csv</code> named no <code>Workflow</code>, and <code>workflows.csv</code> held no row.</li>
+</ul>
+<h3 id="infopath-item-folder">InfoPath Item folder</h3>
+<ul>
+<li><strong>Where</strong>: <code>InfoPathScanComponent.ExecuteAsync</code> (<code>Scanners/InfoPath/InfoPathScanComponent.cs</code>).</li>
+<li><strong>When</strong>: for each custom list (template 100). Form libraries, libraries whose document template is an <code>.xsn</code> file and libraries with a form content type (<code>0x010101</code>) are found from the list metadata, without a request.</li>
+<li><strong>Request</strong>: SDK <code>IWeb.GetFolderByServerRelativeUrlAsync(&quot;&lt;list root&gt;/Item&quot;, Properties)</code>: the property bag of the list's <code>Item</code> folder, where SharePoint keeps the InfoPath form settings (<code>_ipfs_infopathenabled</code>, <code>_ipfs_solutionName</code>).</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the folder path.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per custom list.</li>
+<li><strong>Retries</strong>: SDK defaults.</li>
+<li><strong>Known failures</strong>: HTTP 404 with <code>-2130575338</code> or <code>-2147024894</code> (no such folder) is ignored. Any other error is thrown.</li>
+<li><strong>Test tenant result</strong>: answered. The REST form (<code>GetFolderByServerRelativePath</code> of <code>&lt;list root&gt;/Item</code> with <code>Properties</code> expanded) answered for a custom list of 5,100 items with its property bag, in 0.3 s: reading one folder by its path is not a list query. The assessment wrote no InfoPath row, because no list of the site collection uses InfoPath.</li>
+</ul>
+<h3 id="list-default-view-render-type">List default view render type</h3>
+<ul>
+<li><strong>Where</strong>: <code>ListScanComponent.ExecuteAsync</code> (<code>Scanners/Classic/ListScanComponent.cs</code>).</li>
+<li><strong>When</strong>: for each list whose template can show in the modern experience (<code>IsClassicByDesign</code> is false): announcements, links, contacts, issue tracking, custom and datasheet lists, promoted links, document, picture, wiki page, asset, pages and form libraries, and the content center lists. Other lists are recorded as <code>ListTypeNoSupportForModernMode</code> without a request.</li>
+<li><strong>Request</strong>: SDK <code>IWeb.GetFileByServerRelativeUrlAsync(&lt;DefaultViewUrl&gt;, PageRenderType)</code>: SharePoint says how the default view page of the list renders, and why not in modern.</li>
+<li><strong>Paging</strong>: none.</li>
+<li><strong>Bound</strong>: the file path of the view page. SharePoint works out <code>PageRenderType</code> from the page and its list.</li>
+<li><strong>Above 5,000 items</strong>: passes.</li>
+<li><strong>Requests</strong>: 1 per such list.</li>
+<li><strong>Retries</strong>: SDK defaults.</li>
+<li><strong>Known failures</strong>: HTTP 404 with <code>-2130575338</code> or <code>-2147024894</code> is ignored, and the render type stays <code>Undefined</code>. Any other error is thrown.</li>
+<li><strong>Test tenant result</strong>: answered. The REST form (<code>GetFileByServerRelativePath</code> of the default view page, <code>$select=PageRenderType</code>) answered 100 (<code>Modern</code>) for a library of 5,129 items, a library root of 5,101 items and a custom list of 5,100 items, in 0.3 to 0.4 s each. In the assessment, the component counted 11 lists that render modern on the two webs and stored none: <code>classiclists.csv</code> holds only the lists that do not render modern.</li>
+</ul>
+<h3 id="user-custom-actions-and-extensibility">User custom actions and extensibility</h3>
+<p>No request of their own. <code>UserCustomActionScanComponent</code> reads the custom actions that the shared lists read loaded: those of each list, and those of the site and the web when extensibility is selected. <code>ExtensibilityScanComponent</code> reads the web's <code>MasterUrl</code>, <code>CustomMasterUrl</code> and <code>AlternateCssUrl</code> from the same read, and the custom actions already stored.</p>
+<ul>
+<li><strong>Test tenant result</strong>: no rows. The test site collection has no custom action, custom master page or alternate CSS.</li>
+</ul>
+<h2 id="usage-audit-log">Usage (audit log)</h2>
+<ul>
+<li><strong>Where</strong>: <code>ClassicPageAuditCollector.CollectAsync</code> and <code>CollectChunkAsync</code> (<code>ClassicPages/Collection/Audit/ClassicPageAuditCollector.cs</code>), with <code>ClassicPageAuditClient.SendWithRetryAsync</code>. Started by <code>ClassicContentCollectionModule.CollectAsync</code> once the scope is fixed. Version 1.17.1 sent the same queries for an assessment without pages too, from <code>ClassicScanner.PostScanningAsync</code> through <code>StorageManager.CollectAndStoreAuditLogUsageAsync</code>, after every web was read; that path skipped them only for <code>--skipusageinformation</code>. Since Package 2 it sends them only when pages are assessed (<code>ClassicOptions.CollectsUsageInformation</code>).</li>
+<li><strong>Request</strong>: Microsoft Graph, not SharePoint. Per 2-day window: <code>POST /v1.0/security/auditLog/queries</code> (SharePoint records; <code>ClassicPageViewed</code>, <code>ClassicPageCreated</code>, <code>ClassicPageEdited</code>; site filters when the sites were listed), then <code>GET /v1.0/security/auditLog/queries/&lt;query id&gt;</code> every 60 s until it succeeds (at most 90 minutes), then <code>GET /v1.0/security/auditLog/queries/&lt;query id&gt;/records?$top=5000</code>.</li>
+<li><strong>Paging</strong>: follows <code>@odata.nextLink</code>.</li>
+<li><strong>Bound</strong>: the time window.</li>
+<li><strong>Above 5,000 items</strong>: not applicable. No SharePoint list is read.</li>
+<li><strong>Requests</strong>: per window, 1 + the polls + <code>max(1, ceil(records / 5000))</code>. Up to 7 windows run at once.</li>
+<li><strong>Retries</strong>: HTTP 429 up to 10 times (<code>Retry-After</code>, or 60 s). HTTP 503 and 504 up to 3 times (5, 15 and 30 s). Other errors are not retried.</li>
+<li><strong>Known failures</strong>: skipped with <code>--skipusageinformation</code>, without pages (since Package 2) and in sovereign clouds.</li>
+<li><strong>Test tenant result</strong>: answered. The query of a 14-day window succeeded. Without pages: 7 queries of 2 days each, sent after both webs were read (7 s), checked every 60 s, and each succeeded at the third check, 182 to 183 s after it was sent; <code>classicpageauditusage.csv</code> holds one row for the site collection, with no usage.</li>
+</ul>
+<h2 id="not-profiled-yet">Not profiled yet</h2>
+<p>The other assessment modes send their own SharePoint requests. They are not in this inventory yet.</p>
+<ul>
+<li><code>Scanners/AddInsACS</code> (<code>--mode AddInsACS</code>)</li>
+<li><code>Scanners/Alerts</code> (<code>--mode Alerts</code>)</li>
+</ul>
+<p><code>Scanners/Syntex</code> is not reachable: <code>Syntex</code> is commented out of the <code>Mode</code> enum (<code>Services/Enums/Mode.cs</code>).</p>
+</article>
+          </div>
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+              </nav>
+            </div>
+          </div>        </div>
+      </div>
+      
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+            <span>Microsoft 365 Assessment Tool<br>Generated by <strong><a href='https://dotnet.github.io/docfx' alt='Doc FX Website'>DocFX</a></strong> with <strong><a href='https://ovasquez.github.io/docfx-material' alt='DocFx Material Theme'>Material UI</a></strong></span>
+            
+          </div>
+        </div>
+      </footer>    </div>
+    
+    <script type="text/javascript" src="../styles/docfx.vendor.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>  </body>
+</html>

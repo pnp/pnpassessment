@@ -119,6 +119,36 @@
 </tbody>
 </table>
 <p><code>classicpagesomitted.csv</code> has the columns <code>ScanId</code>, <code>SiteUrl</code>, <code>WebUrl</code>, <code>PageUrl</code>, <code>PageName</code>, <code>PageType</code>, <code>ObjectKind</code>, <code>ContentKey</code>, <code>ListId</code>, <code>ListItemId</code>, <code>FileUniqueId</code>, <code>Reason</code> and <code>SharesAddressWith</code>. It is written for every native pipeline assessment and holds only its header when every selected page is in <code>classicpages.csv</code>. The same rule fills the assessment's report tables at the end of a run, where the log records the count for each reason. The native publication and <a href="csv-aspx.html">aspx.csv</a> keep every one of these objects.</p>
+<h2 id="pages-that-could-not-be-classified">Pages that could not be classified</h2>
+<p>The assessment places each <code>.aspx</code> file by its page class (the <code>PageHandler</code> column of <a href="csv-aspx.html">aspx.csv</a>) and its list role (<code>IsListView</code>, <code>IsListForm</code> and <code>IsCatalog</code>). A file it cannot place has the experience <code>Unknown</code>. There are three causes, each named by the classifier's reason:</p>
+<table>
+<thead>
+<tr>
+<th>Reason</th>
+<th>Cause</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>UnmappedHandler</code></td>
+<td>The page declares a parsed page class outside the known classic and modern runtime handlers (for example, a class of a custom solution). Because classic-page retirement targets known classic runtime handlers, its classification sets <code>Experience</code> <code>Unknown</code> and <code>ImpactStatus</code> <code>Excluded</code>: the file and its parsed <code>PageHandler</code> stay in <a href="csv-aspx.html">aspx.csv</a>, it is not selected above, and it does not warn on <code>report</code> or count as an item not assessed in <code>Issues</code>.</td>
+<td>Optional: inspect <code>PageHandler</code> in <a href="csv-aspx.html">aspx.csv</a> if you track custom solution pages. No re-assessment is needed.</td>
+</tr>
+<tr>
+<td><code>HandlerUnavailable</code></td>
+<td>The page class could not be determined: either the source of the page was not read (<code>SourceReadState</code> is not <code>Available</code>), or the source was read (<code>SourceReadState</code> is <code>Available</code>) but could not be parsed for a page directive (<code>HandlerResolution</code> is <code>Unresolved</code>, with <code>SourceError</code> explaining why). Such a page is not selected above.</td>
+<td>When the read failed (<code>SourceReadState</code> is not <code>Available</code>), a new assessment of its site collection reads the source again. When the source was read but unparseable (<code>SourceError</code> names the parser error), inspect the file in SharePoint.</td>
+</tr>
+<tr>
+<td><code>RoleEvidenceIncomplete</code></td>
+<td>Whether the file is a list view, a list form or a catalog file was not read (<code>RoleReadState</code> is not <code>Complete</code>). A page with one of the four page classes above is selected, with <code>Experience</code> <code>Unknown</code>.</td>
+<td>When the read failed, a new assessment of its site collection reads the list role again.</td>
+</tr>
+</tbody>
+</table>
+<p>A registered list view or list form, and a file in a gallery, are always placed. When a web holds a page with missing or unparseable evidence (<code>HandlerUnavailable</code> or <code>RoleEvidenceIncomplete</code>), the web's file analysis remains undecided, the web counts as an item not assessed in the Issues column of <code>status</code> and <code>list</code>, the analysis result names up to three such pages with their cause, and the <code>report</code> command warns with their count by cause. See <a href="../using-the-assessment-tool/assess-start.html#assessing-selected-site-collections-again">Assessing selected site collections again</a>.</p>
+<p>To find them in <a href="csv-aspx.html">aspx.csv</a>, take the <code>.aspx</code> rows where none of <code>IsListView</code>, <code>IsListForm</code> and <code>IsCatalog</code> is <code>True</code>, and of those the rows where <code>PageHandler</code> is empty (<code>HandlerUnavailable</code>), else where one of <code>IsListView</code>, <code>IsListForm</code> and <code>IsCatalog</code> is empty (<code>RoleEvidenceIncomplete</code>), else where <code>PageHandler</code> is none of the page classes the assessment knows (<code>UnmappedHandler</code>): <code>Microsoft.SharePoint.WebPartPages.WikiEditPage</code>, <code>Microsoft.SharePoint.WebPartPages.WebPartPage</code>, <code>Microsoft.SharePoint.Publishing.TemplateRedirectionPage</code>, <code>System.Web.UI.Page</code>, <code>Microsoft.SharePoint.MobileControls.SPMobilePage</code>, and the modern <code>Microsoft.SharePoint.WebControls.ClientSidePage</code>, <code>ClientSideFormPage</code>, <code>ClientSideLayoutsPage</code>, <code>SecuredClientSideLayoutsPage</code> and <code>WikiLayoutsPage</code>.</p>
 <h2 id="columns">Columns</h2>
 <p>The following columns are included:</p>
 <table>
@@ -271,7 +301,7 @@
 </tr>
 <tr>
 <td>ClassificationReason</td>
-<td>The rule that gave the classification above, such as <code>ClassicUserPage;MC1464926</code>, <code>CatalogAsset;ExactClassicHandler</code> or <code>RoleEvidenceIncomplete</code>. A blog post names how it was observed, for example <code>ObservedListItemAndRendererDeclaration</code>.</td>
+<td>The rule that gave the classification above, such as <code>ClassicUserPage;MC1464926</code>, <code>CatalogAsset;ExactClassicHandler</code> or <code>RoleEvidenceIncomplete</code> (see <a href="#pages-that-could-not-be-classified">Pages that could not be classified</a>). A blog post names how it was observed, for example <code>ObservedListItemAndRendererDeclaration</code>.</td>
 </tr>
 <tr>
 <td>AnalysisRunId / SnapshotId</td>
@@ -307,7 +337,7 @@
 </tr>
 <tr>
 <td>WebPartsReadState / MappingReadState</td>
-<td>Sealed part acquisition and explicit computed/withheld/unavailable readiness state, independently of the broad page AssessmentStatus.</td>
+<td>Sealed part acquisition and explicit computed/withheld/unavailable readiness state, independently of the broad page AssessmentStatus. WebPartsReadState is <code>Partial</code> when SharePoint read the page's web parts but could not read the properties of some of them, for example the list view web part of a list that no longer exists. Such a page is assessed with all its web parts: WebPartCount counts them, a web part without its properties has the type <code>Unknown</code> in <code>classicpagewebparts.csv</code>, and MappingReadState is <code>Unavailable</code>. <code>discovery.csv</code> names the web part (<code>web_part_properties_unreadable</code>).</td>
 </tr>
 <tr>
 <td>CanModernizeReadState / WebHomeFallbackReadState / HomeFallbackReadState</td>
