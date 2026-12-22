@@ -24,6 +24,9 @@ internal sealed partial class PipelineStore
     private readonly TimeSpan walBusyBackoff;
     internal int TruncateCheckpointAttemptsForTesting => Volatile.Read(ref truncateCheckpointAttempts);
     private int truncateCheckpointAttempts;
+    internal int PassiveCheckpointAttemptsForTesting => Volatile.Read(ref passiveCheckpointAttempts);
+    private int passiveCheckpointAttempts;
+    internal Action<string>? BeforeWalCheckpointForTesting { get; set; }
     internal ConcurrentQueue<int>? PrefixBatchSizesForTesting { get; set; }
     internal int PrefixBlobRowsFetchedForTesting => Volatile.Read(ref prefixBlobRowsFetched);
     private int prefixBlobRowsFetched;
@@ -231,7 +234,7 @@ internal sealed partial class PipelineStore
                 return;
 
             bool inCooldown = !force && DateTime.UtcNow < gate.NextCheckpointAttemptAfterUtc;
-            if (inCooldown && gate.WritesSinceWalCheck < walCheckpointIntervalWrites)
+            if (inCooldown && (gate.CheckpointFailed || gate.WritesSinceWalCheck < walCheckpointIntervalWrites))
                 return;
 
             gate.WritesSinceWalCheck = 0;
@@ -239,8 +242,10 @@ internal sealed partial class PipelineStore
             // Step 1: Non-blocking PASSIVE checkpoint first to flush frames without pausing readers.
             // SQLite permits PASSIVE to return busy == 0 even while frames remain uncheckpointed due to active readers,
             // so inspect both busy AND checkpointed < logFrames to distinguish actual completion from contention.
+            Interlocked.Increment(ref passiveCheckpointAttempts);
             (int passiveBusy, int passiveLogFrames, int passiveCheckpointed) =
                 await ExecuteWalCheckpointAsync(db, "PASSIVE", busyTimeoutMs: null, CancellationToken.None);
+            gate.CheckpointFailed = false;
             bool passiveIncomplete = passiveBusy != 0 || (passiveLogFrames > 0 && passiveCheckpointed < passiveLogFrames);
             walBytes = TryGetFileLength(walPath);
             if (!force && !passiveIncomplete && walBytes < walCheckpointThresholdBytes)
@@ -300,6 +305,7 @@ internal sealed partial class PipelineStore
         {
             DateTime now = DateTime.UtcNow;
             gate.NextCheckpointAttemptAfterUtc = now + walBusyBackoff;
+            gate.CheckpointFailed = true;
             gate.PhysicalTruncateFailed = true;
             if (now - gate.LastWalWarningUtc >= WalWarningCooldown)
             {
@@ -328,6 +334,7 @@ internal sealed partial class PipelineStore
         int? busyTimeoutMs,
         CancellationToken token)
     {
+        BeforeWalCheckpointForTesting?.Invoke(mode);
         await db.Database.OpenConnectionAsync(token);
         DbConnection connection = db.Database.GetDbConnection();
         if (busyTimeoutMs is int timeoutMs)
@@ -373,6 +380,7 @@ internal sealed partial class PipelineStore
         internal int WritesSinceWalCheck;
         internal DateTime LastWalWarningUtc;
         internal DateTime NextCheckpointAttemptAfterUtc;
+        internal bool CheckpointFailed;
         internal bool PhysicalTruncateFailed;
 
         internal async Task<IDisposable> EnterReadAsync(CancellationToken token)

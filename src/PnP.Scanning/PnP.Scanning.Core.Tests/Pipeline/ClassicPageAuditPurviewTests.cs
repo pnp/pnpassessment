@@ -641,6 +641,172 @@ public sealed class ClassicPageAuditPurviewTests
         Assert.Equal("CoveredFileNoEvents", otherRow.UsageAttributionState);
         Assert.Equal(0, otherRow.AuditViewsCount);
     }
+
+    /// <summary>
+    /// Round 7 Issue 2: Persisted malformed root or non-ASPX audit locators (e.g. https://contoso.sharepoint.com:443,
+    /// https://contoso.sharepoint.com/, /sites/a/report.docx) are rejected by TryNormalizeAuditLocator so they cannot
+    /// canonicalize to PageUrl="/" and collide with the site-level summary PK under partial audit coverage.
+    /// </summary>
+    [Fact]
+    public async Task Persisted_root_or_non_aspx_audit_locator_is_skipped_under_partial_audit_without_pk_collision()
+    {
+        Assert.False(PipelineStore.TryNormalizeAuditLocator("https://contoso.sharepoint.com:443", "https://contoso.sharepoint.com", out _, out _));
+        Assert.False(PipelineStore.TryNormalizeAuditLocator("https://contoso.sharepoint.com/", "https://contoso.sharepoint.com", out _, out _));
+        Assert.False(PipelineStore.TryNormalizeAuditLocator("https://contoso.sharepoint.com/sites/a/report.docx", "https://contoso.sharepoint.com", out _, out _));
+        Assert.False(PipelineStore.TryNormalizeAuditLocator("/", "https://contoso.sharepoint.com", out _, out _));
+
+        using StoreCase data = new("audit-root-pk-collision");
+        Guid assessmentId = Guid.NewGuid();
+        Guid snapshotId = Guid.NewGuid();
+        Guid collectionId = Guid.NewGuid();
+        string siteUrl = "https://contoso.sharepoint.com";
+        Guid siteId = Guid.NewGuid();
+        Guid webId = Guid.NewGuid();
+        string webKey = CollectionJson.WebKey(siteUrl, "/");
+        DateTime start = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        DateTime mid = new(2026, 1, 8, 0, 0, 0, DateTimeKind.Utc);
+        DateTime end = new(2026, 1, 15, 0, 0, 0, DateTimeKind.Utc);
+
+        await data.Store.CreateCollectionAsync(
+            new PnP.Scanning.Core.Storage.Scan { ScanId = assessmentId, CLIMode = "Pipeline:" + ClassicPageModule.Key, Status = ScanStatus.Queued, StartDate = start },
+            new SourceSnapshotRow
+            {
+                SnapshotId = snapshotId,
+                AssessmentId = assessmentId,
+                ModuleKey = ClassicPageModule.Key,
+                InputVersion = ClassicPageModule.InputVersion,
+                ScopeJson = VersionedJson.From(new { sites = new[] { siteUrl } }).Json,
+                CreatedAtUtc = start,
+            },
+            new PhaseRunRow
+            {
+                RunId = collectionId,
+                AssessmentId = assessmentId,
+                SnapshotId = snapshotId,
+                ModuleKey = ClassicPageModule.Key,
+                InputVersion = ClassicPageModule.InputVersion,
+                Kind = PhaseKind.Collection,
+                CurrentPhase = PhaseKind.Collection,
+                Status = ScanStatus.Queued,
+                ParametersJson = new PipelineRunSettings(1, VersionedJson.Empty.Json, VersionedJson.Empty.Json).Serialize(),
+                CreatedAtUtc = start,
+            },
+            null,
+            CancellationToken.None);
+        await data.Store.SetRunningAsync(assessmentId, collectionId, collectionId, CancellationToken.None);
+        ISnapshotWriter writer = data.Store.SnapshotWriter(assessmentId, snapshotId, collectionId);
+
+        async Task CommitJsonAsync<T>(string kind, string key, T payload)
+        {
+            byte[] bytes = CollectionJson.Bytes(payload);
+            await writer.CommitAsync(
+                new CollectionRecord(
+                    new CollectedObservation(
+                        Guid.NewGuid(),
+                        $"{kind}:{key}",
+                        null,
+                        AcquisitionStatus.Complete,
+                        VersionedJson.From(new { kind, key }),
+                        bytes,
+                        null),
+                    VersionedJson.From(new { kind, key })),
+                CancellationToken.None);
+        }
+
+        ClassicCollectionScope scope = new(
+            [siteUrl],
+            [new PnP.Scanning.Core.ClassicPages.Contracts.Site.SiteCollectionScope(
+                siteUrl,
+                [new PnP.Scanning.Core.ClassicPages.Contracts.Web.WebScope(siteUrl, "/", "STS#0")],
+                PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete)],
+            true,
+            new ClassicCollectionOptions(false, false, true, false, 14, ""),
+            start,
+            end,
+            []);
+        await CommitJsonAsync("CollectionScope", "assessment", scope);
+        await CommitJsonAsync("WebFacts", webKey,
+            new PnP.Scanning.Core.ClassicPages.Contracts.Web.WebFacts(
+                siteUrl, "/", "STS#0", siteId, webId, start, [], [], "SitePages/Home.aspx",
+                PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete,
+                false, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete,
+                null, 1033, null,
+                PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete));
+        await CommitJsonAsync("AuditChunk", "0",
+            new PnP.Scanning.Core.ClassicPages.Contracts.Audit.ClassicPageAuditChunkSource(0, start, mid, "q0", "succeeded", null));
+        await CommitJsonAsync("AuditChunk", "1",
+            new PnP.Scanning.Core.ClassicPages.Contracts.Audit.ClassicPageAuditChunkSource(1, mid, end, "q1", "failed", "PartialTimeout"));
+
+        SnapshotInfo sealedInfo = await writer.SealAsync(CancellationToken.None);
+        Guid analysisRunId = Guid.NewGuid();
+        await data.Store.CreateAnalysisAsync(
+            new PhaseRunRow
+            {
+                RunId = analysisRunId,
+                AssessmentId = assessmentId,
+                ParentRunId = collectionId,
+                SnapshotId = snapshotId,
+                ModuleKey = ClassicPageModule.Key,
+                InputVersion = ClassicPageModule.InputVersion,
+                RuleVersion = ClassicPageModule.RuleVersion,
+                Kind = PhaseKind.Analysis,
+                CurrentPhase = PhaseKind.Analysis,
+                Status = ScanStatus.Queued,
+                ParametersJson = new PipelineRunSettings(1, VersionedJson.Empty.Json, VersionedJson.Empty.Json).Serialize(),
+                CreatedAtUtc = end,
+            },
+            CancellationToken.None);
+        await data.Store.SetRunningAsync(assessmentId, analysisRunId, analysisRunId, CancellationToken.None);
+        IAnalysisResultWriter resultWriter = data.Store.ResultWriter(assessmentId, analysisRunId);
+        Guid[] auditChunkIds;
+        using (ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true))
+        {
+            auditChunkIds = await db.SourceObservations
+                .Where(x => x.SnapshotId == snapshotId && x.SourceIdentity.StartsWith("AuditChunk:"))
+                .Select(x => x.ObservationId)
+                .ToArrayAsync();
+        }
+        foreach (Guid id in sealedInfo.ObservationIds)
+            await resultWriter.WriteAsync(
+                new AnalysisResult(id, AnalysisOutcome.Analyzed, "ok", VersionedJson.From(new { kind = "Synthetic" })),
+                CancellationToken.None);
+
+        static async IAsyncEnumerable<AnalysisReportRow> Stream(IEnumerable<AnalysisReportRow> items)
+        {
+            foreach (AnalysisReportRow item in items) yield return item;
+            await Task.CompletedTask;
+        }
+
+        AnalysisReportRow[] reportRows =
+        [
+            ClassicCompatibility.CreateScopeReportRow(scope, [], auditChunkIds),
+            ClassicCompatibility.CreateAuditReportRow(0,
+            [
+                new ClassicAuditPageStats("https://contoso.sharepoint.com:443", 5, 0, 0, ["u1"]),
+                new ClassicAuditPageStats("https://contoso.sharepoint.com/", 3, 0, 0, ["u2"]),
+                new ClassicAuditPageStats("https://contoso.sharepoint.com/Documents/report.docx", 2, 0, 0, ["u3"]),
+                new ClassicAuditPageStats("https://contoso.sharepoint.com/SitePages/Home.aspx", 1, 0, 0, ["u4"]),
+            ]),
+        ];
+        await data.Store.ReportWriter(assessmentId, analysisRunId).PublishStreamingAsync(Stream(reportRows), CancellationToken.None);
+        await data.Store.FinishAnalysisAsync(assessmentId, analysisRunId);
+
+        // Materialization must succeed without SQLite UNIQUE constraint failure on (ScanId, SiteUrl, PageUrl="/").
+        await data.Store.MaterializeClassicAsync(assessmentId, analysisRunId, CancellationToken.None);
+
+        using (ScanContext verify = data.Store.CreateContext(assessmentId, readOnly: true))
+        {
+            ClassicPageAuditUsage[] rows = await verify.ClassicPageAuditUsages.AsNoTracking().ToArrayAsync();
+            ClassicPageAuditUsage rootSummary = Assert.Single(
+                rows,
+                r => r.SiteUrl == "https://contoso.sharepoint.com" && r.PageUrl == "/");
+            Assert.Equal("partial", rootSummary.QueryStatus);
+            Assert.Equal(0, rootSummary.AuditViewsCount);
+            ClassicPageAuditUsage homeRow = Assert.Single(rows, r => r.PageUrl == "/SitePages/Home.aspx");
+            Assert.Equal(1, homeRow.AuditViewsCount);
+        }
+    }
 }
 
 [CollectionDefinition("GlobalLoggerSerial", DisableParallelization = true)]

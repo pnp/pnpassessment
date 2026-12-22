@@ -713,4 +713,129 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
+
+    /// <summary>
+    /// Round 7 Issue 1: When a PASSIVE checkpoint throws (e.g. transient I/O or lock error), PipelineStore suppresses
+    /// further PASSIVE probes across subsequent write intervals until the backoff expires, then recovers cleanly.
+    /// </summary>
+    [Fact]
+    public async Task Failing_passive_checkpoint_respects_cooldown_across_intervals_and_recovers()
+    {
+        string root = Path.Combine(StoreCase.TestRoot, "wal-passive-fail-cooldown", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            PipelineStore store = new(
+                root,
+                walCheckpointThresholdBytes: 256 * 1024,
+                walCheckpointIntervalWrites: 4,
+                walBusyBackoff: TimeSpan.FromSeconds(2));
+            Guid assessment = Guid.NewGuid();
+            Guid snapshot = Guid.NewGuid();
+            Guid run = Guid.NewGuid();
+            await store.CreateCollectionAsync(
+                new PnP.Scanning.Core.Storage.Scan
+                {
+                    ScanId = assessment,
+                    CLIMode = "Pipeline:" + FixedSource.ModuleKey,
+                    Status = PnP.Scanning.Core.Storage.ScanStatus.Queued,
+                    StartDate = DateTime.UtcNow,
+                },
+                new SourceSnapshotRow
+                {
+                    SnapshotId = snapshot,
+                    AssessmentId = assessment,
+                    ModuleKey = FixedSource.ModuleKey,
+                    InputVersion = FixedSource.InputVersion,
+                    ScopeJson = VersionedJson.From(new { scope = "passive-fail" }).Json,
+                    CreatedAtUtc = DateTime.UtcNow,
+                },
+                new PhaseRunRow
+                {
+                    RunId = run,
+                    AssessmentId = assessment,
+                    SnapshotId = snapshot,
+                    ModuleKey = FixedSource.ModuleKey,
+                    InputVersion = FixedSource.InputVersion,
+                    Kind = PhaseKind.Collection,
+                    CurrentPhase = PhaseKind.Collection,
+                    Status = PnP.Scanning.Core.Storage.ScanStatus.Queued,
+                    ParametersJson = new PnP.Scanning.Core.Pipeline.Orchestration.PipelineRunSettings(
+                        1,
+                        VersionedJson.Empty.Json,
+                        VersionedJson.Empty.Json).Serialize(),
+                    CreatedAtUtc = DateTime.UtcNow,
+                },
+                null,
+                CancellationToken.None);
+            await store.SetRunningAsync(assessment, run, run, CancellationToken.None);
+            ICollectionJournal journal = store.CollectionJournal(assessment, snapshot, run);
+            string dbPath = store.DatabasePath(assessment);
+            byte[] payload = Encoding.UTF8.GetBytes(new string('F', 128 * 1024));
+
+            // Keep a non-transacting connection open so WAL persists across commits while PASSIVE throws.
+            using SqliteConnection keepWalAlive = new(
+                new SqliteConnectionStringBuilder
+                {
+                    DataSource = dbPath,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Pooling = false,
+                }.ToString());
+            await keepWalAlive.OpenAsync();
+            using (SqliteCommand probe = keepWalAlive.CreateCommand())
+            {
+                probe.CommandText = "SELECT COUNT(*) FROM PhaseRuns;";
+                _ = await probe.ExecuteScalarAsync();
+            }
+
+            store.BeforeWalCheckpointForTesting = mode =>
+            {
+                if (mode == "PASSIVE") throw new IOException("Simulated transient checkpoint failure.");
+            };
+
+            // Commit 16 observations (4 intervals, pushing WAL well past 2 * threshold) within the 2s cooldown.
+            for (int i = 0; i < 16; i++)
+            {
+                CollectedObservation obs = new(
+                    Guid.NewGuid(),
+                    $"FileEnrichment:fail|item-{i}",
+                    null,
+                    AcquisitionStatus.Complete,
+                    VersionedJson.From(new { kind = "FileEnrichment", i }),
+                    payload,
+                    null);
+                await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
+            }
+
+            output.WriteLine($"[PASSIVE failure] PassiveAttempts={store.PassiveCheckpointAttemptsForTesting} | TruncateAttempts={store.TruncateCheckpointAttemptsForTesting}");
+            // Only the initial failing PASSIVE attempt should fire during the cooldown (NOT every 4 writes).
+            Assert.Equal(1, store.PassiveCheckpointAttemptsForTesting);
+            Assert.Equal(0, store.TruncateCheckpointAttemptsForTesting);
+
+            // Clear the injected failure and wait for the cooldown to expire; the next interval must recover.
+            store.BeforeWalCheckpointForTesting = null;
+            await Task.Delay(TimeSpan.FromMilliseconds(2200));
+            for (int i = 0; i < 4; i++)
+            {
+                CollectedObservation obs = new(
+                    Guid.NewGuid(),
+                    $"FileEnrichment:recover|item-{i}",
+                    null,
+                    AcquisitionStatus.Complete,
+                    VersionedJson.From(new { kind = "FileEnrichment", i }),
+                    payload,
+                    null);
+                await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
+            }
+
+            long finalWal = File.Exists(dbPath + "-wal") ? new FileInfo(dbPath + "-wal").Length : 0;
+            output.WriteLine($"[After PASSIVE recovery] PassiveAttempts={store.PassiveCheckpointAttemptsForTesting} | FinalWAL={finalWal:N0} B");
+            Assert.True(store.PassiveCheckpointAttemptsForTesting >= 2);
+            Assert.True(finalWal < 512 * 1024, $"Expected WAL reclaimed after PASSIVE recovery (finalWal={finalWal:N0} B).");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
 }

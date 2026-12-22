@@ -6,6 +6,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using PnP.Scanning.Core.ClassicPages.Analysis.Audit;
+using PnP.Scanning.Core.ClassicPages.Analysis.Page;
 using PnP.Scanning.Core.ClassicPages.Contracts.Audit;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
@@ -821,12 +822,19 @@ internal sealed partial class PipelineStore
             candidate = locator;
         }
 
-        if (!TryCanonicalizeAuditLocator(candidate, out canonical))
+        if (!ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(
+                candidate,
+                out Uri? uri,
+                out string? relative,
+                out bool hasExplicitPath) ||
+            !hasExplicitPath ||
+            !ClassicPageRules.IsAspxFile(null, uri!.AbsolutePath))
         {
             errorCode = "invalid_https_locator";
             return false;
         }
 
+        canonical = uri.GetLeftPart(UriPartial.Authority) + relative;
         return true;
     }
 
