@@ -89,18 +89,35 @@ internal sealed partial class PipelineStore
                             string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), upper) < 0);
 
     /// <summary>
+    /// Builds the scalar sizing projection using SQLite <c>length(RawBytes)</c> rather than the trailing <c>Length</c>
+    /// column (which is physically stored after <c>RawBytes</c>) so SQLite reads payload byte counts from the record
+    /// header without traversing multi-MiB BLOB overflow-page chains.
+    /// </summary>
+    internal static IQueryable<int?> BuildPrefixLengthQuery(
+        ScanContext db,
+        Guid snapshotId,
+        string identityPrefix,
+        string upper,
+        string? afterIdentity,
+        int maxBatchRows) =>
+        BuildPrefixBatchQuery(db, snapshotId, identityPrefix, upper, afterIdentity)
+            .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
+            .Take(maxBatchRows)
+            .Select(x => (int?)x.RawBytes!.Length);
+
+    /// <summary>
     /// Selects the exact prefix batch count from candidate payload byte lengths BEFORE materializing BLOBs, enforcing
     /// <paramref name="maxBatchBytes"/> strictly while still allowing a single oversized observation to make progress.
     /// </summary>
     private static (int SelectedCount, bool StoppedEarlyByBytes) SelectPrefixBatchCount(
-        IReadOnlyList<long?> lengths,
+        IReadOnlyList<int?> lengths,
         long maxBatchBytes)
     {
         int selectedCount = 0;
         long batchBytes = 0;
         for (int i = 0; i < lengths.Count; i++)
         {
-            long rowBytes = Math.Max(0L, lengths[i] ?? 0L);
+            long rowBytes = Math.Max(0L, lengths[i] ?? 0);
             if (selectedCount > 0 && batchBytes + rowBytes > maxBatchBytes)
                 return (selectedCount, true);
 
@@ -569,12 +586,10 @@ internal sealed partial class PipelineStore
                     ValidateSeal(seal, pinned!);
                     IQueryable<SourceObservationRow> rangeQuery = BuildPrefixBatchQuery(
                         db, snapshotId, identityPrefix, upper, afterIdentity);
-                    // Step 1: Project only scalar payload lengths to compute the exact admissible batch count without
-                    // materializing over-budget BLOBs twice.
-                    List<long?> lengths = await rangeQuery
-                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
-                        .Take(maxBatchRows)
-                        .Select(x => x.Length)
+                    // Step 1: Project SQLite length(RawBytes) from the record header without traversing BLOB overflow
+                    // pages or materializing over-budget BLOBs twice.
+                    List<int?> lengths = await BuildPrefixLengthQuery(
+                            db, snapshotId, identityPrefix, upper, afterIdentity, maxBatchRows)
                         .ToListAsync(cancellationToken);
                     candidateCount = lengths.Count;
                     (int selectedCount, stoppedEarlyByBytes) = SelectPrefixBatchCount(lengths, maxBatchBytes);

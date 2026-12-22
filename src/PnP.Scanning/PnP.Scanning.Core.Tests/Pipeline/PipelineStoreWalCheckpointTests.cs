@@ -382,42 +382,48 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         using StoreCase data = new("wal-prefix-large-blobs");
         (Guid assessment, Guid snapshot, Guid run, ISnapshotWriter writer) = await data.UnsealedAsync(records: []);
         ICollectionJournal journal = data.Store.CollectionJournal(assessment, snapshot, run);
-        int[] blobSizes =
+        int?[] blobSizes =
         [
             3 * 1024 * 1024, // 0: 3 MiB -> batch 1 (size 1)
             3 * 1024 * 1024, // 1: 3 MiB -> batch 2 (size 1)
             3 * 1024 * 1024, // 2: 3 MiB -> batch 3 (size 1)
             3 * 1024 * 1024, // 3: 3 MiB -> batch 4 (size 1)
             5 * 1024 * 1024, // 4: 5 MiB (> 4 MiB single oversized exception) -> batch 5 (size 1)
-            1024,            // 5: 1 KiB -> batch 6 (size 2)
-            1024,            // 6: 1 KiB -> batch 6 (size 2)
+            1024,            // 5: 1 KiB -> batch 6 (size 3)
+            null,            // 6: null RawBytes (Missing) -> batch 6 (size 3), tests SQLite length(NULL) -> null
+            1024,            // 7: 1 KiB -> batch 6 (size 3)
         ];
 
         for (int i = 0; i < blobSizes.Length; i++)
         {
-            byte[] payload = new byte[blobSizes[i]];
-            Array.Fill(payload, (byte)'X');
-            payload[0] = (byte)('0' + i);
+            byte[]? payload = null;
+            if (blobSizes[i] is int size)
+            {
+                payload = new byte[size];
+                Array.Fill(payload, (byte)'X');
+                payload[0] = (byte)('0' + i);
+            }
+
             CollectedObservation obs = new(
                 Guid.NewGuid(),
                 $"AuditPage:0|{i:D4}",
                 null,
-                AcquisitionStatus.Complete,
+                payload == null ? AcquisitionStatus.NotReturned : AcquisitionStatus.Complete,
                 VersionedJson.From(new { kind = "AuditPage", index = i }),
                 payload,
                 null);
             await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
         }
 
-        int[] expectedBatches = [1, 1, 1, 1, 1, 2];
+        int[] expectedBatches = [1, 1, 1, 1, 1, 3];
 
         // Verify collection-side strict 4 MiB batch cap AND exact 1:1 BLOB fetch count (zero double-fetches).
         System.Collections.Concurrent.ConcurrentQueue<int> journalBatches = new();
         data.Store.PrefixBatchSizesForTesting = journalBatches;
         data.Store.ResetPrefixBlobRowsFetchedForTesting();
-        List<(string Id, int Length, byte First)> journalRead = [];
+        List<(string Id, int? Length, byte? First)> journalRead = [];
         await foreach (CollectedObservation item in journal.ReadByPrefixAsync("AuditPage:0|", CancellationToken.None))
-            journalRead.Add((item.SourceIdentity, item.RawBytes!.Length, item.RawBytes[0]));
+            journalRead.Add((item.SourceIdentity, item.RawBytes?.Length, item.RawBytes?[0]));
         Assert.Equal(blobSizes.Length, journalRead.Count);
         Assert.Equal(expectedBatches, journalBatches.ToArray());
         Assert.Equal(blobSizes.Length, data.Store.PrefixBlobRowsFetchedForTesting);
@@ -425,7 +431,7 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         {
             Assert.Equal($"AuditPage:0|{i:D4}", journalRead[i].Id);
             Assert.Equal(blobSizes[i], journalRead[i].Length);
-            Assert.Equal((byte)('0' + i), journalRead[i].First);
+            Assert.Equal(blobSizes[i] == null ? (byte?)null : (byte)('0' + i), journalRead[i].First);
         }
 
         // Seal snapshot and verify snapshot-side strict 4 MiB batch cap AND exact 1:1 BLOB fetch count.
@@ -436,11 +442,11 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         ISnapshotReader reader = data.Store.SnapshotReader(assessment, snapshot);
         try
         {
-            List<(string Id, int Length, byte First)> snapshotRead = [];
+            List<(string Id, int? Length, byte? First)> snapshotRead = [];
             await foreach (SourceRecord item in reader.ReadByPrefixAsync("AuditPage:0|", CancellationToken.None))
             {
-                byte[] bytes = item.Artifact.GetBytes()!;
-                snapshotRead.Add((item.SourceIdentity, bytes.Length, bytes[0]));
+                byte[]? bytes = item.Artifact.GetBytes();
+                snapshotRead.Add((item.SourceIdentity, bytes?.Length, bytes?[0]));
             }
 
             Assert.Equal(blobSizes.Length, snapshotRead.Count);
@@ -450,7 +456,7 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             {
                 Assert.Equal($"AuditPage:0|{i:D4}", snapshotRead[i].Id);
                 Assert.Equal(blobSizes[i], snapshotRead[i].Length);
-                Assert.Equal((byte)('0' + i), snapshotRead[i].First);
+                Assert.Equal(blobSizes[i] == null ? (byte?)null : (byte)('0' + i), snapshotRead[i].First);
             }
         }
         finally
@@ -475,14 +481,16 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         string prefix = "AuditPage:0|";
         string upper = PipelineStore.NextPrefix(prefix);
 
-        IQueryable<long?> continuationQuery = PipelineStore
-            .BuildPrefixBatchQuery(db, snapshot, prefix, upper, afterIdentity: "AuditPage:0|0010")
-            .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
-            .Take(32)
-            .Select(x => x.Length);
+        IQueryable<int?> continuationQuery = PipelineStore
+            .BuildPrefixLengthQuery(db, snapshot, prefix, upper, afterIdentity: "AuditPage:0|0010", maxBatchRows: 32);
 
         await db.Database.OpenConnectionAsync();
         using System.Data.Common.DbCommand template = continuationQuery.CreateDbCommand();
+        output.WriteLine($"[SQL] {template.CommandText}");
+        // Verify SQLite header-only length(RawBytes) is projected instead of the trailing Length column or IS NOT NULL.
+        Assert.Contains("length(\"s\".\"RawBytes\")", template.CommandText, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"Length\"", template.CommandText, StringComparison.Ordinal);
+        Assert.DoesNotContain("IS NOT NULL", template.CommandText, StringComparison.OrdinalIgnoreCase);
 
         List<string> queryPlan = [];
         using (System.Data.Common.DbCommand planCmd = db.Database.GetDbConnection().CreateCommand())

@@ -560,12 +560,10 @@ internal sealed partial class PipelineStore
                 {
                     IQueryable<SourceObservationRow> rangeQuery = BuildPrefixBatchQuery(
                         db, snapshotId, identityPrefix, upper, afterIdentity);
-                    // Step 1: Project only scalar payload lengths to compute the exact admissible batch count without
-                    // materializing over-budget BLOBs twice.
-                    List<long?> lengths = await rangeQuery
-                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
-                        .Take(maxBatchRows)
-                        .Select(x => x.Length)
+                    // Step 1: Project SQLite length(RawBytes) from the record header without traversing BLOB overflow
+                    // pages or materializing over-budget BLOBs twice.
+                    List<int?> lengths = await BuildPrefixLengthQuery(
+                            db, snapshotId, identityPrefix, upper, afterIdentity, maxBatchRows)
                         .ToListAsync(cancellationToken);
                     candidateCount = lengths.Count;
                     (int selectedCount, stoppedEarlyByBytes) = SelectPrefixBatchCount(lengths, maxBatchBytes);
