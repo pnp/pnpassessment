@@ -168,6 +168,8 @@ internal static class ClassicPageAuditAnalysis
 
         hasExplicitPath = locator[suffixStart] == '/';
         string candidate = hasExplicitPath ? locator[suffixStart..] : "/" + locator[suffixStart..];
+        if (candidate.StartsWith("//", StringComparison.Ordinal))
+            return false;
         int pathEnd = candidate.IndexOfAny(['?', '#']);
         ReadOnlySpan<char> rawPath = pathEnd < 0 ? candidate.AsSpan() : candidate.AsSpan(0, pathEnd);
         if (HasUnsafePathSegment(rawPath))

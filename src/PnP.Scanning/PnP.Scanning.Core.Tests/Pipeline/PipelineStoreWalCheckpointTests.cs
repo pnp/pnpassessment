@@ -534,4 +534,183 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         Assert.Contains("SeekGT", opcodes);
         Assert.DoesNotContain("SeekGE", opcodes);
     }
+
+    /// <summary>
+    /// Round 6 Issue 2: When Windows prevents physical WAL file truncation (e.g. a memory-mapped view causing SQLite
+    /// os_win.c to ignore ERROR_USER_MAPPED_FILE and return busy=0 while -wal stays >= 2 * threshold), PipelineStore
+    /// applies the physical-truncation cooldown instead of pausing readers and calling TRUNCATE on every commit.
+    /// </summary>
+    [Fact]
+    public async Task Mapped_wal_preventing_physical_truncation_respects_cooldown_and_recovers_after_unmap()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        string root = Path.Combine(StoreCase.TestRoot, "wal-mapped-truncate-cooldown", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            PipelineStore store = new(
+                root,
+                walCheckpointThresholdBytes: 256 * 1024,
+                walCheckpointIntervalWrites: 4,
+                walBusyBackoff: TimeSpan.FromSeconds(2));
+            Guid assessment = Guid.NewGuid();
+            Guid snapshot = Guid.NewGuid();
+            Guid run = Guid.NewGuid();
+            await store.CreateCollectionAsync(
+                new PnP.Scanning.Core.Storage.Scan
+                {
+                    ScanId = assessment,
+                    CLIMode = "Pipeline:" + FixedSource.ModuleKey,
+                    Status = PnP.Scanning.Core.Storage.ScanStatus.Queued,
+                    StartDate = DateTime.UtcNow,
+                },
+                new SourceSnapshotRow
+                {
+                    SnapshotId = snapshot,
+                    AssessmentId = assessment,
+                    ModuleKey = FixedSource.ModuleKey,
+                    InputVersion = FixedSource.InputVersion,
+                    ScopeJson = VersionedJson.From(new { scope = "mapped-wal" }).Json,
+                    CreatedAtUtc = DateTime.UtcNow,
+                },
+                new PhaseRunRow
+                {
+                    RunId = run,
+                    AssessmentId = assessment,
+                    SnapshotId = snapshot,
+                    ModuleKey = FixedSource.ModuleKey,
+                    InputVersion = FixedSource.InputVersion,
+                    Kind = PhaseKind.Collection,
+                    CurrentPhase = PhaseKind.Collection,
+                    Status = PnP.Scanning.Core.Storage.ScanStatus.Queued,
+                    ParametersJson = new PnP.Scanning.Core.Pipeline.Orchestration.PipelineRunSettings(
+                        1,
+                        VersionedJson.Empty.Json,
+                        VersionedJson.Empty.Json).Serialize(),
+                    CreatedAtUtc = DateTime.UtcNow,
+                },
+                null,
+                CancellationToken.None);
+            await store.SetRunningAsync(assessment, run, run, CancellationToken.None);
+            ICollectionJournal journal = store.CollectionJournal(assessment, snapshot, run);
+            string dbPath = store.DatabasePath(assessment);
+            string walPath = dbPath + "-wal";
+            byte[] payload = Encoding.UTF8.GetBytes(new string('M', 128 * 1024));
+
+            // Keep a non-transacting SQLite connection open so closing commit connections does not unlink -wal,
+            // while PASSIVE and TRUNCATE still report busy=0 (no active read transaction).
+            using SqliteConnection keepWalAlive = new(
+                new SqliteConnectionStringBuilder
+                {
+                    DataSource = dbPath,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Pooling = false,
+                }.ToString());
+            await keepWalAlive.OpenAsync();
+            using (SqliteCommand probe = keepWalAlive.CreateCommand())
+            {
+                probe.CommandText = "SELECT COUNT(*) FROM PhaseRuns;";
+                _ = await probe.ExecuteScalarAsync();
+            }
+
+            // Grow WAL above 2 * threshold (512 KiB) while holding a brief pinned reader so we have a real >512 KiB
+            // WAL file on disk to memory-map before releasing the reader.
+            using (SqliteConnection growPin = new(
+                       new SqliteConnectionStringBuilder
+                       {
+                           DataSource = dbPath,
+                           Mode = SqliteOpenMode.ReadOnly,
+                           Pooling = false,
+                       }.ToString()))
+            {
+                await growPin.OpenAsync();
+                using SqliteCommand begin = growPin.CreateCommand();
+                begin.CommandText = "BEGIN DEFERRED; SELECT COUNT(*) FROM PhaseRuns;";
+                _ = await begin.ExecuteScalarAsync();
+
+                for (int i = 0; i < 6; i++)
+                {
+                    CollectedObservation obs = new(
+                        Guid.NewGuid(),
+                        $"FileEnrichment:grow|item-{i}",
+                        null,
+                        AcquisitionStatus.Complete,
+                        VersionedJson.From(new { kind = "FileEnrichment", i }),
+                        payload,
+                        null);
+                    await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
+                }
+            }
+
+            long mappedWalSize = new FileInfo(walPath).Length;
+            Assert.True(mappedWalSize >= 512 * 1024, $"Expected WAL >= 512 KiB before mapping (was {mappedWalSize:N0} B).");
+
+            // Wait for the 2s reader-contention backoff to expire, then memory-map -wal so Windows returns
+            // ERROR_USER_MAPPED_FILE on SetEndOfFile while SQLite reports busy=0 on PASSIVE and TRUNCATE.
+            await Task.Delay(TimeSpan.FromMilliseconds(2200));
+            int attemptsBeforeMap = store.TruncateCheckpointAttemptsForTesting;
+
+            using (FileStream walStream = new(
+                       walPath,
+                       FileMode.Open,
+                       FileAccess.Read,
+                       FileShare.ReadWrite))
+            using (System.IO.MemoryMappedFiles.MemoryMappedFile mmf =
+                   System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+                       walStream,
+                       mapName: null,
+                       capacity: 0,
+                       System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read,
+                       HandleInheritability.None,
+                       leaveOpen: true))
+            using (System.IO.MemoryMappedFiles.MemoryMappedViewAccessor view =
+                   mmf.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read))
+            {
+                // Commit 16 observations (4 intervals) well within the 1s physical-truncation cooldown while WAL >= 2*threshold.
+                for (int i = 0; i < 16; i++)
+                {
+                    CollectedObservation obs = new(
+                        Guid.NewGuid(),
+                        $"FileEnrichment:mapped|item-{i}",
+                        null,
+                        AcquisitionStatus.Complete,
+                        VersionedJson.From(new { kind = "FileEnrichment", i }),
+                        payload,
+                        null);
+                    await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
+                }
+
+                int mappedAttempts = store.TruncateCheckpointAttemptsForTesting - attemptsBeforeMap;
+                long walWhileMapped = new FileInfo(walPath).Length;
+                output.WriteLine($"[Mapped WAL] AttemptsDuringCooldown={mappedAttempts} | WalWhileMapped={walWhileMapped:N0} B");
+                // Must trigger at most 1 TRUNCATE during the cooldown window (NOT 16 per-commit retries!).
+                Assert.Equal(1, mappedAttempts);
+                Assert.True(walWhileMapped >= 512 * 1024);
+            }
+
+            // Once unmapped and cooldown elapses, the next interval reclaims the WAL cleanly.
+            await Task.Delay(TimeSpan.FromMilliseconds(2200));
+            for (int i = 0; i < 4; i++)
+            {
+                CollectedObservation obs = new(
+                    Guid.NewGuid(),
+                    $"FileEnrichment:unmapped|item-{i}",
+                    null,
+                    AcquisitionStatus.Complete,
+                    VersionedJson.From(new { kind = "FileEnrichment", i }),
+                    payload,
+                    null);
+                await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
+            }
+
+            long finalWal = File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
+            output.WriteLine($"[After unmap] FinalWAL={finalWal:N0} B | TotalTruncateAttempts={store.TruncateCheckpointAttemptsForTesting}");
+            Assert.True(finalWal < 512 * 1024, $"Expected WAL to shrink after unmap (finalWal={finalWal:N0} B).");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
 }

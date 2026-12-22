@@ -246,11 +246,13 @@ internal sealed partial class PipelineStore
             if (!force && !passiveIncomplete && walBytes < walCheckpointThresholdBytes)
             {
                 gate.NextCheckpointAttemptAfterUtc = default;
+                gate.PhysicalTruncateFailed = false;
                 return;
             }
 
-            // Enforce the cooldown strictly for blocking TRUNCATE attempts whenever PASSIVE shows contention remains.
-            if (inCooldown && passiveIncomplete)
+            // Enforce the cooldown for blocking TRUNCATE whenever PASSIVE shows reader contention remains OR a prior
+            // TRUNCATE/error failed to shrink the physical WAL file on disk (e.g. Windows ERROR_USER_MAPPED_FILE).
+            if (inCooldown && (passiveIncomplete || gate.PhysicalTruncateFailed))
                 return;
 
             // Step 2: SQLite's PASSIVE autocheckpoint never truncates the WAL file on disk and can be starved by
@@ -264,23 +266,27 @@ internal sealed partial class PipelineStore
                     busyTimeoutMs: 500,
                     CancellationToken.None);
                 bool truncateIncomplete = busy != 0 || (logFrames > 0 && checkpointed < logFrames);
-                if (!truncateIncomplete)
+                long afterBytes = TryGetFileLength(walPath);
+                bool physicalTruncateFailed = !truncateIncomplete && afterBytes >= walCheckpointThresholdBytes;
+                if (!truncateIncomplete && !physicalTruncateFailed)
                 {
                     gate.NextCheckpointAttemptAfterUtc = default;
+                    gate.PhysicalTruncateFailed = false;
                 }
                 else
                 {
-                    // Back off so an external lock (for example OneDrive sync or a database viewer) cannot add a
-                    // busy-timeout wait to subsequent observation commits.
-                    gate.NextCheckpointAttemptAfterUtc = DateTime.UtcNow + walBusyBackoff;
-                    if (DateTime.UtcNow - gate.LastWalWarningUtc >= WalWarningCooldown)
+                    // Back off so an external lock or file mapping (for example OneDrive sync, AV, or a DB viewer)
+                    // cannot trigger blocking TRUNCATE attempts on every subsequent observation commit.
+                    DateTime now = DateTime.UtcNow;
+                    gate.NextCheckpointAttemptAfterUtc = now + walBusyBackoff;
+                    gate.PhysicalTruncateFailed = physicalTruncateFailed;
+                    if (now - gate.LastWalWarningUtc >= WalWarningCooldown)
                     {
-                        gate.LastWalWarningUtc = DateTime.UtcNow;
-                        long afterBytes = TryGetFileLength(walPath);
+                        gate.LastWalWarningUtc = now;
                         Serilog.Log.Warning(
-                            "[Storage] SQLite WAL checkpoint for {DatabasePath} could not complete (busy={Busy}, " +
-                            "checkpointed={Checkpointed}/{LogFrames} frames, walSize={WalBytes} bytes). Another reader or " +
-                            "sync process (for example OneDrive or a database viewer) may be holding the database open.",
+                            "[Storage] SQLite WAL checkpoint for {DatabasePath} did not shrink WAL (busy={Busy}, " +
+                            "checkpointed={Checkpointed}/{LogFrames} frames, walSize={WalBytes} bytes). Another reader, " +
+                            "memory-mapped handle, or sync process (for example OneDrive) may be holding the WAL open.",
                             dbPath,
                             busy,
                             checkpointed,
@@ -292,7 +298,14 @@ internal sealed partial class PipelineStore
         }
         catch (Exception ex)
         {
-            Serilog.Log.Warning(ex, "[Storage] Best-effort SQLite WAL checkpoint failed for {DatabasePath}", dbPath);
+            DateTime now = DateTime.UtcNow;
+            gate.NextCheckpointAttemptAfterUtc = now + walBusyBackoff;
+            gate.PhysicalTruncateFailed = true;
+            if (now - gate.LastWalWarningUtc >= WalWarningCooldown)
+            {
+                gate.LastWalWarningUtc = now;
+                Serilog.Log.Warning(ex, "[Storage] Best-effort SQLite WAL checkpoint failed for {DatabasePath}", dbPath);
+            }
         }
     }
 
@@ -360,6 +373,7 @@ internal sealed partial class PipelineStore
         internal int WritesSinceWalCheck;
         internal DateTime LastWalWarningUtc;
         internal DateTime NextCheckpointAttemptAfterUtc;
+        internal bool PhysicalTruncateFailed;
 
         internal async Task<IDisposable> EnterReadAsync(CancellationToken token)
         {

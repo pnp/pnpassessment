@@ -60,6 +60,8 @@ public sealed class ClassicPageAuditPurviewTests
     [InlineData("https://contoso.sharepoint.com/sites/a/SitePages/Home.aspx ")]
     [InlineData("/sites/a/SitePages/Home.aspx ")]
     [InlineData("https://contoso.sharepoint.com/sites/a/.\t./b/SitePages/Home.aspx")]
+    [InlineData("https://contoso.invalid:443//sites/a/SitePages/Home.aspx")]
+    [InlineData("https://contoso.invalid//sites/a/SitePages/Home.aspx")]
     [InlineData("/sites/a/../b/SitePages/Home.aspx")]
     [InlineData("/sites/a/./SitePages/Home.aspx")]
     [InlineData("/sites/a/%2e%2e/b/SitePages/Home.aspx")]
@@ -536,12 +538,15 @@ public sealed class ClassicPageAuditPurviewTests
     {
         const string backslashScheme = "https:\\\\contoso.invalid/sites/a/Home.aspx?Source=https://other.invalid/sites/b/Other.aspx";
         const string backslashAuthority = "https://contoso.invalid\\sites/a/Home.aspx?Source=https://other.invalid/sites/b/Other.aspx";
+        const string doubleSlashPath = "https://contoso.invalid:443//sites/b/Other.aspx";
         const string validWithQueryUrl = "https://contoso.invalid/sites/a/Home.aspx?Source=https://other.invalid/sites/b/Other.aspx";
 
         Assert.False(PipelineStore.TryCanonicalizeAuditLocator(backslashScheme, out _));
         Assert.False(PipelineStore.TryAuditServerRelativeLocator(backslashScheme, out _));
         Assert.False(PipelineStore.TryCanonicalizeAuditLocator(backslashAuthority, out _));
         Assert.False(PipelineStore.TryAuditServerRelativeLocator(backslashAuthority, out _));
+        Assert.False(PipelineStore.TryCanonicalizeAuditLocator(doubleSlashPath, out _));
+        Assert.False(PipelineStore.TryAuditServerRelativeLocator(doubleSlashPath, out _));
         Assert.True(PipelineStore.TryCanonicalizeAuditLocator(validWithQueryUrl, out string? canonical));
         Assert.Equal(validWithQueryUrl, canonical);
 
@@ -550,6 +555,7 @@ public sealed class ClassicPageAuditPurviewTests
         [
             new(backslashScheme, 5, 0, 0, ["u1"]),
             new(backslashAuthority, 3, 0, 0, ["u2"]),
+            new(doubleSlashPath, 4, 0, 0, ["u3"]),
         ];
 
         await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildFromStatsAsync(
