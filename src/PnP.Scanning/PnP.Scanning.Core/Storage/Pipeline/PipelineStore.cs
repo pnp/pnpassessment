@@ -1,5 +1,6 @@
 #nullable enable
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Runtime.CompilerServices;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -10,14 +11,30 @@ namespace PnP.Scanning.Core.Storage.Pipeline;
 /// <summary>Assessment-scoped persistence; it does not schedule phases or select runtime modules.</summary>
 internal sealed partial class PipelineStore
 {
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates = new(StringComparer.OrdinalIgnoreCase);
+    internal const long DefaultWalCheckpointThresholdBytes = 16L * 1024 * 1024;
+    internal const int DefaultWalCheckpointIntervalWrites = 32;
+    private static readonly TimeSpan WalWarningCooldown = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan ReaderDrainTimeout = TimeSpan.FromSeconds(2);
+    private static readonly ConcurrentDictionary<string, DatabaseGate> Gates = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<Guid, bool> migrated = new();
     private readonly Func<Guid, ScanContext>? writeContextFactory;
+    private readonly long walCheckpointThresholdBytes;
+    private readonly int walCheckpointIntervalWrites;
 
-    internal PipelineStore(string rootDirectory, Func<Guid, ScanContext>? writeContextFactory = null)
+    internal PipelineStore(
+        string rootDirectory,
+        Func<Guid, ScanContext>? writeContextFactory = null,
+        long walCheckpointThresholdBytes = DefaultWalCheckpointThresholdBytes,
+        int walCheckpointIntervalWrites = DefaultWalCheckpointIntervalWrites)
     {
         RootDirectory = Path.GetFullPath(rootDirectory);
         this.writeContextFactory = writeContextFactory;
+        this.walCheckpointThresholdBytes = walCheckpointThresholdBytes > 0
+            ? walCheckpointThresholdBytes
+            : DefaultWalCheckpointThresholdBytes;
+        this.walCheckpointIntervalWrites = walCheckpointIntervalWrites > 0
+            ? walCheckpointIntervalWrites
+            : DefaultWalCheckpointIntervalWrites;
     }
 
     internal string RootDirectory { get; }
@@ -59,18 +76,28 @@ internal sealed partial class PipelineStore
                         }.ToString())
                     .Options);
 
+    private Task<IDisposable> EnterReadAsync(Guid assessmentId, CancellationToken token)
+    {
+        string path = DatabasePath(assessmentId);
+        DatabaseGate gate = Gates.GetOrAdd(path, _ => new());
+        return gate.EnterReadAsync(token);
+    }
+
     /// <summary>
     /// Serializes the caller's write and commits its atomic transaction after successful cancellation checks.
+    /// Periodically checkpoints and truncates the SQLite WAL file once it crosses the configured threshold so
+    /// concurrent reads or transient external locks cannot leave assessment.db-wal growing indefinitely.
     /// </summary>
     private async Task<T> WriteAsync<T>(
         Guid assessmentId,
         Func<ScanContext, Task<T>> action,
         CancellationToken token,
-        bool create = false)
+        bool create = false,
+        bool checkpointWal = false)
     {
         string path = DatabasePath(assessmentId);
-        SemaphoreSlim gate = Gates.GetOrAdd(path, _ => new(1, 1));
-        await gate.WaitAsync(token);
+        DatabaseGate gate = Gates.GetOrAdd(path, _ => new());
+        await gate.WriteLock.WaitAsync(token);
         try
         {
             if (!create && !File.Exists(path))
@@ -89,16 +116,270 @@ internal sealed partial class PipelineStore
             await db.SaveChangesAsync(token);
             token.ThrowIfCancellationRequested();
             await transaction.CommitAsync(token);
+            await MaybeCheckpointWalAsync(db, gate, path, checkpointWal, token);
             return result;
         }
         finally
         {
-            gate.Release();
+            gate.WriteLock.Release();
+        }
+    }
+
+    private async Task MaybeCheckpointWalAsync(
+        ScanContext db,
+        DatabaseGate gate,
+        string dbPath,
+        bool force,
+        CancellationToken token)
+    {
+        if (writeContextFactory != null) return;
+        gate.WritesSinceWalCheck++;
+        string walPath = dbPath + "-wal";
+        if (!File.Exists(walPath))
+        {
+            if (gate.WritesSinceWalCheck >= walCheckpointIntervalWrites) gate.WritesSinceWalCheck = 0;
+            return;
+        }
+
+        long walBytes = new FileInfo(walPath).Length;
+        if (!force && walBytes < walCheckpointThresholdBytes)
+        {
+            if (gate.WritesSinceWalCheck >= walCheckpointIntervalWrites) gate.WritesSinceWalCheck = 0;
+            return;
+        }
+
+        if (!force && gate.WritesSinceWalCheck < walCheckpointIntervalWrites && walBytes < walCheckpointThresholdBytes * 2)
+            return;
+
+        if (!force && DateTime.UtcNow < gate.NextCheckpointAttemptAfterUtc)
+        {
+            if (gate.WritesSinceWalCheck < walCheckpointIntervalWrites) return;
+        }
+
+        gate.WritesSinceWalCheck = 0;
+        try
+        {
+            // Step 1: Non-blocking PASSIVE checkpoint first to flush frames without pausing readers.
+            (int passiveBusy, _, _) = await ExecuteWalCheckpointAsync(db, "PASSIVE", busyTimeoutMs: null, token);
+            walBytes = File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
+            if (!force && walBytes < walCheckpointThresholdBytes)
+            {
+                gate.NextCheckpointAttemptAfterUtc = default;
+                return;
+            }
+
+            if (!force && passiveBusy != 0 && DateTime.UtcNow < gate.NextCheckpointAttemptAfterUtc)
+                return;
+
+            // Step 2: SQLite's PASSIVE autocheckpoint never truncates the WAL file on disk and can be starved by
+            // continuous concurrent readers. Briefly drain in-process PipelineStore readers and run TRUNCATE.
+            using (await gate.PauseReadersAsync(ReaderDrainTimeout, token))
+            {
+                (int busy, int logFrames, int checkpointed) = await ExecuteWalCheckpointAsync(
+                    db,
+                    "TRUNCATE",
+                    busyTimeoutMs: 500,
+                    token);
+                if (busy == 0)
+                {
+                    gate.NextCheckpointAttemptAfterUtc = default;
+                }
+                else
+                {
+                    // Back off so an external lock (for example OneDrive sync or a database viewer) cannot add a
+                    // busy-timeout wait to every subsequent observation commit.
+                    gate.NextCheckpointAttemptAfterUtc = DateTime.UtcNow.AddSeconds(30);
+                    if (DateTime.UtcNow - gate.LastWalWarningUtc >= WalWarningCooldown)
+                    {
+                        gate.LastWalWarningUtc = DateTime.UtcNow;
+                        long afterBytes = File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
+                        Serilog.Log.Warning(
+                            "[Storage] SQLite WAL checkpoint for {DatabasePath} could not complete (busy={Busy}, " +
+                            "checkpointed={Checkpointed}/{LogFrames} frames, walSize={WalBytes} bytes). Another reader or " +
+                            "sync process (for example OneDrive or a database viewer) may be holding the database open.",
+                            dbPath,
+                            busy,
+                            checkpointed,
+                            logFrames,
+                            afterBytes);
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Serilog.Log.Warning(ex, "[Storage] Best-effort SQLite WAL checkpoint failed for {DatabasePath}", dbPath);
+        }
+    }
+
+    private async Task<(int Busy, int LogFrames, int CheckpointedFrames)> ExecuteWalCheckpointAsync(
+        ScanContext db,
+        string mode,
+        int? busyTimeoutMs,
+        CancellationToken token)
+    {
+        await db.Database.OpenConnectionAsync(token);
+        DbConnection connection = db.Database.GetDbConnection();
+        if (busyTimeoutMs is int timeoutMs)
+        {
+            using DbCommand setTimeout = connection.CreateCommand();
+            setTimeout.CommandText = $"PRAGMA busy_timeout = {timeoutMs};";
+            await setTimeout.ExecuteNonQueryAsync(token);
+        }
+
+        try
+        {
+            using (DbCommand setLimit = connection.CreateCommand())
+            {
+                setLimit.CommandText = $"PRAGMA journal_size_limit = {walCheckpointThresholdBytes};";
+                await setLimit.ExecuteNonQueryAsync(token);
+            }
+
+            using DbCommand cmd = connection.CreateCommand();
+            cmd.CommandText = $"PRAGMA wal_checkpoint({mode});";
+            using DbDataReader reader = await cmd.ExecuteReaderAsync(token);
+            if (await reader.ReadAsync(token))
+                return (reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2));
+            return (0, 0, 0);
+        }
+        finally
+        {
+            if (busyTimeoutMs != null)
+            {
+                using DbCommand resetTimeout = connection.CreateCommand();
+                resetTimeout.CommandText = "PRAGMA busy_timeout = 30000;";
+                await resetTimeout.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+        }
+    }
+
+    private sealed class DatabaseGate
+    {
+        internal SemaphoreSlim WriteLock { get; } = new(1, 1);
+        private readonly object sync = new();
+        private int activeReaders;
+        private TaskCompletionSource? readPause;
+        private TaskCompletionSource? readersDrained;
+        internal int WritesSinceWalCheck;
+        internal DateTime LastWalWarningUtc;
+        internal DateTime NextCheckpointAttemptAfterUtc;
+
+        internal async Task<IDisposable> EnterReadAsync(CancellationToken token)
+        {
+            while (true)
+            {
+                Task? wait;
+                lock (sync)
+                {
+                    wait = readPause?.Task;
+                    if (wait == null)
+                    {
+                        activeReaders++;
+                        return new ReadLease(this);
+                    }
+                }
+
+                await wait.WaitAsync(token);
+            }
+        }
+
+        internal async Task<IDisposable> PauseReadersAsync(TimeSpan drainTimeout, CancellationToken token)
+        {
+            Task? drainTask;
+            TaskCompletionSource pause;
+            lock (sync)
+            {
+                pause = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                readPause = pause;
+                if (activeReaders > 0)
+                {
+                    readersDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    drainTask = readersDrained.Task;
+                }
+                else
+                {
+                    drainTask = null;
+                }
+            }
+
+            try
+            {
+                if (drainTask != null)
+                {
+                    using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    timeoutCts.CancelAfter(drainTimeout);
+                    try
+                    {
+                        await drainTask.WaitAsync(timeoutCts.Token);
+                    }
+                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    {
+                        // Drain timed out; proceed with best-effort checkpoint without deadlocking.
+                    }
+                }
+
+                return new PauseLease(this, pause);
+            }
+            catch
+            {
+                ReleasePause(pause);
+                throw;
+            }
+        }
+
+        private void ExitRead()
+        {
+            TaskCompletionSource? drained = null;
+            lock (sync)
+            {
+                if (--activeReaders == 0)
+                {
+                    drained = readersDrained;
+                    readersDrained = null;
+                }
+            }
+
+            drained?.TrySetResult();
+        }
+
+        private void ReleasePause(TaskCompletionSource pause)
+        {
+            lock (sync)
+            {
+                if (ReferenceEquals(readPause, pause))
+                    readPause = null;
+                readersDrained = null;
+            }
+
+            pause.TrySetResult();
+        }
+
+        private sealed class ReadLease(DatabaseGate gate) : IDisposable
+        {
+            private int disposed;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref disposed, 1) == 0)
+                    gate.ExitRead();
+            }
+        }
+
+        private sealed class PauseLease(DatabaseGate gate, TaskCompletionSource pause) : IDisposable
+        {
+            private int disposed;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref disposed, 1) == 0)
+                    gate.ReleasePause(pause);
+            }
         }
     }
 
     internal async Task<IReadOnlyList<PhaseRunRow>> GetRunsAsync(Guid assessmentId, CancellationToken token = default)
     {
+        using IDisposable readLease = await EnterReadAsync(assessmentId, token);
         using var db = CreateContext(assessmentId, readOnly: true);
         return await db.PhaseRuns.AsNoTracking()
             .Where(x => x.AssessmentId == assessmentId)
@@ -162,6 +443,7 @@ internal sealed partial class PipelineStore
         public async Task<SourceRecord> ReadAsync(Guid observationId, CancellationToken cancellationToken)
         {
             if (pinned == null) await OpenAsync(cancellationToken);
+            using IDisposable readLease = await store.EnterReadAsync(assessmentId, cancellationToken);
             using var db = store.CreateContext(assessmentId, readOnly: true);
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
@@ -173,6 +455,7 @@ internal sealed partial class PipelineStore
             CancellationToken cancellationToken)
         {
             if (pinned == null) await OpenAsync(cancellationToken);
+            using IDisposable readLease = await store.EnterReadAsync(assessmentId, cancellationToken);
             using var db = store.CreateContext(assessmentId, readOnly: true);
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             var seal = await ReadSealAsync(db, snapshotId, cancellationToken);
@@ -213,6 +496,7 @@ internal sealed partial class PipelineStore
             while (true)
             {
                 ObservationHeader[] batch;
+                using (await store.EnterReadAsync(assessmentId, cancellationToken))
                 using (var db = store.CreateContext(assessmentId, readOnly: true))
                 await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
                 {

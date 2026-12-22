@@ -481,6 +481,7 @@ internal sealed partial class PipelineStore
             CancellationToken cancellationToken,
             bool metadataOnly = false)
         {
+            using IDisposable readLease = await store.EnterReadAsync(assessmentId, cancellationToken);
             using ScanContext? db = store.CreateContext(assessmentId, readOnly: true);
             IQueryable<SourceObservationRow>? query = db.SourceObservations.AsNoTracking()
                 .Where(x => x.SnapshotId == snapshotId);
@@ -509,6 +510,7 @@ internal sealed partial class PipelineStore
         /// </summary>
         public async Task<CollectedObservation> ReadAsync(Guid observationId, CancellationToken cancellationToken)
         {
+            using IDisposable readLease = await store.EnterReadAsync(assessmentId, cancellationToken);
             using ScanContext? db = store.CreateContext(assessmentId, readOnly: true);
             SourceObservationRow? row = await db.SourceObservations.AsNoTracking()
                 .SingleAsync(x => x.SnapshotId == snapshotId && x.ObservationId == observationId, cancellationToken);
@@ -518,6 +520,7 @@ internal sealed partial class PipelineStore
 
         public async Task<bool> ContainsIdentityAsync(string sourceIdentity, CancellationToken cancellationToken)
         {
+            using IDisposable readLease = await store.EnterReadAsync(assessmentId, cancellationToken);
             using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
             return await db.SourceObservations.AsNoTracking()
                 .AnyAsync(x => x.SnapshotId == snapshotId && x.SourceIdentity == sourceIdentity, cancellationToken);
@@ -527,6 +530,7 @@ internal sealed partial class PipelineStore
             string sourceIdentity,
             CancellationToken cancellationToken)
         {
+            using IDisposable readLease = await store.EnterReadAsync(assessmentId, cancellationToken);
             using ScanContext db = store.CreateContext(assessmentId, readOnly: true);
             SourceObservationRow? row = await db.SourceObservations.AsNoTracking()
                 .SingleOrDefaultAsync(
@@ -564,6 +568,7 @@ internal sealed partial class PipelineStore
             while (true)
             {
                 ObservationHeader[] batch;
+                using (await store.EnterReadAsync(assessmentId, cancellationToken))
                 using (ScanContext db = store.CreateContext(assessmentId, readOnly: true))
                 {
                     IQueryable<SourceObservationRow> query = db.SourceObservations.AsNoTracking()
