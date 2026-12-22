@@ -91,11 +91,31 @@ internal sealed class DependencyWalk
         content.Found?.Any(found => found.InHand is { } inHand && Holds(inHand)) == true;
 
     /// <summary>Every reference the walk holds from what it read, what it read holds inside included.</summary>
-    internal IEnumerable<FoundReference> HeldReferences() => entries.Values.SelectMany(entry => Held(entry.Content));
+    internal IEnumerable<FoundReference> HeldReferences()
+    {
+        HashSet<DependencyContent> seen = new(ReferenceEqualityComparer.Instance);
+        foreach (Entry entry in entries.Values)
+        {
+            foreach (FoundReference found in Held(entry.Content, seen))
+                yield return found;
+        }
+    }
 
-    private static IEnumerable<FoundReference> Held(DependencyContent content) =>
-        (content.Found ?? []).SelectMany(found =>
-            found.InHand is { } inHand ? Held(inHand).Prepend(found) : new[] { found });
+    private static IEnumerable<FoundReference> Held(DependencyContent content, HashSet<DependencyContent> seen)
+    {
+        if (!seen.Add(content) || content.Found is null)
+            yield break;
+
+        foreach (FoundReference found in content.Found)
+        {
+            yield return found;
+            if (found.InHand is DependencyContent inHand)
+            {
+                foreach (FoundReference nested in Held(inHand, seen))
+                    yield return nested;
+            }
+        }
+    }
 
     private async Task ReachPageAsync(ListedUrl page, CancellationToken cancellationToken)
     {
@@ -118,13 +138,47 @@ internal sealed class DependencyWalk
         HashSet<DependencyKey> reached = [page.Key];
         Queue<(Entry Holder, int Depth, string Through)> queue = new();
         queue.Enqueue((page, 0, DependencyTypes.Page));
+        int pageReferences = 0;
+        long pageReferenceChars = 0;
+        (int pageRetainedRefs, long pageRetainedChars) = CountScan(page.Content);
 
         while (queue.Count > 0)
         {
             (Entry holder, int depth, string through) = queue.Dequeue();
+            if (holder != page && !holder.ScannedWithParent)
+            {
+                if (pageRetainedRefs > limits.ReferencesPerPage || pageRetainedChars > limits.ReferenceCharsPerPage)
+                {
+                    stopped.Add(page.Key);
+                    continue;
+                }
+
+                await EnsureReadAsync(holder, cancellationToken);
+                (int holderRefs, long holderChars) = CountScan(holder.Content);
+                pageRetainedRefs += holderRefs;
+                pageRetainedChars += holderChars;
+            }
+            else
+            {
+                await EnsureReadAsync(holder, cancellationToken);
+            }
+
+            if (holder.Content.ReferencesTruncated)
+                stopped.Add(page.Key);
+
             foreach (FoundReference found in Scan(holder))
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                int refChars = ReferenceChars(found);
+                if (pageReferences >= limits.ReferencesPerPage || pageReferenceChars + refChars > limits.ReferenceCharsPerPage)
+                {
+                    stopped.Add(page.Key);
+                    return;
+                }
+
+                pageReferences++;
+                pageReferenceChars += refChars;
+
                 Target? target = await LocateAsync(found, holder, scope, cancellationToken);
                 if (target is null)
                     continue;
@@ -136,7 +190,7 @@ internal sealed class DependencyWalk
                     return;
                 }
 
-                Entry entry = await ReachAsync(target, cancellationToken);
+                Entry entry = await ReachAsync(target, cancellationToken, eagerRead: false);
                 references.Add(new Reference(
                     holder.Key, entry.Key, found.FoundIn, found.Attribute, found.AsWritten, found.Line, found.Occurrence));
                 if (seen)
@@ -155,6 +209,28 @@ internal sealed class DependencyWalk
         }
     }
 
+    private async Task EnsureReadAsync(Entry entry, CancellationToken cancellationToken)
+    {
+        if (!entry.PendingRead)
+            return;
+
+        entry.PendingRead = false;
+        if (entry.PendingJsLink is string jsLink)
+        {
+            entry.PendingJsLink = null;
+            entry.Content = Scanned(entry.Content with
+            {
+                Properties = new PropertyBag(
+                    FoundInValues.ListSchema,
+                    "Column",
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["JSLink"] = jsLink })
+            });
+            return;
+        }
+
+        entry.Content = Scanned(await source.ReadAsync(entry.Key, entry.Read, cancellationToken));
+    }
+
     // What a dependency holds: what was found when it was read.
     private IReadOnlyList<FoundReference> Scan(Entry holder)
     {
@@ -166,35 +242,114 @@ internal sealed class DependencyWalk
     // Scans what a read gave as soon as it is read, complete or not: a read that is not complete gives only what it
     // could read, such as a listed page whose file was read and whose web parts were not, and its state says that the
     // rest is not known. What it holds inside, such as the properties of its web parts and their HTML content, is
-    // scanned with it. Its text, properties and structure are then let go, so the walk keeps what it found, not what it
-    // read, and holds the text of one read at a time.
-    private DependencyContent Scanned(DependencyContent content)
+    // scanned with it under the same per-read reference budget. Its text, properties and structure are then let go, so
+    // the walk keeps what it found (bounded by WalkLimits), not what it read, and holds the text of one read at a time.
+    private DependencyContent Scanned(DependencyContent content) =>
+        content.Found is not null
+            ? content
+            : Scanned(content, new ScanBudget(limits.ReferencesPerPage, limits.ReferenceCharsPerPage));
+
+    private DependencyContent Scanned(DependencyContent content, ScanBudget budget)
     {
         if (content.Found is not null)
             return content;
 
-        List<FoundReference> found = [.. content.Structure];
-        if (!string.IsNullOrEmpty(content.Markup))
-            found.AddRange(MarkupScanner.Scan(content.Markup, patterns));
-        if (content.Properties is not null)
-            found.AddRange(PropertyScanner.Scan(content.Properties, patterns));
-
-        // References written alike on one line are counted in the order they are written, so each is one of its own.
+        List<FoundReference> found = [];
         Dictionary<(string, string, string, string, int), int> written = new();
-        for (int index = 0; index < found.Count; index++)
+        bool truncated = false;
+
+        void Collect(IEnumerable<FoundReference> items)
         {
-            FoundReference one = found[index];
-            (string, string, string, string, int) alike = (one.FoundIn, one.Type, one.Attribute, one.AsWritten, one.Line);
-            int occurrence = written.GetValueOrDefault(alike) + 1;
-            written[alike] = occurrence;
-            found[index] = one with
+            foreach (FoundReference one in items)
             {
-                Occurrence = occurrence,
-                InHand = one.InHand is null ? null : Scanned(one.InHand)
-            };
+                if (!budget.TryTake(ReferenceChars(one)))
+                {
+                    truncated = true;
+                    break;
+                }
+
+                (string, string, string, string, int) alike = (one.FoundIn, one.Type, one.Attribute, one.AsWritten, one.Line);
+                int occurrence = written.GetValueOrDefault(alike) + 1;
+                written[alike] = occurrence;
+                DependencyContent? inHand = one.InHand is null ? null : Scanned(one.InHand, budget);
+                if (inHand?.ReferencesTruncated == true)
+                    truncated = true;
+
+                found.Add(one with { Occurrence = occurrence, InHand = inHand });
+                if (budget.Exceeded)
+                {
+                    truncated = true;
+                    break;
+                }
+            }
         }
 
-        return content with { Markup = null, Properties = null, Structure = [], Found = found };
+        if (content.Structure.Count > 0 && !budget.Exceeded)
+            Collect(content.Structure);
+        if (!string.IsNullOrEmpty(content.Markup) && !budget.Exceeded)
+            Collect(MarkupScanner.Scan(content.Markup, patterns));
+        if (content.Properties is not null && !budget.Exceeded)
+            Collect(PropertyScanner.Scan(content.Properties, patterns));
+
+        ReadState state = truncated && content.State == ReadState.Complete ? ReadState.TooLarge : content.State;
+        return content with
+        {
+            State = state,
+            Markup = null,
+            Properties = null,
+            Structure = [],
+            Found = found,
+            ReferencesTruncated = truncated || content.ReferencesTruncated
+        };
+    }
+
+    private static int ReferenceChars(FoundReference found) =>
+        found.AsWritten.Length +
+        (ReferenceEquals(found.Value, found.AsWritten) ? 0 : found.Value.Length) +
+        found.Attribute.Length +
+        found.FoundIn.Length;
+
+    private static (int Count, long Chars) CountScan(DependencyContent content)
+    {
+        int count = 0;
+        long chars = 0;
+        if (content.Found is not { Count: > 0 } found)
+            return (0, 0);
+
+        foreach (FoundReference one in found)
+        {
+            count++;
+            chars += ReferenceChars(one);
+            if (one.InHand is DependencyContent inHand)
+            {
+                (int nestedCount, long nestedChars) = CountScan(inHand);
+                count += nestedCount;
+                chars += nestedChars;
+            }
+        }
+
+        return (count, chars);
+    }
+
+    private sealed class ScanBudget(int maxReferences, int maxChars)
+    {
+        private int count;
+        private long chars;
+
+        internal bool Exceeded { get; private set; }
+
+        internal bool TryTake(int referenceChars)
+        {
+            if (Exceeded || count >= maxReferences || chars + referenceChars > maxChars)
+            {
+                Exceeded = true;
+                return false;
+            }
+
+            count++;
+            chars += referenceChars;
+            return true;
+        }
     }
 
     // Finds the key of what a reference names. Null means the reference names nothing the walk can locate: an anchor,
@@ -419,13 +574,7 @@ internal sealed class DependencyWalk
         DependencyContent content = column is not null
             ? new DependencyContent
             {
-                Facts = new SourceFacts { DisplayName = column.Title, TypeDetail = column.ColumnType, Id = column.Id.ToString("D") },
-                Properties = string.IsNullOrWhiteSpace(column.JSLink)
-                    ? null
-                    : new PropertyBag(
-                        FoundInValues.ListSchema,
-                        "Column",
-                        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["JSLink"] = column.JSLink })
+                Facts = new SourceFacts { DisplayName = column.Title, TypeDetail = column.ColumnType, Id = column.Id.ToString("D") }
             }
             : DependencyContent.Answer(
                 library.Content.State == ReadState.Complete ? ReadState.Missing : library.Content.State);
@@ -435,6 +584,7 @@ internal sealed class DependencyWalk
         {
             ContainerKey = libraryKey,
             Content = content,
+            PendingJsLink = string.IsNullOrWhiteSpace(column?.JSLink) ? null : column.JSLink,
             Holder = library,
             Display = column?.Title ?? name
         };
@@ -465,8 +615,11 @@ internal sealed class DependencyWalk
         new(key, DependencyTypes.ListOrLibrary, Origin.Site, "", scope.WebPath, ReadAs.ListSchema,
             new WhereItLives(scope.SiteUrl, scope.WebUrl, "", "", "")) { ContainerKey = scope.WebKey };
 
-    // The one method that reads. A key is read once for the run; only a file's read can grow, from its facts to its text.
-    private async Task<Entry> ReachAsync(Target target, CancellationToken cancellationToken)
+    // The one method that registers or reads a dependency. A key is read at most once for its read level; only a
+    // file's read can grow, from its facts to its text. When eagerRead is false (child discovery during BFS), reading
+    // and scanning are deferred until the entry is dequeued so an oversized wide level cannot allocate millions of
+    // references before the page budget stops traversal.
+    private async Task<Entry> ReachAsync(Target target, CancellationToken cancellationToken, bool eagerRead = true)
     {
         if (entries.TryGetValue(target.Key, out Entry? known))
         {
@@ -495,16 +648,25 @@ internal sealed class DependencyWalk
             if (known.Upgradable && Strength(target.Read) > Strength(known.Read))
             {
                 known.Read = target.Read;
-                known.Content = Scanned(await source.ReadAsync(known.Key, known.Read, cancellationToken));
+                known.PendingRead = true;
                 changed = true;
             }
+
+            if (eagerRead)
+                await EnsureReadAsync(known, cancellationToken);
 
             return known;
         }
 
-        DependencyContent content = Scanned(target.Content ?? (target.Read == ReadAs.None
-            ? DependencyContent.NotRequested
-            : await source.ReadAsync(target.Key, target.Read, cancellationToken)));
+        bool defer = !eagerRead &&
+            (target.PendingJsLink is not null || (target.Content is null && target.Read != ReadAs.None));
+        DependencyContent content = target.PendingJsLink is not null
+            ? target.Content!
+            : defer
+                ? DependencyContent.NotRequested
+                : Scanned(target.Content ?? (target.Read == ReadAs.None
+                    ? DependencyContent.NotRequested
+                    : await source.ReadAsync(target.Key, target.Read, cancellationToken)));
         Entry entry = new(target.Key, target.Type, target.Origin, target.Name, target.Folder, target.Read, content)
         {
             Where = target.Where,
@@ -513,8 +675,13 @@ internal sealed class DependencyWalk
             Upgradable = target.Upgradable,
             PathNamed = target.PathNamed,
             Holder = target.Holder,
-            Display = target.Display
+            Display = target.Display,
+            PendingRead = target.PendingJsLink is not null || defer,
+            PendingJsLink = target.PendingJsLink,
+            ScannedWithParent = target.Content is not null && target.PendingJsLink is null
         };
+        if (eagerRead)
+            await EnsureReadAsync(entry, cancellationToken);
         entries[target.Key] = entry;
         return entry;
     }
@@ -696,6 +863,9 @@ internal sealed class DependencyWalk
     {
         SourceFacts facts = entry.Content.Facts;
         string name = facts.Name ?? (entry.Name.Length > 0 ? entry.Name : entry.Key.Value);
+        ReadState state = entry.PendingRead && entry.Content.State == ReadState.Complete
+            ? ReadState.NotRequested
+            : entry.Content.State;
         return new Dependency(
             entry.Key,
             DependencyTypeTable.Get(entry.Type).Group,
@@ -705,7 +875,7 @@ internal sealed class DependencyWalk
             facts.ContainerKey ?? entry.ContainerKey,
             name,
             facts.DisplayName ?? Leaf(name),
-            entry.Content.State,
+            state,
             facts.CustomizedPageStatus,
             facts.Length,
             facts.Sha256,
@@ -764,6 +934,8 @@ internal sealed class DependencyWalk
         public Entry? Holder { get; init; }
 
         public string? Display { get; init; }
+
+        public string? PendingJsLink { get; init; }
     }
 
     // One dependency while the walk runs.
@@ -789,6 +961,12 @@ internal sealed class DependencyWalk
         public ReadAs Read { get; set; } = read;
 
         public DependencyContent Content { get; set; } = content;
+
+        public bool PendingRead { get; set; }
+
+        public string? PendingJsLink { get; set; }
+
+        public bool ScannedWithParent { get; init; }
 
         public WhereItLives Where { get; init; } = WhereItLives.Unknown;
 

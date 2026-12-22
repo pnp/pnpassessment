@@ -22,7 +22,7 @@ For each listed page the tool reads, from the page and from what the page names:
 
 Each dependency is listed once, however many listed pages use it. Anything the tool could not read keeps its row, with a read state that says why (see [Read states](#read-states)).
 
-The tool only reads; it writes nothing to SharePoint. Of a list it reads the structure (columns, views and content types), not the items, apart from the item of each listed page; it does not look up people. A link to another page is listed as a link; the tool does not follow it. One run reads at most 100 pages. A file over 4 MiB is listed without its text, and a page that reaches more than 2,000 dependencies is listed as `TooLarge`.
+The tool only reads; it writes nothing to SharePoint. Of a list it reads the structure (columns, views and content types), not the items, apart from the item of each listed page; it does not look up people. A link to another page is listed as a link; the tool does not follow it. One run reads at most 100 pages. A file over 4 MiB is listed without its text, and a page that reaches more than 2,000 dependencies, 5,000 references, or 512 KiB of reference text is listed as `TooLarge`.
 
 As a guide, a run on a test site took about 2.3 seconds and about 250 KiB of assessment database for each listed page, so 100 pages take about 4 minutes.
 
@@ -71,37 +71,39 @@ The path of the page list file stays on your machine: it is kept with the assess
 
 [!INCLUDE [Clarify the --id parameter](./../fragments/clarify-id-parameter.md)]
 
-## The Page dependencies (preview) tab
+## The Page dependencies (preview) and Dependency details (preview) tabs
 
-Open the report in Power BI Desktop as described in [The Power BI report](report-intro.md), and select the **Page dependencies (preview)** tab, after the **ASPX** tab.
+Open the report in Power BI Desktop as described in [The Power BI report](report-intro.md). Two tabs follow the **ASPX** tab, each focused on one workflow:
 
-At the top, four cards count:
+### 1. Page dependencies (preview) — break down one page
 
-Card | What it counts
------|---------------
-Listed pages | The pages in your page list
-Dependencies | The dependencies of your listed pages, the listed pages included
-Shared dependencies | The dependencies that two or more of your listed pages use
-Not read | The dependencies that were not read completely: any read state other than `Complete`
+Select **one listed page** at a time in the **Page (select one)** drop-down. The cards at the top summarize that page:
 
-**Listed pages** follows the Page slicer only; the other three cards follow every slicer. The slicers are:
+Card | What it shows
+-----|--------------
+Page type | The selected page's type (`WikiPage`, `WebPartPage`, `PublishingPage`, `ASPXPage`, and so on)
+Page read state | Whether the selected page was read completely (`Complete`, `Denied`, `Missing`, `Failed`, `TooLarge`)
+Dependencies | The dependencies of the selected page
+Shared dependencies | The dependencies of the selected page that two or more of your listed pages use
+Not read | The dependencies of the selected page whose read state is not `Complete`
 
-- **Page**: one or more of your listed pages. The tab then shows what those pages depend on.
-- **Group**: the groups of [classicdependencygroups.csv](csv-classicdependencygroups.md), in their order.
-- **Comes from**: `Page` (inside a listed page, such as its web parts), `Site` (stored on your sites), `SharePoint` (part of SharePoint itself) and `External` (other hosts). Everything except `SharePoint` is selected when the report opens; select it to see what SharePoint itself provides.
-- **Read state**: see [Read states](#read-states).
-- **Where it lives**, on the left: site collection, web, location, item and part. Select a level to see what is stored there and which pages use it.
+The slicers narrow the view by **Group** (ordered as in [classicdependencygroups.csv](csv-classicdependencygroups.md)), **Comes from** (`Page`, `Site`, `SharePoint`, `External` — everything except `SharePoint` is selected by default), and **Read state** (see [Read states](#read-states)).
 
-The **Dependencies** table lists each dependency with its name, group, type, type detail, where it comes from, its customization status, its read state, where it lives, and how many of your listed pages use it, the most used first. With one page selected, the table lists that page's dependencies only, and "Used by" still counts all your listed pages that use each of them.
+The full-width **Page composition** matrix breaks the selected page down as a three-level tree ordered like the SharePoint object model (`Site collection` → `Web` → `List or library` → `Master page` → `Page layout` → `Page`), then by **Group**, then each individual dependency. Each dependency row shows its **Type**, **Comes from**, **Customized**, **Read state**, **Used by** (how many of your listed pages share it), and its **Dependency ID**. Right-click any **Dependency ID** cell and copy its value to inspect that dependency on the second tab.
 
-Select a row of the Dependencies table to fill the two tables below it:
+### 2. Dependency details (preview) — inspect one dependency
 
-- **Pages that use it**: each listed page that uses the dependency, how the dependency reaches the page ("Applies through", see [classicpagedependencies.csv](csv-classicpagedependencies.md#applies-through)) and its depth.
-- **How it is referenced**: what names the dependency ("From"), in which part of it ("Found in", see [classicdependencyreferences.csv](csv-classicdependencyreferences.md#found-in)), under which attribute, the reference as written, its line, and how many references the row stands for ("References"): 2 when the same reference is written twice on one line.
+Switch to **Dependency details (preview)** to inspect a single dependency across all listed pages:
+
+- Paste a **Dependency ID** copied from **Page dependencies (preview)** into the **Dependency ID** search box, search by **Name**, or click any row in **Dependency details** (sorted by most-used first). All **Comes from** values including `SharePoint` are visible by default so pasted SharePoint IDs are always found.
+- The top cards show **Listed pages**, **Dependencies**, **Pages using it**, and **Total references**.
+- **Dependency details** shows the dependency's **Name**, **Group**, **Type**, **Type detail**, **Comes from**, **Customized**, **Read state**, clickable **URL** (for site, web, list, page, file, link and page-hosted items; `–` for features, columns, views, content types, assemblies, handlers and settings), **Where it lives**, **Dependency ID**, and **Used by**.
+- **Pages that use it** lists every listed page that uses the dependency, its **Page type**, **Applies through** (see [classicpagedependencies.csv](csv-classicpagedependencies.md#applies-through)) and **Depth**.
+- **How it is referenced** lists what names the dependency (**From**), **Found in** (see [classicdependencyreferences.csv](csv-classicdependencyreferences.md#found-in)), **Attribute**, **Reference as written**, **Line**, and **References** (2 when the same reference is written twice on one line).
 
 A user custom action of a web or site collection applies to a page without the page naming it. It is a dependency of the page all the same, and "How it is referenced" shows the web or site collection that holds it.
 
-A Classic report of an assessment that did not run `PageAnalysis` still has the tab: its tables are empty and its cards show 0.
+A Classic report of an assessment that did not run `PageAnalysis` still has both tabs: their tables and matrix are empty and their numeric cards show 0.
 
 ## Read states
 
@@ -112,7 +114,7 @@ Value | Meaning
 `Complete` | Read completely
 `Missing` | It does not exist
 `Denied` | The account running the assessment may not read it
-`TooLarge` | Over the size limit (4 MiB per file, 2,000 dependencies per page)
+`TooLarge` | Over the size limit (4 MiB per file, 2,000 dependencies, 5,000 references, or 512 KiB of reference text per page)
 `Failed` | The read failed for another reason
 `NotRequested` | Recorded but not read on purpose: SharePoint's own files, other hosts, and pages that a listed page links to
 

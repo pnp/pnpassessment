@@ -27,19 +27,22 @@ internal sealed record MarkupTag(string Prefix, string Name, IReadOnlyDictionary
 internal static class MarkupTagReader
 {
     /// <summary>Lists every directive and tag of the text.</summary>
-    internal static IReadOnlyList<MarkupTag> Read(string text)
-    {
-        List<MarkupTag> tags = [];
-        List<int> breaks = [];
-        for (int index = text.IndexOf('\n'); index >= 0; index = text.IndexOf('\n', index + 1))
-            breaks.Add(index);
+    internal static IReadOnlyList<MarkupTag> Read(string text) => ReadAll(text).ToList();
 
+    /// <summary>
+    /// Streams directives and tags of the text in document order without materializing the full tag list up front,
+    /// so a caller that stops at a reference budget does not scan or allocate past the stop point.
+    /// </summary>
+    internal static IEnumerable<MarkupTag> ReadAll(string text)
+    {
+        int line = 1;
+        int counted = 0;
         int at = 0;
         while (at < text.Length)
         {
             int open = text.IndexOf('<', at);
             if (open < 0 || open + 1 >= text.Length)
-                break;
+                yield break;
 
             if (Starts(text, open, "<%--"))
             {
@@ -51,7 +54,8 @@ internal static class MarkupTagReader
                 int stop = end < 0 ? text.Length : end;
                 int cursor = open + 3;
                 string name = Word(text, ref cursor, stop);
-                tags.Add(new MarkupTag("@", name, Attributes(text, ref cursor, stop), LineAt(breaks, open)));
+                line = AdvanceLine(text, ref counted, open, line);
+                yield return new MarkupTag("@", name, Attributes(text, ref cursor, stop), line);
                 at = end < 0 ? text.Length : end + 2;
             }
             else if (Starts(text, open, "<%"))
@@ -68,11 +72,12 @@ internal static class MarkupTagReader
                 string full = Word(text, ref cursor, text.Length);
                 IReadOnlyDictionary<string, string> attributes = Attributes(text, ref cursor, text.Length);
                 int colon = full.IndexOf(':', StringComparison.Ordinal);
-                tags.Add(new MarkupTag(
+                line = AdvanceLine(text, ref counted, open, line);
+                yield return new MarkupTag(
                     colon < 0 ? string.Empty : full[..colon],
                     colon < 0 ? full : full[(colon + 1)..],
                     attributes,
-                    LineAt(breaks, open)));
+                    line);
                 bool raw = full.Equals("script", StringComparison.OrdinalIgnoreCase) ||
                            full.Equals("style", StringComparison.OrdinalIgnoreCase);
                 bool closed = cursor >= 2 && text[cursor - 2] == '/';
@@ -83,15 +88,25 @@ internal static class MarkupTagReader
                 at = open + 1;
             }
         }
-
-        return tags;
     }
 
-    // The 1-based line of a position: one more than the number of line breaks before it.
-    private static int LineAt(List<int> breaks, int position)
+    // Counts line breaks between the previous tag position and the next one.
+    private static int AdvanceLine(string text, ref int counted, int position, int line)
     {
-        int index = breaks.BinarySearch(position);
-        return (index < 0 ? ~index : index) + 1;
+        while (counted < position)
+        {
+            int next = text.IndexOf('\n', counted, position - counted);
+            if (next < 0)
+            {
+                counted = position;
+                break;
+            }
+
+            line++;
+            counted = next + 1;
+        }
+
+        return line;
     }
 
     private static bool Starts(string text, int at, string marker) =>

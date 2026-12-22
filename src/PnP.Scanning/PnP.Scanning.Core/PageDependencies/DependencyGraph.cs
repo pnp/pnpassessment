@@ -88,8 +88,13 @@ internal sealed record DependencyGraph(
     int PatternVersion);
 
 /// <summary>The limits of a walk.</summary>
-/// <param name="DependenciesPerPage">Over this many dependencies the walk of a page stops and the page is TooLarge.</param>
-internal sealed record WalkLimits(int DependenciesPerPage = 2000)
+/// <param name="DependenciesPerPage">Over this many distinct dependencies the walk of a page stops and the page is TooLarge.</param>
+/// <param name="ReferencesPerPage">Over this many references scanned from one read or reached from a page the walk stops and the page or source is TooLarge.</param>
+/// <param name="ReferenceCharsPerPage">Over this many total reference-value characters scanned from one read or reached from a page the walk stops and the page or source is TooLarge.</param>
+internal sealed record WalkLimits(
+    int DependenciesPerPage = 2000,
+    int ReferencesPerPage = 5000,
+    int ReferenceCharsPerPage = 512 * 1024)
 {
     /// <summary>The largest file a source reads as text, in bytes. A larger file is TooLarge and not read in part.</summary>
     internal const long MaximumSourceBytes = 4L * 1024 * 1024;

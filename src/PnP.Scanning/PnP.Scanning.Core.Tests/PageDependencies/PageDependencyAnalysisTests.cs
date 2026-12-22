@@ -247,6 +247,29 @@ public sealed class PageDependencyAnalysisTests
     internal static Task<IReadOnlyList<AnalysisReportRow>> RowsAsync(StoreCase data, Guid id, string analysisRunId) =>
         data.Store.ReportReader(id, Guid.Parse(analysisRunId)).ReadAsync(default);
 
+    /// <summary>
+    /// Streaming report rows directly from a DependencyGraph produces the exact same tables, keys, ordinals and JSON
+    /// payloads as projecting through DependencyTableSet.
+    /// </summary>
+    [Fact]
+    public async Task Streaming_report_rows_match_table_projection()
+    {
+        SharePointFake sharePoint = Site();
+        DependencyGraph graph = await new DependencyWalk(sharePoint.Direct).RunAsync([Url(Home), Url(NewsHome)], default);
+        Guid scanId = Guid.NewGuid();
+        DependencyRunFacts facts = new(
+            Guid.NewGuid(),
+            PageAnalysisModule.InputVersion,
+            PageAnalysisModule.RuleVersion,
+            "1.17.1.0",
+            new DateTime(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc));
+
+        AnalysisReportRow[] fromTables = DependencyReportRows.From(DependencyTables.From(scanId, graph, facts)).ToArray();
+        AnalysisReportRow[] streamed = DependencyReportRows.From(scanId, graph, facts).ToArray();
+
+        Assert.Equal(fromTables, streamed);
+    }
+
     private static async Task<PageList> PageListAsync(StoreCase data, Guid id)
     {
         using ScanContext db = data.Store.CreateContext(id, readOnly: true);

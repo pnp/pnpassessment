@@ -29,6 +29,122 @@ internal static class DependencyReportRows
             .Concat(Rows(DependencyTables.RulesFile, tables.Rules, row => row.RuleId))
             .Concat(Rows(DependencyTables.FindingsFile, tables.Findings, row => row.FindingKey));
 
+    /// <summary>
+    /// Streams the report rows directly from a <see cref="DependencyGraph"/> without materializing an intermediate
+    /// <see cref="DependencyTableSet"/> copy of every reference and dependency row in memory.
+    /// </summary>
+    internal static IEnumerable<AnalysisReportRow> From(
+        Guid scanId,
+        DependencyGraph graph,
+        DependencyRunFacts run,
+        IReadOnlyList<DependencyFindingRow>? findings = null)
+    {
+        Dictionary<DependencyKey, string> displayByKey = graph.Dependencies.ToDictionary(
+            dependency => dependency.Key,
+            dependency => dependency.DisplayName);
+        Dictionary<DependencyKey, int> counts = new();
+        foreach (PageDependency row in graph.PageDependencies)
+            counts[row.PageKey] = counts.GetValueOrDefault(row.PageKey) + 1;
+
+        string pagesTable = TableOf(DependencyTables.PagesFile);
+        for (int i = 0; i < graph.Pages.Count; i++)
+        {
+            ListedPage page = graph.Pages[i];
+            DependencyPageRow row = new(
+                scanId,
+                page.PageKey.Value,
+                string.IsNullOrWhiteSpace(page.SiteUrl) ? WhereItLives.NotApplicable : page.SiteUrl,
+                string.IsNullOrWhiteSpace(page.WebUrl) ? WhereItLives.NotApplicable : page.WebUrl,
+                page.PageUrl,
+                page.PageType,
+                page.ReadState,
+                counts.GetValueOrDefault(page.PageKey));
+            yield return new AnalysisReportRow(pagesTable, row.PageKey, i, VersionedJson.From(row));
+        }
+
+        string depsTable = TableOf(DependencyTables.DependenciesFile);
+        for (int i = 0; i < graph.Dependencies.Count; i++)
+        {
+            Dependency dependency = graph.Dependencies[i];
+            DependencyRow row = new(
+                scanId,
+                dependency.Key.Value,
+                dependency.Group,
+                dependency.Type,
+                dependency.TypeDetail,
+                dependency.Origin,
+                dependency.ContainerKey?.Value ?? "",
+                dependency.Name,
+                dependency.DisplayName,
+                dependency.ReadState,
+                dependency.CustomizedPageStatus,
+                dependency.Length,
+                dependency.SourceSha256,
+                dependency.WhereItLives.SiteUrl,
+                dependency.WhereItLives.WebUrl,
+                dependency.WhereItLives.Location,
+                dependency.WhereItLives.Item,
+                dependency.WhereItLives.Part);
+            yield return new AnalysisReportRow(depsTable, row.DependencyKey, i, VersionedJson.From(row));
+        }
+
+        string refsTable = TableOf(DependencyTables.ReferencesFile);
+        for (int i = 0; i < graph.References.Count; i++)
+        {
+            Reference reference = graph.References[i];
+            DependencyReferenceRow row = new(
+                scanId,
+                DependencyTables.ReferenceKey(reference),
+                reference.FromKey.Value,
+                reference.ToKey.Value,
+                reference.FoundIn,
+                reference.Attribute,
+                reference.ReferenceAsWritten,
+                reference.Line > 0 ? reference.Line : null,
+                displayByKey[reference.FromKey],
+                displayByKey[reference.ToKey]);
+            yield return new AnalysisReportRow(refsTable, row.ReferenceKey, i, VersionedJson.From(row));
+        }
+
+        string pageDepsTable = TableOf(DependencyTables.PageDependenciesFile);
+        for (int i = 0; i < graph.PageDependencies.Count; i++)
+        {
+            PageDependency item = graph.PageDependencies[i];
+            PageDependencyRow row = new(scanId, item.PageKey.Value, item.DependencyKey.Value, item.Depth, item.AppliesThrough);
+            yield return new AnalysisReportRow(pageDepsTable, row.PageKey + "|" + row.DependencyKey, i, VersionedJson.From(row));
+        }
+
+        string groupsTable = TableOf(DependencyTables.GroupsFile);
+        for (int i = 0; i < DependencyTables.Groups.Count; i++)
+        {
+            DependencyGroupRow row = DependencyTables.Groups[i];
+            yield return new AnalysisReportRow(groupsTable, row.DependencyGroup, i, VersionedJson.From(row));
+        }
+
+        DependencyRunRow runRow = new(
+            scanId,
+            run.SnapshotId,
+            run.InputVersion,
+            run.AnalysisVersion,
+            graph.PatternVersion,
+            run.RulePackVersion,
+            run.ToolVersion,
+            run.CollectedAtUtc,
+            graph.Pages.Count);
+        yield return new AnalysisReportRow(
+            TableOf(DependencyTables.RunFile), runRow.SnapshotId.ToString("D"), 0, VersionedJson.From(runRow));
+
+        if (findings is not null)
+        {
+            string findingsTable = TableOf(DependencyTables.FindingsFile);
+            for (int i = 0; i < findings.Count; i++)
+            {
+                DependencyFindingRow row = findings[i];
+                yield return new AnalysisReportRow(findingsTable, row.FindingKey, i, VersionedJson.From(row));
+            }
+        }
+    }
+
     /// <summary>The report rows of one file, in the order of the table.</summary>
     internal static IReadOnlyList<AnalysisReportRow> Of(IEnumerable<AnalysisReportRow> rows, string file)
     {

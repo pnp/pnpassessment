@@ -853,6 +853,309 @@ public sealed class DependencyWalkTests
         Assert.Equal(3, logos.Select(DependencyTables.ReferenceKey).Distinct(StringComparer.Ordinal).Count());
     }
 
+    /// <summary>
+    /// Pages under 4 MiB with tens of thousands of repeated references to a single dependency hit the per-page
+    /// reference budget, report TooLarge, drop their markup, and bound retained references instead of growing with
+    /// every occurrence.
+    /// </summary>
+    [Fact]
+    public async Task Pages_with_many_repeated_references_to_one_dependency_are_too_large()
+    {
+        const string tag = "<img src=\"/_layouts/15/images/logo.png\" />";
+        string markup = string.Concat(Enumerable.Repeat(tag, 60_000)); // ~2.52 MB, below 4 MiB, 1 distinct dependency
+        PageDependencyFixture site = new();
+        string[] paths = Enumerable.Range(1, 4).Select(n => $"{SitePath}/SitePages/repeat-{n}.aspx").ToArray();
+        foreach (string path in paths)
+            site.Page(path, markup);
+        DependencyWalk walk = new(site.Source);
+
+        DependencyGraph graph = await walk.RunAsync(paths.Select(Url), CancellationToken.None);
+
+        Assert.Equal(4, graph.Pages.Count);
+        Assert.All(graph.Pages, page => Assert.Equal(ReadState.TooLarge, page.ReadState));
+        Assert.False(walk.HoldsText());
+        Assert.All(paths, path =>
+        {
+            int count = graph.References.Count(reference => reference.FromKey == Key(path));
+            Assert.True(count <= WalkLimits.Default.ReferencesPerPage, $"Expected <= {WalkLimits.Default.ReferencesPerPage}, got {count}");
+            Assert.True(count > 0);
+        });
+        Assert.True(graph.References.Count <= paths.Length * WalkLimits.Default.ReferencesPerPage + 100);
+        Assert.Contains(graph.Dependencies, dependency => dependency.Key == DependencyKey.SharePoint("_layouts/15/images/logo.png"));
+    }
+
+    /// <summary>
+    /// A page under 4 MiB whose references stay below the count limit but carry oversized attribute values hits the
+    /// per-page reference-text budget, stops scanning, and is TooLarge.
+    /// </summary>
+    [Fact]
+    public async Task Page_with_oversized_reference_values_is_too_large()
+    {
+        const string page = SitePath + "/SitePages/long-urls.aspx";
+        const string logo = SitePath + "/SiteAssets/logo.png";
+        string longTag = "<img src=\"" + logo + "?pad=" + new string('a', 10 * 1024) + "\" />\n";
+        string markup = string.Concat(Enumerable.Repeat(longTag, 100)); // ~1 MB < 4 MiB, 100 refs < 5000, > 512 KiB ref text
+        PageDependencyFixture site = new();
+        site.Page(page, markup).Facts(logo);
+        DependencyWalk walk = new(site.Source);
+
+        DependencyGraph graph = await walk.RunAsync(new[] { Url(page) }, CancellationToken.None);
+
+        Assert.Equal(ReadState.TooLarge, Assert.Single(graph.Pages).ReadState);
+        Assert.Equal(ReadState.TooLarge, graph.File(page).ReadState);
+        Assert.False(walk.HoldsText());
+        int retainedChars = graph.References
+            .Where(reference => reference.FromKey == Key(page))
+            .Sum(reference => reference.ReferenceAsWritten.Length);
+        Assert.True(retainedChars <= WalkLimits.Default.ReferenceCharsPerPage);
+        Assert.True(graph.References.Count(reference => reference.FromKey == Key(page)) < 100);
+    }
+
+    /// <summary>
+    /// Nested HTML content inside a listed page (such as a WikiField) shares the page's reference budget, keeps the
+    /// references admitted within budget, and marks both the HTML content and the listed page TooLarge when exceeded.
+    /// </summary>
+    [Fact]
+    public async Task Page_whose_wiki_field_exceeds_reference_limit_is_too_large()
+    {
+        const string page = SitePath + "/SitePages/wiki-repeat.aspx";
+        string wikiHtml = string.Concat(Enumerable.Repeat("<img src=\"/_layouts/15/images/logo.png\" />", 200));
+        PageDependencyFixture site = new();
+        site.Page(page, "<p>Plain</p>", Fields(("WikiField", wikiHtml)));
+
+        DependencyGraph graph = await site.WalkAsync(new WalkLimits(DependenciesPerPage: 2000, ReferencesPerPage: 25), page);
+
+        Assert.Equal(ReadState.TooLarge, Assert.Single(graph.Pages).ReadState);
+        Assert.Equal(ReadState.TooLarge, graph.Get(Key(page).Child("html", "WikiField")).ReadState);
+        Assert.True(graph.References.Count <= 25);
+        int logoRefs = graph.To(DependencyKey.SharePoint("_layouts/15/images/logo.png")).Count;
+        Assert.True(logoRefs >= 15 && logoRefs <= 25, $"Expected admitted nested image references in graph, got {logoRefs}");
+    }
+
+    /// <summary>
+    /// A wide page that registers many text-bearing user controls, each holding thousands of repeated references,
+    /// defers reading sibling controls until dequeue so retained FoundReferences stay bounded to the per-page budget
+    /// instead of scanning every sibling up front.
+    /// </summary>
+    [Fact]
+    public async Task Wide_page_with_many_sibling_controls_bounds_retained_references()
+    {
+        const string page = SitePath + "/SitePages/wide-controls.aspx";
+        const int controlCount = 200;
+        const int refsPerControl = 5_000;
+        string controlMarkup = "<%@ Control Language=\"C#\" %>\n" +
+                               string.Concat(Enumerable.Repeat("<img src=\"/_layouts/15/images/logo.png\" />", refsPerControl));
+        string pageMarkup = string.Join("\n", Enumerable.Range(1, controlCount)
+            .Select(i => $"<%@ Register TagPrefix=\"C\" TagName=\"U{i}\" Src=\"~site/SiteAssets/controls/u{i}.ascx\" %>"));
+
+        PageDependencyFixture site = new();
+        site.Page(page, pageMarkup);
+        for (int i = 1; i <= controlCount; i++)
+            site.Text($"{SitePath}/SiteAssets/controls/u{i}.ascx", controlMarkup);
+
+        WatchedSource watched = new(site.Source);
+        DependencyWalk walk = new(watched);
+        watched.Walk = walk;
+
+        DependencyGraph graph = await walk.RunAsync(new[] { Url(page) }, CancellationToken.None);
+
+        Assert.Equal(ReadState.TooLarge, Assert.Single(graph.Pages).ReadState);
+        Assert.False(walk.HoldsText());
+        Assert.Equal(0, watched.ReadsWhileHoldingText);
+        Assert.True(graph.References.Count <= WalkLimits.Default.ReferencesPerPage);
+        int retained = walk.HeldReferences().Count();
+        Assert.True(
+            retained <= WalkLimits.Default.ReferencesPerPage * 2,
+            $"Expected bounded retained FoundReferences (<= {WalkLimits.Default.ReferencesPerPage * 2}), got {retained}");
+        // Only the listed page, its web/list, and at most 1-2 controls should have been read before hitting the 5,000 ref budget.
+        Assert.True(watched.Reads < 10, $"Expected deferred sibling reads (< 10 total reads), got {watched.Reads}");
+    }
+
+    /// <summary>
+    /// Unresolvable candidates (both empty list GUIDs discarded during scanning and candidates that resolve to null
+    /// during traversal, such as relative paths without a scope) cannot bypass the per-page memory budget across wide
+    /// sibling controls.
+    /// </summary>
+    [Fact]
+    public async Task Wide_page_with_unresolvable_candidates_bounds_retained_references()
+    {
+        const string page = SitePath + "/SitePages/unresolvable-wide.aspx";
+        const int controlCount = 200;
+        string emptyGuidControl = "<%@ Control Language=\"C#\" %>\n" +
+            string.Concat(Enumerable.Repeat("<WebPartPages:XsltListViewWebPart ListId=\"{00000000-0000-0000-0000-000000000000}\" runat=\"server\" />", 5_000));
+        string pageMarkup = string.Join("\n", Enumerable.Range(1, controlCount)
+            .Select(i => $"<%@ Register TagPrefix=\"C\" TagName=\"G{i}\" Src=\"~site/SiteAssets/controls/g{i}.ascx\" %>"));
+
+        PageDependencyFixture site = new();
+        site.Page(page, pageMarkup);
+        for (int i = 1; i <= controlCount; i++)
+            site.Text($"{SitePath}/SiteAssets/controls/g{i}.ascx", emptyGuidControl);
+
+        DependencyWalk walk = new(site.Source);
+        DependencyGraph graph = await walk.RunAsync(new[] { Url(page) }, CancellationToken.None);
+
+        // Empty list GUIDs are discarded at scan time so retained FoundReferences stay small (just the page + structure).
+        Assert.True(walk.HeldReferences().Count() < controlCount * 2);
+        Assert.DoesNotContain(graph.Dependencies, dependency => dependency.Type == DependencyTypes.ListOrLibrary && dependency.Name.Contains("00000000"));
+
+        // Separately verify candidates that DO survive scan (e.g. ~masterurl/default.master when Scope.MasterUrl is null)
+        // still consume traversal budget before LocateAsync so wide sibling controls stop early.
+        const string nullMasterPage = SitePath + "/SitePages/null-master-wide.aspx";
+        string nullMasterControl = "<%@ Control Language=\"C#\" %>\n" +
+            string.Concat(Enumerable.Repeat("<img src=\"~masterurl/default.master\" />", 5_000));
+        PageScope noMasterScope = Scope with { MasterUrl = null, CustomMasterUrl = null };
+        PageDependencyFixture nullMasterSite = new();
+        nullMasterSite.Source.Answer(Key(nullMasterPage), ReadAs.Page, DependencyContents.Page(
+            new PageRead(noMasterScope, "WikiPage", "Site Pages", pageMarkup, Fields(), Array.Empty<WebPartRead>())));
+        for (int i = 1; i <= controlCount; i++)
+            nullMasterSite.Text($"{SitePath}/SiteAssets/controls/g{i}.ascx", nullMasterControl);
+
+        WatchedSource watched = new(nullMasterSite.Source);
+        DependencyWalk nullMasterWalk = new(watched);
+        watched.Walk = nullMasterWalk;
+        DependencyGraph nullMasterGraph = await nullMasterWalk.RunAsync(new[] { Url(nullMasterPage) }, CancellationToken.None);
+
+        Assert.Equal(ReadState.TooLarge, Assert.Single(nullMasterGraph.Pages).ReadState);
+        Assert.True(nullMasterWalk.HeldReferences().Count() <= WalkLimits.Default.ReferencesPerPage * 2);
+        Assert.True(watched.Reads < 10, $"Expected deferred reads to stop early on null-resolving candidates, got {watched.Reads}");
+    }
+
+    /// <summary>
+    /// When a facts-only file read on one page is upgraded to a text read by another page whose walk stops at the
+    /// reference budget before dequeuing that file, the unresolved upgrade does not publish Complete for the stronger
+    /// requested read.
+    /// </summary>
+    [Fact]
+    public async Task Deferred_file_upgrade_stopped_by_budget_does_not_publish_complete()
+    {
+        const string pageA = SitePath + "/SitePages/facts-page.aspx";
+        const string pageB = SitePath + "/SitePages/upgrade-page.aspx";
+        const string file1 = SitePath + "/SiteAssets/heavy.html";
+        const string file2 = SitePath + "/SiteAssets/deferred.html";
+        const string logo = SitePath + "/SiteAssets/logo.png";
+
+        PageDependencyFixture site = new();
+        // Page A frames both files (ReadAs.FileFacts -> Complete).
+        site.Page(pageA, $"<iframe src=\"{file1}\"></iframe><iframe src=\"{file2}\"></iframe>")
+            // Page B links both via Content Editor (ReadAs.FileText upgrade).
+            .Page(pageB, "", pageType: "WebPartPage", webParts:
+            [
+                WebPart(new Guid("bbbbbbbb-0000-4000-8000-000000000001"), "ContentEditorWebPart", "CE1", ("ContentLink", file1)),
+                WebPart(new Guid("bbbbbbbb-0000-4000-8000-000000000002"), "ContentEditorWebPart", "CE2", ("ContentLink", file2))
+            ])
+            .Facts(file1)
+            .Facts(file2)
+            .Text(file1, string.Concat(Enumerable.Repeat($"<img src=\"{logo}\" />", 50)))
+            .Text(file2, $"<img src=\"{logo}\" />")
+            .Facts(logo);
+
+        // Tight per-page reference limit so Page B stops while walking file1 before dequeuing file2.
+        DependencyGraph graph = await site.WalkAsync(new WalkLimits(DependenciesPerPage: 2000, ReferencesPerPage: 25), pageA, pageB);
+
+        Assert.Equal(ReadState.TooLarge, graph.Pages.Single(p => p.PageKey == Key(pageB)).ReadState);
+        Assert.NotEqual(ReadState.Complete, graph.File(file2).ReadState);
+        Assert.Equal(ReadState.NotRequested, graph.File(file2).ReadState);
+    }
+
+    /// <summary>
+    /// A page referencing many columns that each carry thousands of pipe-separated JSLink values defers column JSLink
+    /// expansion until dequeue so retained FoundReferences stay bounded to the per-page budget.
+    /// </summary>
+    [Fact]
+    public async Task Wide_page_with_many_jslink_columns_bounds_retained_references()
+    {
+        const string page = SitePath + "/SitePages/wide-columns.aspx";
+        const int columnCount = 200;
+        string heavyJsLink = string.Join("|", Enumerable.Repeat("~site/SiteAssets/a.js", 5_000));
+        ColumnEntry[] columns = Enumerable.Range(1, columnCount)
+            .Select(i => new ColumnEntry($"Col{i}", new Guid($"cccccccc-0000-4000-8000-{i:000000000000}"), $"Col {i}", "Text")
+            {
+                JSLink = heavyJsLink
+            })
+            .ToArray();
+        string pageMarkup = string.Join("\n", Enumerable.Range(1, columnCount)
+            .Select(i => $"<SharePoint:FormField FieldName=\"Col{i}\" runat=\"server\" />"));
+
+        PageDependencyFixture site = new();
+        site.Source.Answer(LibraryKey, ReadAs.ListSchema, DependencyContents.ListSchema(
+            new ListSchemaRead(Url(SitePath), "/", "Site Pages", SitePath + "/SitePages", "DocumentLibrary", columns, [], [], [])));
+        site.Page(page, pageMarkup)
+            .Facts(SitePath + "/SiteAssets/a.js");
+
+        DependencyWalk walk = new(site.Source);
+        DependencyGraph graph = await walk.RunAsync(new[] { Url(page) }, CancellationToken.None);
+
+        Assert.Equal(ReadState.TooLarge, Assert.Single(graph.Pages).ReadState);
+        Assert.False(walk.HoldsText());
+        Assert.True(graph.References.Count <= WalkLimits.Default.ReferencesPerPage);
+        int retained = walk.HeldReferences().Count();
+        Assert.True(
+            retained <= WalkLimits.Default.ReferencesPerPage * 2,
+            $"Expected bounded retained FoundReferences (<= {WalkLimits.Default.ReferencesPerPage * 2}), got {retained}");
+    }
+
+    /// <summary>
+    /// A page referencing many distinct lists whose views carry thousands of JSLink values bounds total retained
+    /// nested references across all lists instead of reading every list before traversing views.
+    /// </summary>
+    [Fact]
+    public async Task Wide_page_with_many_lists_with_jslink_views_bounds_retained_references()
+    {
+        const string page = SitePath + "/SitePages/wide-lists.aspx";
+        const int listCount = 200;
+        string heavyViewJsLink = string.Join("|", Enumerable.Repeat("~site/SiteAssets/a.js", 4_999));
+        string mediumViewJsLink = string.Join("|", Enumerable.Repeat("~site/SiteAssets/a.js", 50));
+
+        // Case 1: 200 lists x 1 view x 4,999 JSLinks
+        PageDependencyFixture heavySite = new();
+        WebPartRead[] heavyParts = Enumerable.Range(1, listCount).Select(i =>
+        {
+            Guid listId = new($"dddddddd-0000-4000-8000-{i:000000000000}");
+            heavySite.Source.Answer(DependencyKey.List(Scope.SiteId, Scope.WebId, listId), ReadAs.ListSchema, DependencyContents.ListSchema(
+                new ListSchemaRead(Url(SitePath), "/", $"List {i}", $"{SitePath}/Lists/L{i}", "GenericList", [], [],
+                    [new ListViewRead(new Guid($"eeeeeeee-0000-4000-8000-{i:000000000000}"), "All Items", Fields(("JSLink", heavyViewJsLink)))], [])));
+            return WebPart(new Guid($"ffffffff-0000-4000-8000-{i:000000000000}"), "XsltListViewWebPart", $"LV{i}", ("ListId", listId.ToString("D")));
+        }).ToArray();
+        heavySite.Page(page, "", pageType: "WebPartPage", webParts: heavyParts)
+            .Facts(SitePath + "/SiteAssets/a.js");
+
+        WatchedSource watchedHeavy = new(heavySite.Source);
+        DependencyWalk heavyWalk = new(watchedHeavy);
+        watchedHeavy.Walk = heavyWalk;
+        DependencyGraph heavyGraph = await heavyWalk.RunAsync(new[] { Url(page) }, CancellationToken.None);
+
+        Assert.Equal(ReadState.TooLarge, Assert.Single(heavyGraph.Pages).ReadState);
+        Assert.False(heavyWalk.HoldsText());
+        Assert.Equal(0, watchedHeavy.ReadsWhileHoldingText);
+        Assert.True(heavyWalk.HeldReferences().Count() <= WalkLimits.Default.ReferencesPerPage * 2);
+        Assert.True(watchedHeavy.Reads < 10, $"Expected early stop after first heavy list, got {watchedHeavy.Reads} reads");
+
+        // Case 2: 200 lists x 8 views x 50 JSLinks (408 nested refs per list -> stops well before reading all 200 lists)
+        PageDependencyFixture mediumSite = new();
+        WebPartRead[] mediumParts = Enumerable.Range(1, listCount).Select(i =>
+        {
+            Guid listId = new($"11111111-2222-4000-8000-{i:000000000000}");
+            ListViewRead[] views = Enumerable.Range(1, 8)
+                .Select(v => new ListViewRead(new Guid($"22222222-{v:0000}-4000-8000-{i:000000000000}"), $"View {v}", Fields(("JSLink", mediumViewJsLink))))
+                .ToArray();
+            mediumSite.Source.Answer(DependencyKey.List(Scope.SiteId, Scope.WebId, listId), ReadAs.ListSchema, DependencyContents.ListSchema(
+                new ListSchemaRead(Url(SitePath), "/", $"MList {i}", $"{SitePath}/Lists/M{i}", "GenericList", [], [], views, [])));
+            return WebPart(new Guid($"33333333-2222-4000-8000-{i:000000000000}"), "XsltListViewWebPart", $"MLV{i}", ("ListId", listId.ToString("D")));
+        }).ToArray();
+        mediumSite.Page(page, "", pageType: "WebPartPage", webParts: mediumParts)
+            .Facts(SitePath + "/SiteAssets/a.js");
+
+        WatchedSource watchedMedium = new(mediumSite.Source);
+        DependencyWalk mediumWalk = new(watchedMedium);
+        watchedMedium.Walk = mediumWalk;
+        DependencyGraph mediumGraph = await mediumWalk.RunAsync(new[] { Url(page) }, CancellationToken.None);
+
+        Assert.Equal(ReadState.TooLarge, Assert.Single(mediumGraph.Pages).ReadState);
+        Assert.False(mediumWalk.HoldsText());
+        Assert.True(mediumWalk.HeldReferences().Count() <= WalkLimits.Default.ReferencesPerPage * 2);
+        Assert.True(watchedMedium.Reads < 25, $"Expected early stop well before reading 200 lists, got {watchedMedium.Reads} reads");
+    }
+
     // One site with every page of these tests.
     private static PageDependencyFixture Everything()
     {

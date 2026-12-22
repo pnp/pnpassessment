@@ -297,11 +297,35 @@ namespace PnP.Scanning.Core.Tests.Storage
                     .And.Contain("Encoding=65001");
                 source.Should().MatchRegex(@"QuoteStyle\s*=\s*QuoteStyle\.Csv");
 
-                var expected = file == DependencyTables.DependenciesFile ? columns.Append("WhereItLives") : columns;
+                var expected = file == DependencyTables.DependenciesFile
+                    ? columns.Concat(new[] { "WhereItLives", "TreeItem", "DependencyUrl" })
+                    : file == DependencyTables.PageDependenciesFile
+                        ? columns.Append("AppliesThroughOrder")
+                        : file == DependencyTables.PagesFile
+                            ? columns.Append("PageDisplay")
+                            : columns;
                 table.GetProperty("columns").EnumerateArray()
                     .Select(column => column.GetProperty("sourceColumn").GetString())
                     .Should()
                     .Equal(expected);
+                if (file == DependencyTables.DependenciesFile)
+                {
+                    var depCols = table.GetProperty("columns").EnumerateArray().ToArray();
+                    depCols.Single(column => column.GetProperty("name").GetString() == "TreeItem")
+                        .GetProperty("isHidden").GetBoolean().Should().BeTrue();
+                    depCols.Single(column => column.GetProperty("name").GetString() == "DependencyUrl")
+                        .GetProperty("dataCategory").GetString().Should().Be("WebUrl");
+                    var depQuery = string.Join("\n", GetQueryLines(table));
+                    depQuery.Should().Contain("Text.Upper([_BaseLabel])").And.Contain("Uri.EscapeDataString");
+                }
+                if (file == DependencyTables.PageDependenciesFile)
+                {
+                    var pdCols = table.GetProperty("columns").EnumerateArray().ToArray();
+                    pdCols.Single(column => column.GetProperty("name").GetString() == "AppliesThrough")
+                        .GetProperty("sortByColumn").GetString().Should().Be("AppliesThroughOrder");
+                    pdCols.Single(column => column.GetProperty("name").GetString() == "AppliesThroughOrder")
+                        .GetProperty("isHidden").GetBoolean().Should().BeTrue();
+                }
             }
         }
 
@@ -388,13 +412,24 @@ namespace PnP.Scanning.Core.Tests.Storage
         /// show 2. The measures of the cards are 0 rather than blank when nothing is counted.
         /// </summary>
         [Theory]
-        [InlineData("classicdependencypages", "Listed pages", "COUNTROWS ( classicdependencypages ) + 0")]
-        [InlineData("classicdependencies", "Dependencies", "COUNTROWS ( classicdependencies ) + 0")]
-        [InlineData("classicdependencies", "Shared dependencies", "COUNTROWS ( FILTER ( classicdependencies, [Used by] >= 2 ) ) + 0")]
-        [InlineData("classicdependencies", "Not read", "COUNTROWS ( FILTER ( classicdependencies, classicdependencies[ReadState] <> \"Complete\" ) ) + 0")]
-        [InlineData("classicpagedependencies", "Used by", "IF ( COUNTROWS ( classicdependencies ) > 0, CALCULATE ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ), REMOVEFILTERS ( classicdependencypages ) ) + 0 )")]
-        [InlineData("classicdependencyreferences", "References", "IF ( COUNTROWS ( classicdependencyreferences ) > 0, COUNTROWS ( classicdependencyreferences ) )")]
-        public void ClassicTemplate_PageDependencies_Measures(string tableName, string measureName, string expression)
+        [InlineData("classicdependencypages", "Listed pages", "COUNTROWS ( classicdependencypages ) + 0", "0")]
+        [InlineData("classicdependencypages", "Selected page type", "COALESCE ( SELECTEDVALUE ( classicdependencypages[PageType] ), \"–\" )", null)]
+        [InlineData("classicdependencypages", "Selected page read state", "COALESCE ( SELECTEDVALUE ( classicdependencypages[ReadState] ), \"–\" )", null)]
+        [InlineData("classicdependencies", "Dependencies", "COUNTROWS ( classicdependencies ) + 0", "0")]
+        [InlineData("classicdependencies", "Shared dependencies", "COUNTROWS ( FILTER ( classicdependencies, [Used by] >= 2 ) ) + 0", "0")]
+        [InlineData("classicdependencies", "Not read", "COUNTROWS ( FILTER ( classicdependencies, classicdependencies[ReadState] <> \"Complete\" ) ) + 0", "0")]
+        [InlineData("classicpagedependencies", "Used by", "IF ( COUNTROWS ( classicdependencies ) > 0, CALCULATE ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ), REMOVEFILTERS ( classicdependencypages ), REMOVEFILTERS ( classicpagedependencies[AppliesThrough], classicpagedependencies[AppliesThroughOrder] ) ) + 0 )", "0")]
+        [InlineData("classicpagedependencies", "Pages using", "DISTINCTCOUNT ( classicpagedependencies[PageKey] ) + 0", "0")]
+        [InlineData("classicpagedependencies", "Page items", "IF ( COUNTROWS ( classicpagedependencies ) > 0, DISTINCTCOUNT ( classicpagedependencies[DependencyKey] ) )", "0")]
+        [InlineData("classicpagedependencies", "Item type", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[DependencyType] ) ) )", null)]
+        [InlineData("classicpagedependencies", "Item origin", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[Origin] ) ) )", null)]
+        [InlineData("classicpagedependencies", "Item customized", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[CustomizedPageStatus] ) ) )", null)]
+        [InlineData("classicpagedependencies", "Item read state", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[ReadState] ) ) )", null)]
+        [InlineData("classicpagedependencies", "Item used by", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), [Used by] ) )", "0")]
+        [InlineData("classicpagedependencies", "Item ID", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[DependencyKey] ) ) )", null)]
+        [InlineData("classicdependencyreferences", "References", "IF ( COUNTROWS ( classicdependencyreferences ) > 0, COUNTROWS ( classicdependencyreferences ) )", "0")]
+        [InlineData("classicdependencyreferences", "Total references", "COUNTROWS ( classicdependencyreferences ) + 0", "0")]
+        public void ClassicTemplate_PageDependencies_Measures(string tableName, string measureName, string expression, string expectedFormat)
         {
             using var document = ReadEmbeddedClassicTemplate();
             var measure = GetClassicTable(document, tableName)
@@ -403,7 +438,10 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .Single(value => value.GetProperty("name").GetString() == measureName);
 
             measure.GetProperty("expression").GetString().Should().Be(expression);
-            measure.GetProperty("formatString").GetString().Should().Be("0");
+            if (expectedFormat != null)
+            {
+                measure.GetProperty("formatString").GetString().Should().Be(expectedFormat);
+            }
         }
 
         /// <summary>The groups are listed in their order, not by name.</summary>
@@ -430,43 +468,52 @@ namespace PnP.Scanning.Core.Tests.Storage
             using var layout = ReadEmbeddedClassicLayout();
             var sections = layout.RootElement.GetProperty("sections").EnumerateArray().ToArray();
             var aspx = sections.Single(section => section.GetProperty("displayName").GetString() == "ASPX");
-            var tab = sections.Single(section => section.GetProperty("displayName").GetString() == PageDependenciesTab);
-            tab.GetProperty("ordinal").GetInt32().Should().Be(aspx.GetProperty("ordinal").GetInt32() + 1);
+            var tab1 = sections.Single(section => section.GetProperty("displayName").GetString() == PageDependenciesTab);
+            var tab2 = sections.Single(section => section.GetProperty("displayName").GetString() == DependencyDetailsTab);
+            tab1.GetProperty("ordinal").GetInt32().Should().Be(aspx.GetProperty("ordinal").GetInt32() + 1);
+            tab2.GetProperty("ordinal").GetInt32().Should().Be(aspx.GetProperty("ordinal").GetInt32() + 2);
             sections.Select(section => section.GetProperty("ordinal").GetInt32())
                 .Should()
                 .OnlyHaveUniqueItems();
 
-            var visuals = ReadEmbeddedClassicTabVisuals(PageDependenciesTab, out _);
-            visuals.Select(visual => visual.GetProperty("visualType").GetString())
+            // Tab 1: Page dependencies (preview) — single-page SPOM composition tree
+            var visuals1 = ReadEmbeddedClassicTabVisuals(PageDependenciesTab, out _);
+            visuals1.Select(visual => visual.GetProperty("visualType").GetString())
                 .GroupBy(type => type)
                 .ToDictionary(group => group.Key, group => group.Count())
                 .Should()
-                .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 4, ["slicer"] = 5, ["tableEx"] = 3 });
+                .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 5, ["slicer"] = 4, ["pivotTable"] = 1 });
 
-            var text = VisualsOfType(visuals, "textbox").Single().GetRawText();
-            text.Should()
+            var text1 = VisualsOfType(visuals1, "textbox").Single().GetRawText();
+            text1.Should()
                 .Contain(PageDependenciesTab)
                 .And.Contain("Everything your listed pages are built from, and everything on the site that applies to them.");
 
-            VisualsOfType(visuals, "card").SelectMany(card => Projections(card, "Values"))
+            VisualsOfType(visuals1, "card").SelectMany(card => Projections(card, "Values"))
                 .Should()
                 .Equal(
-                    "classicdependencypages.Listed pages",
+                    "classicdependencypages.Selected page type",
+                    "classicdependencypages.Selected page read state",
                     "classicdependencies.Dependencies",
                     "classicdependencies.Shared dependencies",
                     "classicdependencies.Not read");
 
-            var slicers = VisualsOfType(visuals, "slicer");
-            slicers.Select(slicer => string.Join("|", Projections(slicer, "Values")))
+            var slicers1 = VisualsOfType(visuals1, "slicer");
+            slicers1.Select(slicer => string.Join("|", Projections(slicer, "Values")))
                 .Should()
                 .Equal(
-                    "classicdependencypages.PageUrl",
+                    "classicdependencypages.PageDisplay",
                     "classicdependencygroups.DependencyGroup",
                     "classicdependencies.Origin",
-                    "classicdependencies.ReadState",
-                    "classicdependencies.SiteUrl|classicdependencies.WebUrl|classicdependencies.Location|" +
-                    "classicdependencies.Item|classicdependencies.Part");
-            var comesFrom = slicers[2].GetProperty("objects");
+                    "classicdependencies.ReadState");
+            var pageSel = slicers1[0].GetProperty("objects").GetProperty("selection")[0].GetProperty("properties");
+            Literal(pageSel.GetProperty("singleSelect")).Should().Be("true");
+            Literal(pageSel.GetProperty("strictSingleSelect")).Should().Be("true");
+            Literal(slicers1[0].GetProperty("objects").GetProperty("general")[0].GetProperty("properties").GetProperty("selfFilterEnabled"))
+                .Should()
+                .Be("true");
+
+            var comesFrom = slicers1[2].GetProperty("objects");
             Literal(comesFrom.GetProperty("data")[0].GetProperty("properties").GetProperty("isInvertedSelectionMode"))
                 .Should()
                 .Be("true");
@@ -481,9 +528,62 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .Should()
                 .Equal("'SharePoint'");
 
-            var tables = VisualsOfType(visuals, "tableEx");
-            tables.Select(Title).Should().Equal("'Dependencies'", "'Pages that use it'", "'How it is referenced'");
-            Projections(tables[0], "Values")
+            var matrix = VisualsOfType(visuals1, "pivotTable").Single();
+            Title(matrix).Should().Be("'Page composition'");
+            Projections(matrix, "Rows")
+                .Should()
+                .Equal(
+                    "classicpagedependencies.AppliesThrough",
+                    "classicdependencygroups.DependencyGroup",
+                    "classicdependencies.TreeItem");
+            Projections(matrix, "Values")
+                .Should()
+                .Equal(
+                    "classicpagedependencies.Page items",
+                    "classicpagedependencies.Item type",
+                    "classicpagedependencies.Item origin",
+                    "classicpagedependencies.Item customized",
+                    "classicpagedependencies.Item read state",
+                    "classicpagedependencies.Item used by",
+                    "classicpagedependencies.Item ID");
+            var rowHeaders = matrix.GetProperty("objects").GetProperty("rowHeaders")[0].GetProperty("properties");
+            Literal(rowHeaders.GetProperty("stepped")).Should().Be("true");
+            Literal(rowHeaders.GetProperty("steppedLayoutIcons")).Should().Be("true");
+
+            // Tab 2: Dependency details (preview) — single-ingredient lookup, URL, pages using it, references
+            var visuals2 = ReadEmbeddedClassicTabVisuals(DependencyDetailsTab, out _);
+            visuals2.Select(visual => visual.GetProperty("visualType").GetString())
+                .GroupBy(type => type)
+                .ToDictionary(group => group.Key, group => group.Count())
+                .Should()
+                .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 4, ["slicer"] = 4, ["tableEx"] = 3 });
+
+            VisualsOfType(visuals2, "card").SelectMany(card => Projections(card, "Values"))
+                .Should()
+                .Equal(
+                    "classicdependencypages.Listed pages",
+                    "classicdependencies.Dependencies",
+                    "classicpagedependencies.Pages using",
+                    "classicdependencyreferences.Total references");
+
+            var slicers2 = VisualsOfType(visuals2, "slicer");
+            slicers2.Select(slicer => string.Join("|", Projections(slicer, "Values")))
+                .Should()
+                .Equal(
+                    "classicdependencies.DependencyKey",
+                    "classicdependencies.DisplayName",
+                    "classicdependencygroups.DependencyGroup",
+                    "classicdependencies.Origin");
+            Literal(slicers2[0].GetProperty("objects").GetProperty("general")[0].GetProperty("properties").GetProperty("selfFilterEnabled"))
+                .Should()
+                .Be("true");
+            Literal(slicers2[1].GetProperty("objects").GetProperty("general")[0].GetProperty("properties").GetProperty("selfFilterEnabled"))
+                .Should()
+                .Be("true");
+
+            var tables2 = VisualsOfType(visuals2, "tableEx");
+            tables2.Select(Title).Should().Equal("'Dependency details'", "'Pages that use it'", "'How it is referenced'");
+            Projections(tables2[0], "Values")
                 .Should()
                 .Equal(
                     "classicdependencies.DisplayName",
@@ -493,20 +593,23 @@ namespace PnP.Scanning.Core.Tests.Storage
                     "classicdependencies.Origin",
                     "classicdependencies.CustomizedPageStatus",
                     "classicdependencies.ReadState",
+                    "classicdependencies.DependencyUrl",
                     "classicdependencies.WhereItLives",
+                    "classicdependencies.DependencyKey",
                     "classicpagedependencies.Used by");
-            var order = tables[0].GetProperty("prototypeQuery").GetProperty("OrderBy")[0];
+            var order = tables2[0].GetProperty("prototypeQuery").GetProperty("OrderBy")[0];
             order.GetProperty("Direction").GetInt32().Should().Be(2);
             order.GetProperty("Expression").GetProperty("Measure").GetProperty("Property").GetString()
                 .Should()
                 .Be("Used by");
-            Projections(tables[1], "Values")
+            Projections(tables2[1], "Values")
                 .Should()
                 .Equal(
-                    "classicdependencypages.PageUrl",
+                    "classicdependencypages.PageDisplay",
+                    "classicdependencypages.PageType",
                     "classicpagedependencies.AppliesThrough",
                     "classicpagedependencies.Depth");
-            Projections(tables[2], "Values")
+            Projections(tables2[2], "Values")
                 .Should()
                 .Equal(
                     "classicdependencyreferences.FromName",
@@ -518,18 +621,18 @@ namespace PnP.Scanning.Core.Tests.Storage
         }
 
         /// <summary>
-        /// A measure in a table of the tab is blank for a row the slicers leave out. A table lists a row while one of its
-        /// measures has a value: a measure with a value for every row would list every dependency of the run with one
-        /// page selected. So the measure first tests that the rows of the table are there.
+        /// Every measure in a table or matrix on both Page dependencies tabs is blank for rows the slicers leave out.
         /// </summary>
         [Fact]
         public void ClassicTemplate_Layout_PageDependenciesTableMeasuresAreBlankForRowsTheSlicersLeaveOut()
         {
             using var document = ReadEmbeddedClassicTemplate();
+            var tab1Visuals = ReadEmbeddedClassicTabVisuals(PageDependenciesTab, out _);
+            var tab2Visuals = ReadEmbeddedClassicTabVisuals(DependencyDetailsTab, out _);
             var measures = new List<string>();
-            foreach (var table in VisualsOfType(ReadEmbeddedClassicTabVisuals(PageDependenciesTab, out _), "tableEx"))
+            foreach (var visual in VisualsOfType(tab1Visuals, "pivotTable").Concat(VisualsOfType(tab2Visuals, "tableEx")))
             {
-                var query = table.GetProperty("prototypeQuery");
+                var query = visual.GetProperty("prototypeQuery");
                 var selected = query.GetProperty("Select").EnumerateArray().ToArray();
                 var rowTables = selected.Where(select => select.TryGetProperty("Column", out _))
                     .Select(select => SourceEntity(query, select.GetProperty("Column")))
@@ -546,24 +649,26 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .GetProperty("expression")
                         .GetString();
 
-                    rowTables.Should().ContainSingle();
-                    expression.Should()
-                        .StartWith("IF ( COUNTROWS ( " + rowTables[0] + " ) > 0, ")
-                        .And.EndWith(" )");
+                    rowTables.Should().Contain(table =>
+                        expression.StartsWith("IF ( COUNTROWS ( " + table + " ) > 0, ", StringComparison.Ordinal) &&
+                        expression.EndsWith(" )", StringComparison.Ordinal));
                     measures.Add(name);
                 }
             }
 
-            measures.Should().Equal("Used by", "References");
+            measures.Should().Equal(
+                "Page items", "Item type", "Item origin", "Item customized", "Item read state", "Item used by", "Item ID",
+                "Used by", "References");
         }
 
-        /// <summary>The tab states facts only: no title, label or text on it gives a verdict.</summary>
+        /// <summary>Both tabs state facts only: no title, label or text on them gives a verdict.</summary>
         [Fact]
         public void ClassicTemplate_Layout_PageDependenciesTabStatesFactsOnly()
         {
-            ReadEmbeddedClassicTabVisuals(PageDependenciesTab, out var configs);
+            ReadEmbeddedClassicTabVisuals(PageDependenciesTab, out var configs1);
+            ReadEmbeddedClassicTabVisuals(DependencyDetailsTab, out var configs2);
 
-            configs.Should()
+            (configs1 + "\n" + configs2).Should()
                 .NotMatchRegex(@"(?i)\b(blocked|unsupported|supported|risky|risk|deprecated|ready|verdict|finding)\b");
         }
 
@@ -777,6 +882,7 @@ namespace PnP.Scanning.Core.Tests.Storage
         }
 
         private const string PageDependenciesTab = "Page dependencies (preview)";
+        private const string DependencyDetailsTab = "Dependency details (preview)";
 
         private static JsonDocument ReadEmbeddedClassicLayout()
         {

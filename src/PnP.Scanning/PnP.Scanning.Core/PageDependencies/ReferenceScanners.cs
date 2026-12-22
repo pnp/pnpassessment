@@ -9,7 +9,7 @@ internal static class MarkupScanner
     /// <summary>Every reference the markup holds, in document order.</summary>
     internal static IEnumerable<FoundReference> Scan(string markup, ReferencePatterns patterns)
     {
-        foreach (MarkupTag tag in MarkupTagReader.Read(markup))
+        foreach (MarkupTag tag in MarkupTagReader.ReadAll(markup))
         {
             string foundIn = tag.IsDirective
                 ? FoundInValues.PageDirective
@@ -130,7 +130,22 @@ internal static class ReferenceValues
         }
     }
 
-    // Whether a value the pattern matched is a reference: the pattern accepts it and, for a path, it can name one.
-    private static bool Kept(DependencyTypeEntry type, ReferencePattern pattern, string value) =>
-        pattern.Accepts(value) && (type.Address != AddressForm.Path || PathLocator.NamesAPath(value, pattern.Decoded));
+    // Whether a value the pattern matched is a reference: the pattern accepts it and it is not conclusively empty or
+    // invalid (such as a data: URL or an empty list GUID).
+    private static bool Kept(DependencyTypeEntry type, ReferencePattern pattern, string value)
+    {
+        if (!pattern.Accepts(value))
+            return false;
+
+        return type.Address switch
+        {
+            AddressForm.Path => PathLocator.NamesAPath(value, pattern.Decoded),
+            AddressForm.ListReference =>
+                value.Trim().Trim('{', '}').Trim() is { Length: > 0 } trimmed &&
+                (!Guid.TryParse(trimmed, out Guid id) || id != Guid.Empty),
+            AddressForm.HandlerType or AddressForm.AssemblyName => value.Split(',')[0].Trim().Length > 0,
+            AddressForm.PageLibraryColumn or AddressForm.PageWebNavigation => !string.IsNullOrWhiteSpace(value),
+            _ => true
+        };
+    }
 }

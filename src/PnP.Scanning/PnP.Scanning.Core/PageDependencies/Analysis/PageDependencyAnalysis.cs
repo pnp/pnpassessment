@@ -101,24 +101,23 @@ internal sealed class PageDependencyAnalysis(DependencyRuleSet rules, string too
         CancellationToken cancellationToken)
     {
         Prepared run = prepared ?? throw new InvalidOperationException("The snapshot was not prepared.");
+        prepared = null;
         IReadOnlyList<DependencyFindingRow> findings = await DependencyRules.FindAsync(
             run.Info.AssessmentId,
             run.Graph,
             rules,
             new KeptSources(new SealedReadStore(snapshot)),
             cancellationToken);
-        DependencyTableSet tables = DependencyTables.From(
-            run.Info.AssessmentId,
-            run.Graph,
-            new DependencyRunFacts(
-                run.Info.SnapshotId,
-                run.Info.InputVersion,
-                RuleVersion,
-                toolVersion,
-                run.CollectedAtUtc,
-                rules.PackVersion),
-            findings);
-        await reports.PublishStreamingAsync(StreamAsync(DependencyReportRows.From(tables)), cancellationToken);
+        DependencyRunFacts facts = new(
+            run.Info.SnapshotId,
+            run.Info.InputVersion,
+            RuleVersion,
+            toolVersion,
+            run.CollectedAtUtc,
+            rules.PackVersion);
+        await reports.PublishStreamingAsync(
+            StreamAsync(DependencyReportRows.From(run.Info.AssessmentId, run.Graph, facts, findings)),
+            cancellationToken);
     }
 
     private static async IAsyncEnumerable<AnalysisReportRow> StreamAsync(IEnumerable<AnalysisReportRow> rows)

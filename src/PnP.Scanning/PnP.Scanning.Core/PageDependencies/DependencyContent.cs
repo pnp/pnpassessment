@@ -152,6 +152,12 @@ internal sealed record DependencyContent
     /// </summary>
     public IReadOnlyList<FoundReference>? Found { get; init; }
 
+    /// <summary>
+    /// True when scanning this read (or something held inside it) stopped early because it reached the per-page
+    /// reference count or reference text budget.
+    /// </summary>
+    internal bool ReferencesTruncated { get; init; }
+
     /// <summary>An answer that says only how far something was read.</summary>
     internal static DependencyContent Answer(ReadState state) => new() { State = state };
 
