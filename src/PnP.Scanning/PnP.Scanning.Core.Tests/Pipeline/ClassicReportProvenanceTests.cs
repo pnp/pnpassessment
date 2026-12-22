@@ -169,18 +169,113 @@ public sealed class ClassicReportProvenanceTests
             new("ClassicPageViewed", "//foreign.invalid/Post.aspx?ID=1", "ignored"),
             new("ClassicPageViewed", "/\\foreign.invalid/Post.aspx?ID=1", "ignored"),
             new("ClassicPageViewed", "javascript:Post.aspx?ID=1", "ignored"),
+            new("ClassicPageViewed", "http://contoso.invalid/Post.aspx?ID=1", "ignored-http"),
+            new("ClassicPageViewed", "https://contoso.invalid:8443/Post.aspx?ID=1", "ignored-port"),
+            new("ClassicPageViewed", "https://user@contoso.invalid/Post.aspx?ID=1", "ignored-userinfo"),
+            new("ClassicPageViewed", "/sites/a/SitePages/Relative.aspx", "relative-ok"),
         ];
         string body = JsonSerializer.Serialize(
             new { value = events },
             new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
         PnP.Scanning.Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats[] stats =
             PnP.Scanning.Core.ClassicPages.Analysis.Audit.ClassicPageAuditAnalysis.Parse(body);
-        Assert.Equal(3, stats.Length);
-        Assert.Equal(4, stats.Sum(stat => stat.Views));
+        Assert.Equal(4, stats.Length);
+        Assert.Equal(5, stats.Sum(stat => stat.Views));
+        Assert.Contains(stats, stat => stat.PageUrl == "/sites/a/SitePages/Relative.aspx" && stat.Views == 1);
+        Assert.DoesNotContain(stats, stat => stat.PageUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(stats, stat => stat.PageUrl.Contains(":8443", StringComparison.Ordinal));
+        Assert.DoesNotContain(stats, stat => stat.PageUrl.Contains("user@", StringComparison.Ordinal));
         Assert.Equal(
             2,
             Assert.Single(stats, stat => stat.PageUrl.EndsWith("?ID=1&Source=A", StringComparison.Ordinal)).Views);
         Assert.All(stats, stat => Assert.Single(stat.UserHashes));
+    }
+
+    /// <summary>
+    /// Verifies issue #197: malformed, non-HTTPS, non-default-port, userinfo, scheme-relative, or unattributable
+    /// server-relative audit locators (including pre-existing v1.17.1 audit report rows) are skipped and logged during
+    /// SQLite usage materialization instead of terminating the completed assessment with SnapshotIntegrityException.
+    /// </summary>
+    [Fact]
+    public async Task Malformed_or_unattributable_audit_locators_are_skipped_without_failing_materialization()
+    {
+        using StoreCase data = new("audit-malformed-locators");
+        ClassicContentFixture source = new()
+        {
+            AuditStatus = "succeeded",
+            AuditBody = JsonSerializer.Serialize(
+                new
+                {
+                    value = new[]
+                    {
+                        new AuditEvent("ClassicPageViewed", "https://contoso.sharepoint.com/sites/a/SitePages/Home.aspx", "ok-user"),
+                        new AuditEvent("ClassicPageViewed", "http://contoso.sharepoint.com/sites/a/SitePages/Legacy.aspx", "bad-http"),
+                        new AuditEvent("ClassicPageViewed", "https://contoso.sharepoint.com:8443/sites/a/SitePages/Port.aspx", "bad-port"),
+                        new AuditEvent("ClassicPageViewed", "https://user@contoso.sharepoint.com/sites/a/SitePages/UserInfo.aspx", "bad-userinfo"),
+                        new AuditEvent("ClassicPageViewed", "sites/a/SitePages/NoLeadingSlash.aspx", "bad-relative"),
+                    },
+                },
+                new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }),
+        };
+        (Guid assessment, _, _) = await RunAsync(data, source, true);
+
+        // Also verify pre-existing malformed ClassicCompatibilityAudit rows (as produced by v1.17.1 before the
+        // IsAspxLocator fix, or server-relative rows across a multi-authority tenant) materialize cleanly on re-run.
+        Guid analysisRunId;
+        using (ScanContext db = data.Store.CreateContext(assessment))
+        {
+            AnalysisRunRow run = await db.AnalysisRuns.SingleAsync();
+            analysisRunId = run.AnalysisRunId;
+            // Clear materialization cache properties so MaterializeClassicCompatibilityAsync runs fresh.
+            await db.Properties.Where(p => p.ScanId == assessment &&
+                                           (p.Name == "ClassicMaterializedRunId" || p.Name == "ClassicMaterializedReportDigest"))
+                .ExecuteDeleteAsync();
+            db.AnalysisReportRows.Add(new AnalysisReportRowEntry
+            {
+                AnalysisRunId = analysisRunId,
+                Kind = ClassicCompatibility.AuditKind,
+                RowKey = "audit:99999999",
+                Ordinal = 99999999,
+                PayloadJson = PnP.Scanning.Core.Pipeline.Contracts.Shared.VersionedJson.From(new[]
+                {
+                    new PnP.Scanning.Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(
+                        "http://contoso.sharepoint.com/sites/a/SitePages/Legacy.aspx", 3, 0, 0, ["u1"]),
+                    new PnP.Scanning.Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(
+                        "https://contoso.sharepoint.com:8443/sites/a/SitePages/Port.aspx", 2, 0, 0, ["u2"]),
+                    new PnP.Scanning.Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(
+                        "//evil.invalid/sites/a/SitePages/SchemeRel.aspx", 1, 0, 0, ["u3"]),
+                    new PnP.Scanning.Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(
+                        "not a valid uri at all", 1, 0, 0, ["u4"]),
+                    new PnP.Scanning.Core.ClassicPages.Analysis.Audit.ClassicAuditPageStats(
+                        "https://contoso.sharepoint.com/sites/a/SitePages/Valid2.aspx", 5, 0, 0, ["u5"]),
+                }).Json,
+            });
+            await db.SaveChangesAsync();
+            AnalysisReportRowEntry[] ordered = await db.AnalysisReportRows.AsNoTracking()
+                .Where(x => x.AnalysisRunId == analysisRunId)
+                .OrderBy(x => x.Kind)
+                .ThenBy(x => x.RowKey)
+                .ToArrayAsync();
+            run.ReportDigest = PnP.Scanning.Core.Pipeline.Contracts.Module.AnalysisReportDigest.Compute(
+                ordered.Select(r => new PnP.Scanning.Core.Pipeline.Contracts.Module.AnalysisReportRow(
+                    r.Kind,
+                    r.RowKey,
+                    r.Ordinal,
+                    new PnP.Scanning.Core.Pipeline.Contracts.Shared.VersionedJson(r.PayloadJson))).ToArray());
+            await db.SaveChangesAsync();
+        }
+
+        await data.Store.MaterializeClassicAsync(assessment, analysisRunId, CancellationToken.None);
+
+        using (ScanContext verifyDb = data.Store.CreateContext(assessment, readOnly: true))
+        {
+            ClassicPageAuditUsage[] rows = await verifyDb.ClassicPageAuditUsages.AsNoTracking().ToArrayAsync();
+            Assert.Contains(rows, row => row.PageUrl == "/sites/a/SitePages/Home.aspx" && row.AuditViewsCount == 1);
+            Assert.Contains(rows, row => row.PageUrl == "/sites/a/SitePages/Valid2.aspx" && row.AuditViewsCount == 5);
+            Assert.DoesNotContain(rows, row => row.PageUrl.Contains("Legacy.aspx", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(rows, row => row.PageUrl.Contains("Port.aspx", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(rows, row => row.PageUrl.Contains("SchemeRel.aspx", StringComparison.OrdinalIgnoreCase));
+        }
     }
 
     /// <summary>Resolves relative presentation addresses only under one declared HTTPS authority without changing query case or order.</summary>

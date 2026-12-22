@@ -415,7 +415,23 @@ internal sealed partial class PipelineStore
             DbParameter pUserKey = AddParam(insertUser, "$k");
             DbParameter pUserHash = AddParam(insertUser, "$u");
 
-            Lazy<string> uniqueAuthority = new(() => ResolveUniqueAuditAuthority(scope.SiteCollectionUrls));
+            Lazy<string?> uniqueAuthority = new(() => TryResolveUniqueAuditAuthority(scope.SiteCollectionUrls));
+            int skippedLocators = 0;
+            List<string> skippedSamples = new(3);
+
+            void RecordSkippedLocator(string? raw, string reason)
+            {
+                skippedLocators++;
+                if (skippedSamples.Count < 3)
+                {
+                    string display = string.IsNullOrWhiteSpace(raw)
+                        ? "(empty)"
+                        : raw.Length > 200
+                            ? raw[..200] + "..."
+                            : raw;
+                    skippedSamples.Add($"{display} ({reason})");
+                }
+            }
 
             await foreach (AnalysisReportRowEntry auditEntry in db.AnalysisReportRows.AsNoTracking()
                                .Where(x => x.AnalysisRunId == runId && x.Kind == ClassicCompatibility.AuditKind)
@@ -427,14 +443,25 @@ internal sealed partial class PipelineStore
                     new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
                 foreach (ClassicAuditPageStats stat in chunkStats)
                 {
-                    string locator = AuditCompatibilityLocator(stat.PageUrl, uniqueAuthority);
-                    string? ownerSite = ResolveOwnerSite(locator, siteLookup);
+                    if (!TryAuditCompatibilityLocator(stat.PageUrl, uniqueAuthority, out string? locator, out string? error))
+                    {
+                        RecordSkippedLocator(stat.PageUrl, error!);
+                        continue;
+                    }
+
+                    if (!TryAuditServerRelativeLocator(locator, out _))
+                    {
+                        RecordSkippedLocator(stat.PageUrl, "not a verified HTTPS locator");
+                        continue;
+                    }
+
+                    string? ownerSite = ResolveOwnerSite(locator!, siteLookup);
                     if (ownerSite == null) continue;
-                    string locatorKey = ClassicPageAuditAnalysis.LocatorKey(locator);
+                    string locatorKey = ClassicPageAuditAnalysis.LocatorKey(locator!);
 
                     pKey.Value = locatorKey;
                     pSite.Value = ownerSite;
-                    pDisp.Value = locator;
+                    pDisp.Value = locator!;
                     pViews.Value = stat.Views;
                     pCreates.Value = stat.Creates;
                     pEdits.Value = stat.Edits;
@@ -456,6 +483,7 @@ internal sealed partial class PipelineStore
             {
                 List<ClassicPageAuditUsage> batch = new(500);
                 string? lastKey = null;
+                int readCount = 0;
                 using (DbCommand readAgg = connection.CreateCommand())
                 {
                     readAgg.Transaction = tx;
@@ -480,16 +508,23 @@ internal sealed partial class PipelineStore
                     using DbDataReader reader = await readAgg.ExecuteReaderAsync(token);
                     while (await reader.ReadAsync(token))
                     {
+                        readCount++;
                         lastKey = reader.GetString(0);
                         string ownerSite = reader.GetString(1);
                         string displayLocator = reader.GetString(2);
+                        if (!TryAuditServerRelativeLocator(displayLocator, out string? pageRelativeUrl))
+                        {
+                            RecordSkippedLocator(displayLocator, "not a verified HTTPS locator");
+                            continue;
+                        }
+
                         sitesWithStats.Add(ownerSite);
                         batch.Add(new ClassicPageAuditUsage
                         {
                             ScanId = assessment,
                             SiteUrl = ownerSite,
                             WebUrl = "/",
-                            PageUrl = AuditServerRelativeLocator(displayLocator),
+                            PageUrl = pageRelativeUrl!,
                             AuditWindowStart = scope.AuditWindowStart,
                             AuditWindowEnd = scope.AuditWindowEnd,
                             QueryStatus = status,
@@ -502,11 +537,14 @@ internal sealed partial class PipelineStore
                     }
                 }
 
-                if (batch.Count == 0) break;
-                db.ClassicPageAuditUsages.AddRange(batch);
-                await db.SaveChangesAsync(token);
-                db.ChangeTracker.Clear();
-                if (batch.Count < 500) break;
+                if (batch.Count > 0)
+                {
+                    db.ClassicPageAuditUsages.AddRange(batch);
+                    await db.SaveChangesAsync(token);
+                    db.ChangeTracker.Clear();
+                }
+
+                if (readCount < 500 || lastKey == null) break;
                 afterKey = lastKey;
             }
 
@@ -515,12 +553,18 @@ internal sealed partial class PipelineStore
             {
                 if (!sitesWithStats.Contains(site) || status == "partial")
                 {
+                    if (!TryAuditServerRelativeLocator(site, out string? siteRelativeUrl))
+                    {
+                        RecordSkippedLocator(site, "site URL is not a verified HTTPS locator");
+                        continue;
+                    }
+
                     db.ClassicPageAuditUsages.Add(new ClassicPageAuditUsage
                     {
                         ScanId = assessment,
                         SiteUrl = site,
                         WebUrl = "/",
-                        PageUrl = AuditServerRelativeLocator(site),
+                        PageUrl = siteRelativeUrl!,
                         AuditWindowStart = scope.AuditWindowStart,
                         AuditWindowEnd = scope.AuditWindowEnd,
                         QueryStatus = status,
@@ -539,6 +583,15 @@ internal sealed partial class PipelineStore
             {
                 await db.SaveChangesAsync(token);
                 db.ChangeTracker.Clear();
+            }
+
+            if (skippedLocators > 0)
+            {
+                Serilog.Log.Warning(
+                    "[Audit] skipped {SkippedCount} malformed or unattributable audit locator(s) during usage materialization for assessment {ScanId}: {Samples}",
+                    skippedLocators,
+                    assessment,
+                    string.Join("; ", skippedSamples));
             }
         }
         finally
@@ -657,12 +710,84 @@ internal sealed partial class PipelineStore
     /// </summary>
     internal static string AuditServerRelativeLocator(string locator)
     {
-        if (!Uri.TryCreate(locator, UriKind.Absolute, out Uri? uri) || uri.Scheme != "https" || !uri.IsDefaultPort ||
-            !string.IsNullOrEmpty(uri.UserInfo))
+        if (!TryAuditServerRelativeLocator(locator, out string? relative))
             throw new SnapshotIntegrityException("Legacy audit presentation requires a verified HTTPS locator.");
+        return relative!;
+    }
+
+    private static string? TryResolveUniqueAuditAuthority(string[] sites)
+    {
+        string? authority = null;
+        foreach (string site in sites)
+        {
+            if (!Uri.TryCreate(site, UriKind.Absolute, out Uri? uri) || uri.Scheme != "https" || !uri.IsDefaultPort ||
+                !string.IsNullOrEmpty(uri.UserInfo))
+                return null;
+            string current = uri.GetLeftPart(UriPartial.Authority);
+            if (authority == null)
+                authority = current;
+            else if (!string.Equals(authority, current, StringComparison.OrdinalIgnoreCase))
+                return null;
+        }
+
+        return authority;
+    }
+
+    private static bool TryAuditCompatibilityLocator(
+        string? locator,
+        Lazy<string?> uniqueAuthority,
+        out string? resolved,
+        out string? error)
+    {
+        resolved = null;
+        error = null;
+        if (string.IsNullOrWhiteSpace(locator))
+        {
+            error = "empty locator";
+            return false;
+        }
+
+        if (!locator.StartsWith('/'))
+        {
+            resolved = locator;
+            return true;
+        }
+
+        if (locator.StartsWith("//", StringComparison.Ordinal))
+        {
+            error = "scheme-relative locator has no verified owner";
+            return false;
+        }
+
+        string? authority = uniqueAuthority.Value;
+        if (authority == null)
+        {
+            error = "server-relative locator has no unique declared HTTPS authority";
+            return false;
+        }
+
+        resolved = authority + locator;
+        return true;
+    }
+
+    internal static bool TryAuditServerRelativeLocator(string? locator, out string? relative)
+    {
+        relative = null;
+        if (string.IsNullOrWhiteSpace(locator) ||
+            !Uri.TryCreate(locator, UriKind.Absolute, out Uri? uri) ||
+            uri.Scheme != "https" ||
+            !uri.IsDefaultPort ||
+            !string.IsNullOrEmpty(uri.UserInfo))
+            return false;
         int authorityStart = locator.IndexOf("://", StringComparison.Ordinal) + 3;
         int suffix = locator.IndexOfAny(['/', '?', '#'], authorityStart);
-        if (suffix < 0) return "/";
-        return locator[suffix] == '/' ? locator[suffix..] : "/" + locator[suffix..];
+        if (suffix < 0)
+        {
+            relative = "/";
+            return true;
+        }
+
+        relative = locator[suffix] == '/' ? locator[suffix..] : "/" + locator[suffix..];
+        return true;
     }
 }

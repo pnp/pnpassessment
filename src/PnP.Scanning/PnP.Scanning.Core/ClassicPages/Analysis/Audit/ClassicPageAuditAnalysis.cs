@@ -72,19 +72,27 @@ internal static class ClassicPageAuditAnalysis
     }
 
     /// <summary>
-    /// Checks the URI path only while retaining the original complete event locator as the aggregation key.
-    /// Query values cannot turn a non-ASPX path into a page or collapse independent Posts into their renderer.
+    /// Checks the URI path and verified HTTPS locator invariants while retaining the original complete event locator as
+    /// the aggregation key. Rejects non-HTTPS schemes, non-default ports, userinfo and malformed paths so audit entries
+    /// that cannot be attributed cleanly never enter downstream materialization.
     /// </summary>
     private static bool IsAspxLocator(string locator)
     {
         Uri? uri;
         if (locator.StartsWith('/') && !locator.StartsWith("//", StringComparison.Ordinal))
         {
-            if (locator.Contains('\\') || !Uri.TryCreate(new Uri("https://audit.invalid"), locator, out uri) ||
-                uri.Host != "audit.invalid")
+            if (locator.Contains('\\') ||
+                !Uri.TryCreate("https://audit.invalid" + locator, UriKind.Absolute, out uri) ||
+                uri.Scheme != "https" ||
+                !uri.IsDefaultPort ||
+                !string.IsNullOrEmpty(uri.UserInfo) ||
+                !string.Equals(uri.Host, "audit.invalid", StringComparison.OrdinalIgnoreCase))
                 return false;
         }
-        else if (!Uri.TryCreate(locator, UriKind.Absolute, out uri) || uri.Scheme is not ("https" or "http"))
+        else if (!Uri.TryCreate(locator, UriKind.Absolute, out uri) ||
+                 uri.Scheme != "https" ||
+                 !uri.IsDefaultPort ||
+                 !string.IsNullOrEmpty(uri.UserInfo))
             return false;
 
         return ClassicPageRules.IsAspxFile(null, uri.AbsolutePath);
