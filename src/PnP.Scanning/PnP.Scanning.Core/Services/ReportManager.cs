@@ -235,6 +235,7 @@ namespace PnP.Scanning.Core.Services
                                     .Where(p => p.ScanId == scanId &&
                                                 p.Name != "ClassicMaterializedRunId" &&
                                                 p.Name != "ClassicMaterializedReportDigest" &&
+                                                p.Name != Storage.Pipeline.PipelineStore.MaterializedVersionProperty &&
                                                 !p.Name.StartsWith("PipelineCollectionOptions:"))
                                     .AsAsyncEnumerable());
                         }

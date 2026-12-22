@@ -398,11 +398,14 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             await journal.CommitAsync(new(obs, VersionedJson.From(new { i })), CancellationToken.None);
         }
 
-        // Verify collection-side byte-bounded prefix stream.
+        // Verify collection-side strict 4 MiB batch cap (4 x 3 MiB -> 4 separate 1-row batches, never 2 x 3 MiB = 6 MiB).
+        System.Collections.Concurrent.ConcurrentQueue<int> journalBatches = new();
+        data.Store.PrefixBatchSizesForTesting = journalBatches;
         List<(string Id, int Length, byte First)> journalRead = [];
         await foreach (CollectedObservation item in journal.ReadByPrefixAsync("AuditPage:0|", CancellationToken.None))
             journalRead.Add((item.SourceIdentity, item.RawBytes!.Length, item.RawBytes[0]));
         Assert.Equal(count, journalRead.Count);
+        Assert.Equal(new[] { 1, 1, 1, 1 }, journalBatches.ToArray());
         for (int i = 0; i < count; i++)
         {
             Assert.Equal($"AuditPage:0|{i:D4}", journalRead[i].Id);
@@ -410,8 +413,10 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             Assert.Equal((byte)('0' + i), journalRead[i].First);
         }
 
-        // Seal snapshot and verify snapshot-side byte-bounded prefix stream.
+        // Seal snapshot and verify snapshot-side strict 4 MiB batch cap (4 separate 1-row batches).
         await writer.SealAsync(CancellationToken.None);
+        System.Collections.Concurrent.ConcurrentQueue<int> snapshotBatches = new();
+        data.Store.PrefixBatchSizesForTesting = snapshotBatches;
         ISnapshotReader reader = data.Store.SnapshotReader(assessment, snapshot);
         try
         {
@@ -423,6 +428,7 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             }
 
             Assert.Equal(count, snapshotRead.Count);
+            Assert.Equal(new[] { 1, 1, 1, 1 }, snapshotBatches.ToArray());
             for (int i = 0; i < count; i++)
             {
                 Assert.Equal($"AuditPage:0|{i:D4}", snapshotRead[i].Id);
@@ -432,6 +438,7 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         }
         finally
         {
+            data.Store.PrefixBatchSizesForTesting = null;
             (reader as IDisposable)?.Dispose();
         }
     }

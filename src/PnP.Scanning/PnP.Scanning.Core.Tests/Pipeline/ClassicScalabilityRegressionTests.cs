@@ -2227,6 +2227,7 @@ public sealed class ClassicScalabilityRegressionTests
         Dictionary<string, string> telemetryProps = new(StringComparer.Ordinal);
         TelemetryManager.AddStoredSetting(telemetryProps, "ClassicMaterializedRunId", "abc");
         TelemetryManager.AddStoredSetting(telemetryProps, "ClassicMaterializedReportDigest", "def");
+        TelemetryManager.AddStoredSetting(telemetryProps, PipelineStore.MaterializedVersionProperty, PipelineStore.CurrentMaterializedVersion);
         TelemetryManager.AddStoredSetting(telemetryProps, "PipelineCollectionOptions:1234", "{\"Tenant\":\"secret\"}");
         TelemetryManager.AddStoredSetting(telemetryProps, "ClassicPages", "True");
         Assert.Single(telemetryProps);

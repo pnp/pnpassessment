@@ -24,6 +24,7 @@ internal sealed partial class PipelineStore
     private readonly TimeSpan walBusyBackoff;
     internal int TruncateCheckpointAttemptsForTesting => Volatile.Read(ref truncateCheckpointAttempts);
     private int truncateCheckpointAttempts;
+    internal ConcurrentQueue<int>? PrefixBatchSizesForTesting { get; set; }
 
     internal PipelineStore(
         string rootDirectory,
@@ -523,8 +524,9 @@ internal sealed partial class PipelineStore
                                     string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), upper) < 0);
                     if (afterIdentity != null)
                         query = query.Where(x => string.Compare(EF.Functions.Collate(x.SourceIdentity, "BINARY"), afterIdentity) > 0);
-                    // Stream one row at a time within the bounded lease/transaction, immediately detaching and dropping
-                    // the entity's RawBytes reference so multi-MiB observations never double-buffer an entire batch.
+                    // Stream one row at a time within the bounded lease/transaction, enforcing the 4 MiB cap BEFORE
+                    // appending additional rows (while still letting a single >4 MiB observation make progress) and
+                    // dropping each entity's RawBytes reference immediately after detachment.
                     await foreach (SourceObservationRow row in query
                                        .OrderBy(x => EF.Functions.Collate(x.SourceIdentity, "BINARY"))
                                        .Take(maxBatchRows)
@@ -532,6 +534,13 @@ internal sealed partial class PipelineStore
                                        .WithCancellation(cancellationToken))
                     {
                         long rowBytes = row.Length ?? row.RawBytes?.LongLength ?? 0;
+                        if (batch.Count > 0 && batchBytes + rowBytes > maxBatchBytes)
+                        {
+                            stoppedEarlyByBytes = true;
+                            row.RawBytes = null;
+                            break;
+                        }
+
                         SourceRecord detached = ValidateAndDetachObservation(seal, row, pinned!);
                         row.RawBytes = null;
                         batch.Add(detached);
@@ -544,6 +553,7 @@ internal sealed partial class PipelineStore
                     }
                 }
 
+                if (batch.Count > 0) store.PrefixBatchSizesForTesting?.Enqueue(batch.Count);
                 foreach (SourceRecord item in batch) yield return item;
                 if (batch.Count == 0 || (!stoppedEarlyByBytes && batch.Count < maxBatchRows)) break;
                 afterIdentity = batch[^1].SourceIdentity;

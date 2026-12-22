@@ -495,8 +495,13 @@ public sealed class ClassicPageAuditPurviewTests
                 .ExecuteDeleteAsync();
         }
 
-        // Upgrade call sees missing version marker and refreshes SQLite once.
-        await data.Store.EnsureClassicReportReadyAsync(assessment, analysisRunId, CancellationToken.None);
+        int beforeUpgradeMaterializations = data.Store.MaterializeExecutionsForTesting;
+
+        // Two concurrent EnsureClassicReportReadyAsync calls on an unversioned assessment must rebuild SQLite ONCE.
+        await Task.WhenAll(
+            Task.Run(() => data.Store.EnsureClassicReportReadyAsync(assessment, analysisRunId, CancellationToken.None)),
+            Task.Run(() => data.Store.EnsureClassicReportReadyAsync(assessment, analysisRunId, CancellationToken.None)));
+        Assert.Equal(beforeUpgradeMaterializations + 1, data.Store.MaterializeExecutionsForTesting);
 
         using (ScanContext verify = data.Store.CreateContext(assessment, readOnly: true))
         {
@@ -508,8 +513,9 @@ public sealed class ClassicPageAuditPurviewTests
             Assert.Equal(PipelineStore.CurrentMaterializedVersion, version.Value);
         }
 
-        // Subsequent EnsureClassicReportReadyAsync reuses the refreshed projection read-only.
+        // Subsequent EnsureClassicReportReadyAsync reuses the refreshed projection read-only (0 additional rebuilds).
         await data.Store.EnsureClassicReportReadyAsync(assessment, analysisRunId, CancellationToken.None);
+        Assert.Equal(beforeUpgradeMaterializations + 1, data.Store.MaterializeExecutionsForTesting);
     }
 }
 

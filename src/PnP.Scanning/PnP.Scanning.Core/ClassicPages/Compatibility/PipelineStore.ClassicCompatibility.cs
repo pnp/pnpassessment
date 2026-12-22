@@ -22,11 +22,14 @@ internal sealed partial class PipelineStore
     private const string MaterializedReportDigestProperty = "ClassicMaterializedReportDigest";
     internal const string MaterializedVersionProperty = "ClassicMaterializedVersion";
     internal const string CurrentMaterializedVersion = "2";
+    private int materializeExecutionsForTesting;
+    internal int MaterializeExecutionsForTesting => Volatile.Read(ref materializeExecutionsForTesting);
 
     /// <summary>
     /// Ensures compatibility tables are ready for report export: avoids rebuilding already-materialized v2 projections
-    /// matching the current materialization policy version, refreshes older projections once on upgrade, and skips
-    /// materialization for finished format v1 assessments.
+    /// matching the current materialization policy version, refreshes older projections once on upgrade (rechecking
+    /// inside the serialized write transaction so concurrent exports never rebuild twice), and skips materialization
+    /// for finished format v1 assessments.
     /// </summary>
     internal async Task EnsureClassicReportReadyAsync(Guid assessmentId, Guid runId, CancellationToken token)
     {
@@ -51,45 +54,62 @@ internal sealed partial class PipelineStore
                 return;
             }
 
-            Dictionary<string, string> markers = await db.Properties.AsNoTracking()
-                .Where(p => p.ScanId == assessmentId &&
-                            (p.Name == MaterializedRunIdProperty ||
-                             p.Name == MaterializedReportDigestProperty ||
-                             p.Name == MaterializedVersionProperty))
-                .ToDictionaryAsync(p => p.Name, p => p.Value, StringComparer.Ordinal, token);
-
-            bool alreadyMaterialized =
-                run.ReportDigest != null &&
-                markers.TryGetValue(MaterializedRunIdProperty, out string? savedRunId) &&
-                string.Equals(savedRunId, runId.ToString("D"), StringComparison.OrdinalIgnoreCase) &&
-                markers.TryGetValue(MaterializedReportDigestProperty, out string? savedDigest) &&
-                string.Equals(savedDigest, run.ReportDigest, StringComparison.Ordinal) &&
-                markers.TryGetValue(MaterializedVersionProperty, out string? savedVersion) &&
-                string.Equals(savedVersion, CurrentMaterializedVersion, StringComparison.Ordinal);
-
-            if (alreadyMaterialized)
+            if (await IsAlreadyMaterializedAsync(db, assessmentId, runId, run.ReportDigest, token))
                 return;
         }
 
-        await MaterializeClassicAsync(assessmentId, runId, token);
+        await MaterializeClassicAsync(assessmentId, runId, token, skipIfCurrent: true);
+    }
+
+    private static async Task<bool> IsAlreadyMaterializedAsync(
+        ScanContext db,
+        Guid assessmentId,
+        Guid runId,
+        string? reportDigest,
+        CancellationToken token)
+    {
+        if (reportDigest == null) return false;
+        Dictionary<string, string> markers = await db.Properties.AsNoTracking()
+            .Where(p => p.ScanId == assessmentId &&
+                        (p.Name == MaterializedRunIdProperty ||
+                         p.Name == MaterializedReportDigestProperty ||
+                         p.Name == MaterializedVersionProperty))
+            .ToDictionaryAsync(p => p.Name, p => p.Value, StringComparer.Ordinal, token);
+
+        return markers.TryGetValue(MaterializedRunIdProperty, out string? savedRunId) &&
+               string.Equals(savedRunId, runId.ToString("D"), StringComparison.OrdinalIgnoreCase) &&
+               markers.TryGetValue(MaterializedReportDigestProperty, out string? savedDigest) &&
+               string.Equals(savedDigest, reportDigest, StringComparison.Ordinal) &&
+               markers.TryGetValue(MaterializedVersionProperty, out string? savedVersion) &&
+               string.Equals(savedVersion, CurrentMaterializedVersion, StringComparison.Ordinal);
     }
 
     /// <summary>
     /// Atomically validates and materializes immutable per-Web compatibility output into existing assessment report
     /// tables in bounded O(1 Web) memory with batched EF Core change-tracker clears.
     /// </summary>
-    internal Task<bool> MaterializeClassicAsync(Guid assessment, Guid runId, CancellationToken token) =>
+    internal Task<bool> MaterializeClassicAsync(
+        Guid assessment,
+        Guid runId,
+        CancellationToken token,
+        bool skipIfCurrent = false) =>
         WriteAsync(
             assessment,
             async db =>
             {
-                using PinnedManifest manifest = await AnalysisManifestAsync(db, runId, token);
                 PhaseRunRow phase = await db.PhaseRuns.AsNoTracking().SingleAsync(x => x.RunId == runId, token);
                 if (phase.Status != ScanStatus.Finished || phase.ModuleKey != "classicpage")
                     throw new InvalidOperationException("Classic reporting requires a completed analysis.");
+                AnalysisRunRow analysisRun = await db.AnalysisRuns.AsNoTracking()
+                    .SingleAsync(x => x.AnalysisRunId == runId, token);
+                if (skipIfCurrent &&
+                    await IsAlreadyMaterializedAsync(db, assessment, runId, analysisRun.ReportDigest, token))
+                    return false;
+
+                Interlocked.Increment(ref materializeExecutionsForTesting);
+                using PinnedManifest manifest = await AnalysisManifestAsync(db, runId, token);
                 await VerifyReportsDigestAsync(db, runId, token);
-                string reportDigest = (await db.AnalysisRuns.AsNoTracking()
-                    .SingleAsync(x => x.AnalysisRunId == runId, token)).ReportDigest!;
+                string reportDigest = analysisRun.ReportDigest!;
 
                 AnalysisReportRowEntry scopeEntry = await db.AnalysisReportRows.AsNoTracking()
                     .SingleOrDefaultAsync(

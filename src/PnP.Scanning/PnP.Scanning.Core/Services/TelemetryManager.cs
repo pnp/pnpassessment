@@ -1418,6 +1418,7 @@ namespace PnP.Scanning.Core.Services
             Constants.StartExcludeSiteTemplates,
             "ClassicMaterializedRunId",
             "ClassicMaterializedReportDigest",
+            Storage.Pipeline.PipelineStore.MaterializedVersionProperty,
         };
 
         /// <summary>
