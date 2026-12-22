@@ -40,15 +40,20 @@ internal static class ClassicPageAuditAnalysis
             new Dictionary<string, (int Views, int Creates, int Edits, HashSet<string> Users)>(LocatorComparer);
         foreach (JsonElement record in values.EnumerateArray())
         {
-            if (!record.TryGetProperty("operation", out JsonElement operation) ||
-                !record.TryGetProperty("objectId", out JsonElement objectId))
+            if (record.ValueKind != JsonValueKind.Object ||
+                !record.TryGetProperty("operation", out JsonElement operation) ||
+                operation.ValueKind != JsonValueKind.String ||
+                !record.TryGetProperty("objectId", out JsonElement objectId) ||
+                objectId.ValueKind != JsonValueKind.String)
                 continue;
             string? url = objectId.GetString();
             string? op = operation.GetString();
             if (string.IsNullOrEmpty(url) || !IsAspxLocator(url)) continue;
             if (!results.TryGetValue(url, out (int Views, int Creates, int Edits, HashSet<string> Users) value))
                 value = (0, 0, 0, new(StringComparer.Ordinal));
-            if (record.TryGetProperty("userId", out JsonElement user) && !string.IsNullOrEmpty(user.GetString()) &&
+            if (record.TryGetProperty("userId", out JsonElement user) &&
+                user.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrEmpty(user.GetString()) &&
                 value.Users.Count < 10_000)
                 value.Users.Add(
                     Convert.ToHexString(
