@@ -52,7 +52,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         this.connection = connection;
 
         lookupOneAgg = connection.CreateCommand();
-        lookupOneAgg.CommandText = "SELECT Views, Creates, Edits FROM AuditAgg WHERE LocatorKey = $k1;";
+        lookupOneAgg.CommandText = "SELECT Views, Creates, Edits, OwnerSite FROM AuditAgg WHERE LocatorKey = $k1;";
         lookupOneAgg.Parameters.Add("$k1", SqliteType.Text);
 
         lookupOneUsers = connection.CreateCommand();
@@ -62,14 +62,19 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         lookupTwoAgg = connection.CreateCommand();
         lookupTwoAgg.CommandText =
             "SELECT COUNT(*), COALESCE(SUM(Views), 0), COALESCE(SUM(Creates), 0), COALESCE(SUM(Edits), 0) " +
-            "FROM AuditAgg WHERE LocatorKey IN ($k1, $k2);";
+            "FROM AuditAgg WHERE LocatorKey IN ($k1, $k2) AND ($o IS NULL OR OwnerSite = $o);";
         lookupTwoAgg.Parameters.Add("$k1", SqliteType.Text);
         lookupTwoAgg.Parameters.Add("$k2", SqliteType.Text);
+        lookupTwoAgg.Parameters.Add("$o", SqliteType.Text);
 
         lookupTwoUsers = connection.CreateCommand();
-        lookupTwoUsers.CommandText = "SELECT COUNT(DISTINCT UserHash) FROM AuditUsers WHERE LocatorKey IN ($k1, $k2);";
+        lookupTwoUsers.CommandText =
+            "SELECT COUNT(DISTINCT u.UserHash) FROM AuditUsers u " +
+            "INNER JOIN AuditAgg a ON a.LocatorKey = u.LocatorKey " +
+            "WHERE u.LocatorKey IN ($k1, $k2) AND ($o IS NULL OR a.OwnerSite = $o);";
         lookupTwoUsers.Parameters.Add("$k1", SqliteType.Text);
         lookupTwoUsers.Parameters.Add("$k2", SqliteType.Text);
+        lookupTwoUsers.Parameters.Add("$o", SqliteType.Text);
     }
 
     internal static async Task<EphemeralAuditIndex> BuildFromStatsAsync(
@@ -129,6 +134,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
                     PRAGMA cache_size = -2000;
                     CREATE TABLE AuditAgg (
                         LocatorKey TEXT PRIMARY KEY,
+                        OwnerSite TEXT NOT NULL,
                         Views INTEGER NOT NULL,
                         Creates INTEGER NOT NULL,
                         Edits INTEGER NOT NULL
@@ -147,14 +153,15 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             upsertAgg.Transaction = tx;
             upsertAgg.CommandText =
                 """
-                INSERT INTO AuditAgg (LocatorKey, Views, Creates, Edits)
-                VALUES ($k, $v, $c, $e)
+                INSERT INTO AuditAgg (LocatorKey, OwnerSite, Views, Creates, Edits)
+                VALUES ($k, $o, $v, $c, $e)
                 ON CONFLICT(LocatorKey) DO UPDATE SET
                     Views = Views + excluded.Views,
                     Creates = Creates + excluded.Creates,
                     Edits = Edits + excluded.Edits;
                 """;
             SqliteParameter pKey = upsertAgg.Parameters.Add("$k", SqliteType.Text);
+            SqliteParameter pOwner = upsertAgg.Parameters.Add("$o", SqliteType.Text);
             SqliteParameter pViews = upsertAgg.Parameters.Add("$v", SqliteType.Integer);
             SqliteParameter pCreates = upsertAgg.Parameters.Add("$c", SqliteType.Integer);
             SqliteParameter pEdits = upsertAgg.Parameters.Add("$e", SqliteType.Integer);
@@ -169,11 +176,14 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             {
                 foreach (ClassicAuditPageStats stat in stats)
                 {
-                    if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _) ||
-                        PipelineStore.ResolveOwnerSite(canonical!, siteLookup) == null)
+                    if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _))
+                        continue;
+                    string? ownerSite = PipelineStore.ResolveOwnerSite(canonical!, siteLookup);
+                    if (ownerSite == null)
                         continue;
                     string key = ClassicPageAuditAnalysis.LocatorKey(canonical!);
                     pKey.Value = key;
+                    pOwner.Value = NormalizeOwnerSite(ownerSite);
                     pViews.Value = stat.Views;
                     pCreates.Value = stat.Creates;
                     pEdits.Value = stat.Edits;
@@ -199,8 +209,21 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         }
     }
 
+    private static string NormalizeOwnerSite(string siteUrl) =>
+        siteUrl.TrimEnd('/').ToLowerInvariant();
+
     /// <summary>Computes aggregated audit totals directly in SQLite without materializing user hash strings in memory.</summary>
-    internal AggregatedAuditUsage? LookupAggregated(string? firstKey, string? secondKey)
+    internal AggregatedAuditUsage? LookupAggregated(string? firstKey, string? secondKey) =>
+        LookupAggregatedCore(null, firstKey, secondKey);
+
+    /// <summary>
+    /// Computes aggregated audit totals only when the audit event's resolved owning site collection matches
+    /// <paramref name="expectedOwnerSite"/>, preserving exact 1:1 ownership parity with SQLite materialization.
+    /// </summary>
+    internal AggregatedAuditUsage? LookupAggregatedForSite(string expectedOwnerSite, string? firstKey, string? secondKey) =>
+        LookupAggregatedCore(NormalizeOwnerSite(expectedOwnerSite), firstKey, secondKey);
+
+    private AggregatedAuditUsage? LookupAggregatedCore(string? normalizedOwnerSite, string? firstKey, string? secondKey)
     {
         if (firstKey == null && secondKey == null) return null;
         if (firstKey == null || secondKey == null || string.Equals(firstKey, secondKey, StringComparison.Ordinal))
@@ -209,6 +232,9 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             lookupOneAgg.Parameters["$k1"].Value = key;
             using SqliteDataReader reader = lookupOneAgg.ExecuteReader();
             if (!reader.Read()) return null;
+            if (normalizedOwnerSite != null &&
+                !string.Equals(reader.GetString(3), normalizedOwnerSite, StringComparison.Ordinal))
+                return null;
             int views = reader.GetInt32(0);
             int creates = reader.GetInt32(1);
             int edits = reader.GetInt32(2);
@@ -221,6 +247,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
 
         lookupTwoAgg.Parameters["$k1"].Value = firstKey;
         lookupTwoAgg.Parameters["$k2"].Value = secondKey;
+        lookupTwoAgg.Parameters["$o"].Value = (object?)normalizedOwnerSite ?? DBNull.Value;
         using (SqliteDataReader reader = lookupTwoAgg.ExecuteReader())
         {
             if (!reader.Read() || reader.GetInt32(0) == 0) return null;
@@ -231,6 +258,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
 
             lookupTwoUsers.Parameters["$k1"].Value = firstKey;
             lookupTwoUsers.Parameters["$k2"].Value = secondKey;
+            lookupTwoUsers.Parameters["$o"].Value = (object?)normalizedOwnerSite ?? DBNull.Value;
             int uniqueUsers = Convert.ToInt32(lookupTwoUsers.ExecuteScalar());
             return new AggregatedAuditUsage(views, creates, edits, uniqueUsers);
         }
@@ -303,8 +331,8 @@ internal sealed class ClassicReportStream : IAsyncDisposable
     internal ClassicCollectionScope Scope { get; }
     internal ClassicPageAuditChunkSource[] AuditChunks { get; }
     internal ClassicCompatibilityPayload? LegacyV1Payload => legacyV1Payload;
-    internal Func<string?, string?, AggregatedAuditUsage?>? AuditLookup =>
-        auditIndex == null ? null : auditIndex.LookupAggregated;
+    internal Func<string, string?, string?, AggregatedAuditUsage?>? AuditLookup =>
+        auditIndex == null ? null : auditIndex.LookupAggregatedForSite;
 
     /// <summary>Streams verified per-Web publications ordered by SiteUrl and WebUrl using PK_AnalysisReportRows (zero temp sort).</summary>
     internal async IAsyncEnumerable<(string WebKey, ClassicCompatibilityWebPayload Payload)> StreamWebsAsync(

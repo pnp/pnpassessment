@@ -972,6 +972,7 @@ public sealed class ClassicPageAuditLogRedactionTests
                 { "operation": "ClassicPageViewed", "objectId": "http://secret.contoso.com/sites/a/SitePages/Legacy.aspx", "userId": "u1@contoso.com" },
                 { "operation": "ClassicPageViewed", "objectId": "https://secretuser:secretpass@contoso.sharepoint.com/sites/a/SitePages/Bad.aspx", "userId": "u2@contoso.com" },
                 { "operation": "ClassicPageViewed", "objectId": "/sites/a//SitePages/Double.aspx", "userId": "u3@contoso.com" },
+                { "operation": "ClassicPageViewed", "userId": "u5@contoso.com" },
                 { "operation": "ClassicPageViewed", "objectId": "https://contoso.sharepoint.com/sites/a/Shared Documents/file.docx", "userId": "u4@contoso.com" }
               ]
             }
@@ -982,10 +983,11 @@ public sealed class ClassicPageAuditLogRedactionTests
 
             string warning = Assert.Single(
                 capturedWarnings,
-                msg => msg.Contains("[Audit] skipped 3 malformed/unsupported", StringComparison.Ordinal));
+                msg => msg.Contains("[Audit] skipped 4 malformed/unsupported", StringComparison.Ordinal));
             Assert.Contains("non_https_scheme=1", warning, StringComparison.Ordinal);
             Assert.Contains("invalid_https_locator=1", warning, StringComparison.Ordinal);
             Assert.Contains("invalid_relative_locator=1", warning, StringComparison.Ordinal);
+            Assert.Contains("missing_object_id=1", warning, StringComparison.Ordinal);
             Assert.DoesNotContain("secret.contoso.com", warning, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("secretuser", warning, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("secretpass", warning, StringComparison.OrdinalIgnoreCase);
@@ -1139,6 +1141,123 @@ public sealed class ClassicPageAuditLogRedactionTests
         Assert.Equal(3, inScopeRow.AuditViewsCount);
         Assert.Equal(0, outOfScopeRow.AuditViewsCount);
         Assert.NotEqual("ExactContentLocator", outOfScopeRow.UsageAttributionState);
+
+        // Two-declared-site ownership parity: site A and site B are BOTH declared on the same authority, and a row in
+        // site A references a locator owned by site B (/sites/b/SitePages/Shared.aspx) -> ONLY site B receives usage!
+        string siteA = "https://contoso.sharepoint.com/sites/a";
+        string siteB = "https://contoso.sharepoint.com/sites/b";
+        string siteBLocator = "https://contoso.sharepoint.com/sites/b/SitePages/Shared.aspx";
+        ClassicAuditPageStats[] twoSiteStats = [new(siteBLocator, 7, 1, 2, ["u1"])];
+        await using EphemeralAuditIndex twoSiteIndex = await EphemeralAuditIndex.BuildFromStatsAsync(
+            twoSiteStats,
+            [siteA, siteB],
+            CancellationToken.None);
+        string sharedKey = ClassicPageAuditAnalysis.LocatorKey(siteBLocator);
+        Assert.Null(twoSiteIndex.LookupAggregatedForSite(siteA, sharedKey, null));
+        AggregatedAuditUsage? siteBUsage = twoSiteIndex.LookupAggregatedForSite(siteB, sharedKey, null);
+        Assert.NotNull(siteBUsage);
+        Assert.Equal(7, siteBUsage!.Value.Views);
+
+        Guid siteAId = Guid.Parse("aaaaaaaa-1111-1111-1111-111111111111");
+        Guid siteBId = Guid.Parse("bbbbbbbb-2222-2222-2222-222222222222");
+        Guid webAId = Guid.Parse("aaaaaaaa-3333-3333-3333-333333333333");
+        Guid webBId = Guid.Parse("bbbbbbbb-4444-4444-4444-444444444444");
+        Guid fileAId = Guid.Parse("aaaaaaaa-5555-5555-5555-555555555555");
+        Guid fileBId = Guid.Parse("bbbbbbbb-6666-6666-6666-666666666666");
+        ClassicCollectionScope twoSiteScope = new(
+            [siteA, siteB],
+            [
+                new(siteA, [new(siteA, "/", "STS#0")], PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete),
+                new(siteB, [new(siteB, "/", "STS#0")], PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete),
+            ],
+            true,
+            new ClassicCollectionOptions(false, false, false, false, 14),
+            DateTime.UnixEpoch,
+            DateTime.UnixEpoch.AddDays(1),
+            []);
+        ClassicCompatibilityPayload twoSitePayload = new(
+            [
+                new PnP.Scanning.Core.ClassicPages.Contracts.Page.ClassicPageRow
+                {
+                    ScanId = scanId,
+                    Identity = PnP.Scanning.Core.ClassicPages.Contracts.Page.PageIdentity.File(siteAId, fileAId),
+                    SiteCollectionId = siteAId,
+                    WebId = webAId,
+                    FileUniqueId = fileAId,
+                    SiteUrl = siteA,
+                    WebUrl = "/",
+                    PageUrl = "/sites/b/SitePages/Shared.aspx",
+                    PageName = "Shared.aspx",
+                    PageType = "WebPartPage",
+                    AssessmentStatus = "Complete",
+                },
+                new PnP.Scanning.Core.ClassicPages.Contracts.Page.ClassicPageRow
+                {
+                    ScanId = scanId,
+                    Identity = PnP.Scanning.Core.ClassicPages.Contracts.Page.PageIdentity.File(siteBId, fileBId),
+                    SiteCollectionId = siteBId,
+                    WebId = webBId,
+                    FileUniqueId = fileBId,
+                    SiteUrl = siteB,
+                    WebUrl = "/",
+                    PageUrl = "/sites/b/SitePages/Shared.aspx",
+                    PageName = "Shared.aspx",
+                    PageType = "WebPartPage",
+                    AssessmentStatus = "Complete",
+                },
+            ],
+            [],
+            [],
+            [
+                new SPFile
+                {
+                    ScanId = scanId, SiteCollectionId = siteAId, WebId = webAId, FileUniqueId = fileAId,
+                    SiteUrl = siteA, WebUrl = "/", ServerRelativeUrl = "/sites/b/SitePages/Shared.aspx",
+                    FileName = "Shared.aspx", FileReadState = "Complete", CoverageState = "Observed",
+                    NoExecuteRaw = "0", AspxEvidenceJson = aspxEvidence,
+                    FirstObservedAtUtc = DateTime.UnixEpoch, ObservedAtUtc = DateTime.UnixEpoch,
+                },
+                new SPFile
+                {
+                    ScanId = scanId, SiteCollectionId = siteBId, WebId = webBId, FileUniqueId = fileBId,
+                    SiteUrl = siteB, WebUrl = "/", ServerRelativeUrl = "/sites/b/SitePages/Shared.aspx",
+                    FileName = "Shared.aspx", FileReadState = "Complete", CoverageState = "Observed",
+                    NoExecuteRaw = "0", AspxEvidenceJson = aspxEvidence,
+                    FirstObservedAtUtc = DateTime.UnixEpoch, ObservedAtUtc = DateTime.UnixEpoch,
+                },
+            ],
+            [
+                new PnP.Scanning.Core.ClassicPages.Contracts.Web.WebFacts(
+                    siteA, "/", "STS#0", siteAId, webAId, DateTime.UnixEpoch, [], [],
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, 0, null,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete),
+                new PnP.Scanning.Core.ClassicPages.Contracts.Web.WebFacts(
+                    siteB, "/", "STS#0", siteBId, webBId, DateTime.UnixEpoch, [], [],
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, 0, null,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete),
+            ],
+            twoSiteScope,
+            [],
+            twoSiteStats);
+        ClassicReportSource twoSiteSource = new(
+            scanId,
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            twoSitePayload,
+            [new(0, twoSiteScope.AuditWindowStart, twoSiteScope.AuditWindowEnd, "q1", "succeeded", null)]);
+        ClassicPageCsvRow[] twoSiteRows = ClassicReportCsvProjection.SelectPages(twoSiteSource);
+        ClassicPageCsvRow siteARow = Assert.Single(twoSiteRows, r => r.SiteUrl == siteA);
+        ClassicPageCsvRow siteBRow = Assert.Single(twoSiteRows, r => r.SiteUrl == siteB);
+        Assert.Equal("CoveredFileNoEvents", siteARow.UsageAttributionState);
+        Assert.Equal(0, siteARow.AuditViewsCount);
+        Assert.Equal("ExactContentLocator", siteBRow.UsageAttributionState);
+        Assert.Equal(7, siteBRow.AuditViewsCount);
     }
 
     private sealed class DelegatingSink(Action<string> onEmit) : Serilog.Core.ILogEventSink

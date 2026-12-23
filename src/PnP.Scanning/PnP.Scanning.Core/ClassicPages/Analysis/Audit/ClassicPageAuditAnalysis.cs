@@ -44,9 +44,17 @@ internal static class ClassicPageAuditAnalysis
         {
             if (record.ValueKind != JsonValueKind.Object ||
                 !record.TryGetProperty("operation", out JsonElement operation) ||
-                !TryGetJsonString(operation, out string? op) ||
-                !record.TryGetProperty("objectId", out JsonElement objectId))
+                !TryGetJsonString(operation, out string? op))
                 continue;
+            if (!record.TryGetProperty("objectId", out JsonElement objectId))
+            {
+                skippedLocators++;
+                skippedByReason ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                skippedByReason["missing_object_id"] =
+                    skippedByReason.GetValueOrDefault("missing_object_id") + 1;
+                continue;
+            }
+
             if (!TryGetJsonString(objectId, out string? url))
             {
                 skippedLocators++;

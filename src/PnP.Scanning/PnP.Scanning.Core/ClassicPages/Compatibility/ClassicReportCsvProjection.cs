@@ -447,7 +447,7 @@ internal static class ClassicReportCsvProjection
         Guid snapshotId,
         Contracts.Module.ClassicCollectionScope scope,
         string usageQueryStatus,
-        Func<string?, string?, AggregatedAuditUsage?>? auditLookup,
+        Func<string, string?, string?, AggregatedAuditUsage?>? auditLookup,
         ClassicCompatibilityWebPayload webPayload,
         IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements> measurements,
         out ClassicPageOmission[] omitted)
@@ -532,7 +532,7 @@ internal static class ClassicReportCsvProjection
         ClassicPageCsvRow row,
         Contracts.Module.ClassicCollectionScope scope,
         string queryStatus,
-        Func<string?, string?, AggregatedAuditUsage?>? auditLookup)
+        Func<string, string?, string?, AggregatedAuditUsage?>? auditLookup)
     {
         row.AuditWindowStart = scope.AuditWindowStart;
         row.AuditWindowEnd = scope.AuditWindowEnd;
@@ -540,7 +540,7 @@ internal static class ClassicReportCsvProjection
         if (auditLookup == null) return;
         string? locator = CanonicalPageAuditLocator(row.SiteUrl, row.PageUrl);
         string? absoluteKey = locator == null ? null : ClassicPageAuditAnalysis.LocatorKey(locator);
-        AggregatedAuditUsage? stats = auditLookup(absoluteKey, null);
+        AggregatedAuditUsage? stats = auditLookup(row.SiteUrl, absoluteKey, null);
         if (row.ObjectKind == nameof(PageObjectKind.ListItem) && stats == null)
         {
             row.UsageAttributionState = "ItemLocatorNotObserved";
@@ -999,6 +999,9 @@ internal static class ClassicReportCsvProjection
             usage.QueryStatus,
             usage.Stats == null ? null : key => usage.Stats[key]);
 
+    private static string OwnerScopedLocatorKey(string ownerSiteUrl, string canonicalLocator) =>
+        ownerSiteUrl.TrimEnd('/').ToLowerInvariant() + "\0" + ClassicPageAuditAnalysis.LocatorKey(canonicalLocator);
+
     private static void ApplyUsageCore(
         ClassicPageCsvRow row,
         Contracts.Module.ClassicCollectionScope scope,
@@ -1010,9 +1013,9 @@ internal static class ClassicReportCsvProjection
         row.UsageQueryStatus = queryStatus;
         if (lookupByLocatorKey == null) return;
         string? locator = CanonicalPageAuditLocator(row.SiteUrl, row.PageUrl);
-        // Valid relative and explicit-:443 audit events are normalized to canonical absolute HTTPS keys at index time.
+        // Valid relative and explicit-:443 audit events are normalized and scoped to their owning site at index time.
         List<ClassicAuditPageStats> stats = [];
-        if (locator != null) stats.AddRange(lookupByLocatorKey(ClassicPageAuditAnalysis.LocatorKey(locator)));
+        if (locator != null) stats.AddRange(lookupByLocatorKey(OwnerScopedLocatorKey(row.SiteUrl, locator)));
         if (row.ObjectKind == nameof(PageObjectKind.ListItem) && stats.Count == 0)
         {
             row.UsageAttributionState = "ItemLocatorNotObserved";
@@ -1057,10 +1060,12 @@ internal static class ClassicReportCsvProjection
             List<(string Key, ClassicAuditPageStats Stat)> normalized = [];
             foreach (ClassicAuditPageStats stat in source.Publication.Audit)
             {
-                if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _) ||
-                    PipelineStore.ResolveOwnerSite(canonical!, siteLookup) == null)
+                if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _))
                     continue;
-                normalized.Add((ClassicPageAuditAnalysis.LocatorKey(canonical!), stat));
+                string? ownerSite = PipelineStore.ResolveOwnerSite(canonical!, siteLookup);
+                if (ownerSite == null)
+                    continue;
+                normalized.Add((OwnerScopedLocatorKey(ownerSite, canonical!), stat));
             }
 
             return new(status, normalized.ToLookup(item => item.Key, item => item.Stat, StringComparer.Ordinal));
