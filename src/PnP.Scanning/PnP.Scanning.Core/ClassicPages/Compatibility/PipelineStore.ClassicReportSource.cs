@@ -114,6 +114,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         CancellationToken token)
     {
         string? uniqueAuthority = PipelineStore.TryResolveUniqueAuditAuthority(siteCollectionUrls);
+        Dictionary<string, string> siteLookup = PipelineStore.BuildSitePrefixLookup(siteCollectionUrls);
         string tempPath = Path.Combine(Path.GetTempPath(), $"pnp-audit-export-{Guid.NewGuid():N}.db");
         SqliteConnection conn = new(new SqliteConnectionStringBuilder { DataSource = tempPath, Pooling = false }.ToString());
         await conn.OpenAsync(token);
@@ -168,7 +169,8 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             {
                 foreach (ClassicAuditPageStats stat in stats)
                 {
-                    if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _))
+                    if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _) ||
+                        PipelineStore.ResolveOwnerSite(canonical!, siteLookup) == null)
                         continue;
                     string key = ClassicPageAuditAnalysis.LocatorKey(canonical!);
                     pKey.Value = key;

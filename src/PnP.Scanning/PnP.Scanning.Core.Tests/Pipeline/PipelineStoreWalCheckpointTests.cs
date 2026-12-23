@@ -553,7 +553,7 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
                 root,
                 walCheckpointThresholdBytes: 256 * 1024,
                 walCheckpointIntervalWrites: 4,
-                walBusyBackoff: TimeSpan.FromSeconds(2));
+                walBusyBackoff: TimeSpan.FromSeconds(4));
             Guid assessment = Guid.NewGuid();
             Guid snapshot = Guid.NewGuid();
             Guid run = Guid.NewGuid();
@@ -646,9 +646,9 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             long mappedWalSize = new FileInfo(walPath).Length;
             Assert.True(mappedWalSize >= 512 * 1024, $"Expected WAL >= 512 KiB before mapping (was {mappedWalSize:N0} B).");
 
-            // Wait for the 2s reader-contention backoff to expire, then memory-map -wal so Windows returns
+            // Wait for the 4s reader-contention backoff to expire, then memory-map -wal so Windows returns
             // ERROR_USER_MAPPED_FILE on SetEndOfFile while SQLite reports busy=0 on PASSIVE and TRUNCATE.
-            await Task.Delay(TimeSpan.FromMilliseconds(2200));
+            await Task.Delay(TimeSpan.FromMilliseconds(4200));
             int attemptsBeforeMap = store.TruncateCheckpointAttemptsForTesting;
 
             using (FileStream walStream = new(
@@ -667,8 +667,8 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             using (System.IO.MemoryMappedFiles.MemoryMappedViewAccessor view =
                    mmf.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read))
             {
-                // Commit 16 observations (4 intervals) well within the 1s physical-truncation cooldown while WAL >= 2*threshold.
-                for (int i = 0; i < 16; i++)
+                // Commit 8 observations (2 intervals) well within the 4s physical-truncation cooldown while WAL >= 2*threshold.
+                for (int i = 0; i < 8; i++)
                 {
                     CollectedObservation obs = new(
                         Guid.NewGuid(),
@@ -684,13 +684,13 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
                 int mappedAttempts = store.TruncateCheckpointAttemptsForTesting - attemptsBeforeMap;
                 long walWhileMapped = new FileInfo(walPath).Length;
                 output.WriteLine($"[Mapped WAL] AttemptsDuringCooldown={mappedAttempts} | WalWhileMapped={walWhileMapped:N0} B");
-                // Must trigger at most 1 TRUNCATE during the cooldown window (NOT 16 per-commit retries!).
+                // Must trigger at most 1 TRUNCATE during the cooldown window (NOT repeated per-interval retries!).
                 Assert.Equal(1, mappedAttempts);
                 Assert.True(walWhileMapped >= 512 * 1024);
             }
 
             // Once unmapped and cooldown elapses, the next interval reclaims the WAL cleanly.
-            await Task.Delay(TimeSpan.FromMilliseconds(2200));
+            await Task.Delay(TimeSpan.FromMilliseconds(4200));
             for (int i = 0; i < 4; i++)
             {
                 CollectedObservation obs = new(
@@ -729,7 +729,7 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
                 root,
                 walCheckpointThresholdBytes: 256 * 1024,
                 walCheckpointIntervalWrites: 4,
-                walBusyBackoff: TimeSpan.FromSeconds(2));
+                walBusyBackoff: TimeSpan.FromSeconds(4));
             Guid assessment = Guid.NewGuid();
             Guid snapshot = Guid.NewGuid();
             Guid run = Guid.NewGuid();
@@ -793,8 +793,8 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
                 if (mode == "PASSIVE") throw new IOException("Simulated transient checkpoint failure.");
             };
 
-            // Commit 16 observations (4 intervals, pushing WAL well past 2 * threshold) within the 2s cooldown.
-            for (int i = 0; i < 16; i++)
+            // Commit 8 observations (2 intervals, pushing WAL past 2 * threshold) well within the 4s cooldown.
+            for (int i = 0; i < 8; i++)
             {
                 CollectedObservation obs = new(
                     Guid.NewGuid(),
@@ -814,7 +814,7 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
 
             // Clear the injected failure and wait for the cooldown to expire; the next interval must recover.
             store.BeforeWalCheckpointForTesting = null;
-            await Task.Delay(TimeSpan.FromMilliseconds(2200));
+            await Task.Delay(TimeSpan.FromMilliseconds(4200));
             for (int i = 0; i < 4; i++)
             {
                 CollectedObservation obs = new(

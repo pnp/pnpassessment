@@ -1052,10 +1052,13 @@ internal static class ClassicReportCsvProjection
             if (status is not ("succeeded" or "partial")) return new(status, null);
             string? uniqueAuthority = PipelineStore.TryResolveUniqueAuditAuthority(
                 source.Publication.Scope.SiteCollectionUrls);
+            Dictionary<string, string> siteLookup = PipelineStore.BuildSitePrefixLookup(
+                source.Publication.Scope.SiteCollectionUrls);
             List<(string Key, ClassicAuditPageStats Stat)> normalized = [];
             foreach (ClassicAuditPageStats stat in source.Publication.Audit)
             {
-                if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _))
+                if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _) ||
+                    PipelineStore.ResolveOwnerSite(canonical!, siteLookup) == null)
                     continue;
                 normalized.Add((ClassicPageAuditAnalysis.LocatorKey(canonical!), stat));
             }

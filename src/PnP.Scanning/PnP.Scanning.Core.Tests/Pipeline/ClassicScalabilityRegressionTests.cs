@@ -761,7 +761,7 @@ public sealed class ClassicScalabilityRegressionTests
         await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildAsync(
             db,
             analysisRunId,
-            ["https://contoso.sharepoint.com/sites/big"],
+            ["https://contoso.sharepoint.com/sites/busy"],
             default);
         string locatorKey = Core.ClassicPages.Analysis.Audit.ClassicPageAuditAnalysis.LocatorKey(pageUrl);
         AggregatedAuditUsage? usage = index.LookupAggregated(locatorKey, null);

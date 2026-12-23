@@ -923,6 +923,224 @@ public sealed class ClassicPageAuditLogRedactionTests
         }
     }
 
+    [Fact]
+    public void Interior_double_slash_paths_are_rejected_while_embedded_query_urls_remain_valid()
+    {
+        string body = """
+        {
+          "value": [
+            { "operation": "ClassicPageViewed", "objectId": "https://contoso.sharepoint.com/sites/a//SitePages/Home.aspx", "userId": "u1@contoso.com" },
+            { "operation": "ClassicPageViewed", "objectId": "/sites/a//SitePages/Home.aspx", "userId": "u2@contoso.com" },
+            { "operation": "ClassicPageViewed", "objectId": "https://contoso.sharepoint.com/sites/a/SitePages/Home.aspx?source=https://contoso.sharepoint.com/sites/a", "userId": "u3@contoso.com" }
+          ]
+        }
+        """;
+
+        ClassicAuditPageStats[] parsed = ClassicPageAuditAnalysis.Parse(body);
+        ClassicAuditPageStats kept = Assert.Single(parsed);
+        Assert.Equal(
+            "https://contoso.sharepoint.com/sites/a/SitePages/Home.aspx?source=https://contoso.sharepoint.com/sites/a",
+            kept.PageUrl);
+        Assert.Equal(1, kept.Views);
+
+        Assert.False(PipelineStore.TryNormalizeAuditLocator(
+            "https://contoso.sharepoint.com/sites/a//SitePages/Home.aspx",
+            "https://contoso.sharepoint.com",
+            out _,
+            out _));
+        Assert.False(PipelineStore.TryNormalizeAuditLocator(
+            "/sites/a//SitePages/Home.aspx",
+            "https://contoso.sharepoint.com",
+            out _,
+            out _));
+    }
+
+    [Fact]
+    public void Fresh_audit_Parse_logs_aggregated_redacted_warning_for_rejected_locators()
+    {
+        System.Collections.Concurrent.ConcurrentQueue<string> capturedWarnings = new();
+        Serilog.ILogger previous = Serilog.Log.Logger;
+        Serilog.Log.Logger = new Serilog.LoggerConfiguration()
+            .MinimumLevel.Warning()
+            .WriteTo.Sink(new DelegatingSink(msg => capturedWarnings.Enqueue(msg)))
+            .CreateLogger();
+        try
+        {
+            string body = """
+            {
+              "value": [
+                { "operation": "ClassicPageViewed", "objectId": "http://secret.contoso.com/sites/a/SitePages/Legacy.aspx", "userId": "u1@contoso.com" },
+                { "operation": "ClassicPageViewed", "objectId": "https://secretuser:secretpass@contoso.sharepoint.com/sites/a/SitePages/Bad.aspx", "userId": "u2@contoso.com" },
+                { "operation": "ClassicPageViewed", "objectId": "/sites/a//SitePages/Double.aspx", "userId": "u3@contoso.com" },
+                { "operation": "ClassicPageViewed", "objectId": "https://contoso.sharepoint.com/sites/a/Shared Documents/file.docx", "userId": "u4@contoso.com" }
+              ]
+            }
+            """;
+
+            ClassicAuditPageStats[] parsed = ClassicPageAuditAnalysis.Parse(body);
+            Assert.Empty(parsed);
+
+            string warning = Assert.Single(
+                capturedWarnings,
+                msg => msg.Contains("[Audit] skipped 3 malformed/unsupported", StringComparison.Ordinal));
+            Assert.Contains("non_https_scheme=1", warning, StringComparison.Ordinal);
+            Assert.Contains("invalid_https_locator=1", warning, StringComparison.Ordinal);
+            Assert.Contains("invalid_relative_locator=1", warning, StringComparison.Ordinal);
+            Assert.DoesNotContain("secret.contoso.com", warning, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("secretuser", warning, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("secretpass", warning, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Serilog.Log.Logger = previous;
+        }
+    }
+
+    [Fact]
+    public async Task Csv_EphemeralAuditIndex_and_UsageIndex_exclude_same_authority_locators_outside_declared_site_scope()
+    {
+        string inScopeUrl = "https://contoso.sharepoint.com/sites/declared/SitePages/InScope.aspx";
+        string outOfScopeUrl = "https://contoso.sharepoint.com/sites/other/SitePages/OutOfScope.aspx";
+
+        ClassicAuditPageStats[] stats =
+        [
+            new(inScopeUrl, 3, 0, 0, ["u1"]),
+            new(outOfScopeUrl, 9, 0, 0, ["u2"]),
+        ];
+
+        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildFromStatsAsync(
+            stats,
+            ["https://contoso.sharepoint.com/sites/declared"],
+            CancellationToken.None);
+
+        AggregatedAuditUsage? inScope =
+            index.LookupAggregated(ClassicPageAuditAnalysis.LocatorKey(inScopeUrl), null);
+        AggregatedAuditUsage? outOfScope =
+            index.LookupAggregated(ClassicPageAuditAnalysis.LocatorKey(outOfScopeUrl), null);
+
+        Assert.NotNull(inScope);
+        Assert.Equal(3, inScope!.Value.Views);
+        Assert.Null(outOfScope);
+
+        // Also exercise ClassicReportCsvProjection.SelectPages (UsageIndex.Create) on a same-authority Posts item
+        // whose ExactContentLocator falls outside the declared site collection scope!
+        Guid scanId = Guid.NewGuid();
+        Guid siteId = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        Guid webId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        Guid inFileId = Guid.Parse("33333333-3333-3333-3333-333333333333");
+        Guid postListId = Guid.Parse("44444444-4444-4444-4444-444444444444");
+        string[] declaredSites = ["https://contoso.sharepoint.com/sites/declared"];
+        string aspxEvidence = JsonSerializer.Serialize(new PnP.Scanning.Core.ClassicPages.Contracts.Page.AspxPageEvidence(
+            "Available", "hash", "Microsoft.SharePoint.WebPartPages.WebPartPage", "Declared", null, null, null,
+            false, false, false, "Complete", DateTime.UnixEpoch));
+        ClassicCollectionScope scope = new(
+            declaredSites,
+            [new PnP.Scanning.Core.ClassicPages.Contracts.Site.SiteCollectionScope(
+                declaredSites[0],
+                [new(declaredSites[0], "/", "STS#0")],
+                PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete)],
+            true,
+            new ClassicCollectionOptions(false, false, false, false, 14),
+            DateTime.UnixEpoch,
+            DateTime.UnixEpoch.AddDays(1),
+            []);
+        ClassicCompatibilityPayload payload = new(
+            [
+                new PnP.Scanning.Core.ClassicPages.Contracts.Page.ClassicPageRow
+                {
+                    ScanId = scanId,
+                    Identity = PnP.Scanning.Core.ClassicPages.Contracts.Page.PageIdentity.File(siteId, inFileId),
+                    SiteCollectionId = siteId,
+                    WebId = webId,
+                    FileUniqueId = inFileId,
+                    SiteUrl = declaredSites[0],
+                    WebUrl = "/",
+                    PageUrl = "/sites/declared/SitePages/InScope.aspx",
+                    PageName = "InScope.aspx",
+                    PageType = "WebPartPage",
+                    AssessmentStatus = "Complete",
+                },
+                new PnP.Scanning.Core.ClassicPages.Contracts.Page.ClassicPageRow
+                {
+                    ScanId = scanId,
+                    Identity = PnP.Scanning.Core.ClassicPages.Contracts.Page.PageIdentity.File(siteId, postListId),
+                    SiteCollectionId = siteId,
+                    WebId = webId,
+                    FileUniqueId = postListId,
+                    SiteUrl = declaredSites[0],
+                    WebUrl = "/",
+                    PageUrl = "/sites/other/SitePages/OutOfScope.aspx",
+                    PageName = "OutOfScope.aspx",
+                    PageType = "WebPartPage",
+                    AssessmentStatus = "Complete",
+                },
+            ],
+            [],
+            [],
+            [
+                new SPFile
+                {
+                    ScanId = scanId,
+                    SiteCollectionId = siteId,
+                    WebId = webId,
+                    FileUniqueId = inFileId,
+                    SiteUrl = declaredSites[0],
+                    WebUrl = "/",
+                    ServerRelativeUrl = "/sites/declared/SitePages/InScope.aspx",
+                    FileName = "InScope.aspx",
+                    FileReadState = "Complete",
+                    CoverageState = "Observed",
+                    NoExecuteRaw = "0",
+                    AspxEvidenceJson = aspxEvidence,
+                    FirstObservedAtUtc = DateTime.UnixEpoch,
+                    ObservedAtUtc = DateTime.UnixEpoch,
+                },
+                new SPFile
+                {
+                    ScanId = scanId,
+                    SiteCollectionId = siteId,
+                    WebId = webId,
+                    FileUniqueId = postListId,
+                    SiteUrl = declaredSites[0],
+                    WebUrl = "/",
+                    ServerRelativeUrl = "/sites/other/SitePages/OutOfScope.aspx",
+                    FileName = "OutOfScope.aspx",
+                    FileReadState = "Complete",
+                    CoverageState = "Observed",
+                    NoExecuteRaw = "0",
+                    AspxEvidenceJson = aspxEvidence,
+                    FirstObservedAtUtc = DateTime.UnixEpoch,
+                    ObservedAtUtc = DateTime.UnixEpoch,
+                },
+            ],
+            [
+                new PnP.Scanning.Core.ClassicPages.Contracts.Web.WebFacts(
+                    declaredSites[0], "/", "STS#0", siteId, webId, DateTime.UnixEpoch, [], [],
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, 0, null,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete),
+            ],
+            scope,
+            [],
+            stats);
+        ClassicReportSource reportSource = new(
+            scanId,
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            payload,
+            [new(0, scope.AuditWindowStart, scope.AuditWindowEnd, "q1", "succeeded", null)]);
+
+        ClassicPageCsvRow[] csvRows = ClassicReportCsvProjection.SelectPages(reportSource);
+        ClassicPageCsvRow inScopeRow = Assert.Single(csvRows, r => r.PageName == "InScope.aspx");
+        ClassicPageCsvRow outOfScopeRow = Assert.Single(csvRows, r => r.PageName == "OutOfScope.aspx");
+        Assert.Equal("ExactContentLocator", inScopeRow.UsageAttributionState);
+        Assert.Equal(3, inScopeRow.AuditViewsCount);
+        Assert.Equal(0, outOfScopeRow.AuditViewsCount);
+        Assert.NotEqual("ExactContentLocator", outOfScopeRow.UsageAttributionState);
+    }
+
     private sealed class DelegatingSink(Action<string> onEmit) : Serilog.Core.ILogEventSink
     {
         public void Emit(Serilog.Events.LogEvent logEvent) => onEmit(logEvent.RenderMessage());

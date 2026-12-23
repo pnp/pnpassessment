@@ -38,15 +38,47 @@ internal static class ClassicPageAuditAnalysis
             throw new SnapshotIntegrityException("Succeeded audit query has no records array.");
         Dictionary<string, (int Views, int Creates, int Edits, HashSet<string> Users)>? results =
             new Dictionary<string, (int Views, int Creates, int Edits, HashSet<string> Users)>(LocatorComparer);
+        int skippedLocators = 0;
+        Dictionary<string, int>? skippedByReason = null;
         foreach (JsonElement record in values.EnumerateArray())
         {
             if (record.ValueKind != JsonValueKind.Object ||
                 !record.TryGetProperty("operation", out JsonElement operation) ||
                 !TryGetJsonString(operation, out string? op) ||
-                !record.TryGetProperty("objectId", out JsonElement objectId) ||
-                !TryGetJsonString(objectId, out string? url))
+                !record.TryGetProperty("objectId", out JsonElement objectId))
                 continue;
-            if (string.IsNullOrEmpty(url) || !IsAspxLocator(url)) continue;
+            if (!TryGetJsonString(objectId, out string? url))
+            {
+                skippedLocators++;
+                skippedByReason ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                skippedByReason["invalid_object_id_token"] =
+                    skippedByReason.GetValueOrDefault("invalid_object_id_token") + 1;
+                continue;
+            }
+
+            if (string.IsNullOrEmpty(url))
+            {
+                skippedLocators++;
+                skippedByReason ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                skippedByReason["empty_locator"] = skippedByReason.GetValueOrDefault("empty_locator") + 1;
+                continue;
+            }
+
+            if (!IsAspxLocator(url))
+            {
+                // Classify only malformed/non-HTTPS/unsafe locators as skipped-locator warnings (normal non-.aspx
+                // SharePoint events that still parse as valid HTTPS URLs are ordinary out-of-scope audit records).
+                string? rejectReason = ClassifyMalformedAuditLocator(url);
+                if (rejectReason != null)
+                {
+                    skippedLocators++;
+                    skippedByReason ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                    skippedByReason[rejectReason] = skippedByReason.GetValueOrDefault(rejectReason) + 1;
+                }
+
+                continue;
+            }
+
             if (!results.TryGetValue(url, out (int Views, int Creates, int Edits, HashSet<string> Users) value))
                 value = (0, 0, 0, new(StringComparer.Ordinal));
             if (record.TryGetProperty("userId", out JsonElement user) &&
@@ -61,6 +93,17 @@ internal static class ClassicPageAuditAnalysis
                 value.Creates + (string.Equals(op, "ClassicPageCreated", StringComparison.OrdinalIgnoreCase) ? 1 : 0),
                 value.Edits + (string.Equals(op, "ClassicPageEdited", StringComparison.OrdinalIgnoreCase) ? 1 : 0),
                 value.Users);
+        }
+
+        if (skippedLocators > 0 && skippedByReason != null)
+        {
+            string summary = string.Join(
+                ", ",
+                skippedByReason.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"));
+            Serilog.Log.Warning(
+                "[Audit] skipped {SkippedCount} malformed/unsupported Purview audit locator(s) during parsing ({Reasons})",
+                skippedLocators,
+                summary);
         }
 
         return results.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
@@ -105,6 +148,7 @@ internal static class ClassicPageAuditAnalysis
         {
             char c = rawPath[i];
             if (c == '\\' || char.IsControl(c)) return true;
+            if (c == '/' && i + 1 < rawPath.Length && rawPath[i + 1] == '/') return true;
             if (c == '%' && i + 2 < rawPath.Length && rawPath[i + 1] == '5' && rawPath[i + 2] is 'c' or 'C')
                 return true;
         }
@@ -120,6 +164,36 @@ internal static class ClassicPageAuditAnalysis
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Classifies why a non-empty Purview audit locator failed validation (using only redacted reason codes — never
+    /// logging hostnames, paths, query strings, or user info). Returns <c>null</c> for a syntactically valid HTTPS or
+    /// server-relative locator that simply does not end in <c>.aspx</c>.
+    /// </summary>
+    private static string? ClassifyMalformedAuditLocator(string locator)
+    {
+        if (locator.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            return "non_https_scheme";
+        if (locator.StartsWith('/'))
+        {
+            if (locator.StartsWith("//", StringComparison.Ordinal) || char.IsWhiteSpace(locator[^1]))
+                return "invalid_relative_locator";
+            int end = locator.IndexOfAny(['?', '#']);
+            ReadOnlySpan<char> rawPath = end < 0 ? locator.AsSpan() : locator.AsSpan(0, end);
+            if (HasUnsafePathSegment(rawPath) ||
+                !Uri.TryCreate("https://audit.invalid" + locator, UriKind.Absolute, out Uri? relUri) ||
+                relUri.Scheme != "https" ||
+                !relUri.IsDefaultPort ||
+                !string.IsNullOrEmpty(relUri.UserInfo) ||
+                !string.Equals(relUri.Host, "audit.invalid", StringComparison.OrdinalIgnoreCase))
+                return "invalid_relative_locator";
+            return null;
+        }
+
+        if (!TryParseStrictHttpsLocator(locator, out _, out _, out bool hasExplicitPath) || !hasExplicitPath)
+            return "invalid_https_locator";
+        return null;
     }
 
     /// <summary>
