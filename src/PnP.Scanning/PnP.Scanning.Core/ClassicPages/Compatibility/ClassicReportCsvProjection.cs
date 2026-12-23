@@ -1000,7 +1000,7 @@ internal static class ClassicReportCsvProjection
             usage.Stats == null ? null : key => usage.Stats[key]);
 
     private static string OwnerScopedLocatorKey(string ownerSiteUrl, string canonicalLocator) =>
-        ownerSiteUrl.TrimEnd('/').ToLowerInvariant() + "\0" + ClassicPageAuditAnalysis.LocatorKey(canonicalLocator);
+        PipelineStore.NormalizeOwnerSiteKey(ownerSiteUrl) + "\0" + ClassicPageAuditAnalysis.LocatorKey(canonicalLocator);
 
     private static void ApplyUsageCore(
         ClassicPageCsvRow row,

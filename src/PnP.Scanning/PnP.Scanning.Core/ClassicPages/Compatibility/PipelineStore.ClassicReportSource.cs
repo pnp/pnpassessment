@@ -210,7 +210,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
     }
 
     private static string NormalizeOwnerSite(string siteUrl) =>
-        siteUrl.TrimEnd('/').ToLowerInvariant();
+        PipelineStore.NormalizeOwnerSiteKey(siteUrl);
 
     /// <summary>Computes aggregated audit totals directly in SQLite without materializing user hash strings in memory.</summary>
     internal AggregatedAuditUsage? LookupAggregated(string? firstKey, string? secondKey) =>

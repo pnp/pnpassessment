@@ -1260,6 +1260,155 @@ public sealed class ClassicPageAuditLogRedactionTests
         Assert.Equal(7, siteBRow.AuditViewsCount);
     }
 
+    [Fact]
+    public async Task Encoded_Unicode_site_paths_resolve_to_decoded_owner_site_ahead_of_tenant_root_across_SQLite_and_CSV()
+    {
+        string rootSite = "https://contoso.sharepoint.com";
+        string cafeSite = "https://contoso.sharepoint.com/sites/café";
+        string encodedItemPath = "/sites/caf%C3%A9/_layouts/15/listform.aspx?PageType=4&ListId=%7B11111111-1111-1111-1111-111111111111%7D&ID=7";
+        string encodedAuditLocator = "https://contoso.sharepoint.com" + encodedItemPath;
+
+        // 1. Direct ResolveOwnerSite must pick /sites/café (NOT rootSite and NOT null)!
+        Dictionary<string, string> lookup = PipelineStore.BuildSitePrefixLookup([rootSite, cafeSite]);
+        Assert.Equal(cafeSite, PipelineStore.ResolveOwnerSite(encodedAuditLocator, lookup));
+
+        // 2. EphemeralAuditIndex (streaming CSV path) must attribute ONLY to cafeSite, NEVER to rootSite!
+        ClassicAuditPageStats[] stats = [new(encodedAuditLocator, 5, 1, 0, ["u1", "u2"])];
+        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildFromStatsAsync(
+            stats,
+            [rootSite, cafeSite],
+            CancellationToken.None);
+        string locatorKey = ClassicPageAuditAnalysis.LocatorKey(encodedAuditLocator);
+        Assert.Null(index.LookupAggregatedForSite(rootSite, locatorKey, null));
+        AggregatedAuditUsage? cafeUsage = index.LookupAggregatedForSite(cafeSite, locatorKey, null);
+        Assert.NotNull(cafeUsage);
+        Assert.Equal(5, cafeUsage!.Value.Views);
+        Assert.Equal(2, cafeUsage.Value.UniqueUsers);
+
+        // 3. ClassicReportCsvProjection.SelectPages (in-memory CSV UsageIndex path) must attribute to cafeSite!
+        Guid scanId = Guid.NewGuid();
+        Guid cafeSiteId = Guid.Parse("cccccccc-1111-1111-1111-111111111111");
+        Guid cafeWebId = Guid.Parse("cccccccc-2222-2222-2222-222222222222");
+        Guid cafeFileId = Guid.Parse("cccccccc-3333-3333-3333-333333333333");
+        string aspxEvidence = JsonSerializer.Serialize(new PnP.Scanning.Core.ClassicPages.Contracts.Page.AspxPageEvidence(
+            "Available", "hash", "Microsoft.SharePoint.WebPartPages.WebPartPage", "Declared", null, null, null,
+            false, false, false, "Complete", DateTime.UnixEpoch));
+        ClassicCollectionScope scope = new(
+            [rootSite, cafeSite],
+            [
+                new(rootSite, [new(rootSite, "/", "STS#0")], PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete),
+                new(cafeSite, [new(cafeSite, "/", "STS#0")], PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete),
+            ],
+            true,
+            new ClassicCollectionOptions(false, false, false, false, 14),
+            DateTime.UnixEpoch,
+            DateTime.UnixEpoch.AddDays(1),
+            []);
+        ClassicCompatibilityPayload payload = new(
+            [
+                new PnP.Scanning.Core.ClassicPages.Contracts.Page.ClassicPageRow
+                {
+                    ScanId = scanId,
+                    Identity = PnP.Scanning.Core.ClassicPages.Contracts.Page.PageIdentity.File(cafeSiteId, cafeFileId),
+                    SiteCollectionId = cafeSiteId,
+                    WebId = cafeWebId,
+                    FileUniqueId = cafeFileId,
+                    SiteUrl = cafeSite,
+                    WebUrl = "/",
+                    PageUrl = encodedItemPath,
+                    PageName = "listform.aspx",
+                    PageType = "WebPartPage",
+                    AssessmentStatus = "Complete",
+                },
+            ],
+            [],
+            [],
+            [
+                new SPFile
+                {
+                    ScanId = scanId, SiteCollectionId = cafeSiteId, WebId = cafeWebId, FileUniqueId = cafeFileId,
+                    SiteUrl = cafeSite, WebUrl = "/", ServerRelativeUrl = encodedItemPath,
+                    FileName = "listform.aspx", FileReadState = "Complete", CoverageState = "Observed",
+                    NoExecuteRaw = "0", AspxEvidenceJson = aspxEvidence,
+                    FirstObservedAtUtc = DateTime.UnixEpoch, ObservedAtUtc = DateTime.UnixEpoch,
+                },
+            ],
+            [
+                new PnP.Scanning.Core.ClassicPages.Contracts.Web.WebFacts(
+                    cafeSite, "/", "STS#0", cafeSiteId, cafeWebId, DateTime.UnixEpoch, [], [],
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    null, 0, null,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.NotAttempted,
+                    PnP.Scanning.Core.ClassicPages.Contracts.Shared.SourceReadState.Complete),
+            ],
+            scope,
+            [],
+            stats);
+        ClassicReportSource source = new(
+            scanId,
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            payload,
+            [new(0, scope.AuditWindowStart, scope.AuditWindowEnd, "q1", "succeeded", null)]);
+        ClassicPageCsvRow row = Assert.Single(ClassicReportCsvProjection.SelectPages(source));
+        Assert.Equal("ExactContentLocator", row.UsageAttributionState);
+        Assert.Equal(5, row.AuditViewsCount);
+        Assert.Equal(2, row.AuditUniqueUsers);
+
+        // 4. SQLite materialization must also resolve the exact owner site (/sites/café, NOT tenant root)!
+        using StoreCase data = new("unicode-site-prefix-sqlite");
+        Guid snapId = Guid.NewGuid(), collId = Guid.NewGuid(), runId = Guid.NewGuid();
+        await data.Store.CreateCollectionAsync(
+            new PnP.Scanning.Core.Storage.Scan { ScanId = scanId, CLIMode = "Classic", Status = PnP.Scanning.Core.Storage.ScanStatus.Queued, StartDate = DateTime.UnixEpoch },
+            new SourceSnapshotRow { SnapshotId = snapId, AssessmentId = scanId, ModuleKey = ClassicPageModule.Key, InputVersion = ClassicPageModule.InputVersion, ScopeJson = VersionedJson.From(scope).Json, CreatedAtUtc = DateTime.UnixEpoch },
+            new PhaseRunRow { RunId = collId, AssessmentId = scanId, SnapshotId = snapId, ModuleKey = ClassicPageModule.Key, InputVersion = ClassicPageModule.InputVersion, Kind = PhaseKind.Collection, CurrentPhase = PhaseKind.Collection, Status = PnP.Scanning.Core.Storage.ScanStatus.Queued, ParametersJson = new PipelineRunSettings(1, VersionedJson.Empty.Json, VersionedJson.Empty.Json).Serialize(), CreatedAtUtc = DateTime.UnixEpoch },
+            null,
+            CancellationToken.None);
+        await data.Store.SetRunningAsync(scanId, collId, collId, CancellationToken.None);
+        ISnapshotWriter sw = data.Store.SnapshotWriter(scanId, snapId, collId);
+        Guid scopeObsId = Guid.NewGuid();
+        Guid chunkObsId = Guid.NewGuid();
+        await sw.CommitAsync(new CollectionRecord(new CollectedObservation(scopeObsId, "CollectionScope:assessment", null, AcquisitionStatus.Complete, VersionedJson.From(new { kind = "CollectionScope" }), CollectionJson.Bytes(scope), null), VersionedJson.From(new { kind = "CollectionScope" })), CancellationToken.None);
+        await sw.CommitAsync(new CollectionRecord(new CollectedObservation(chunkObsId, "AuditChunk:0", null, AcquisitionStatus.Complete, VersionedJson.From(new { kind = "AuditChunk" }), CollectionJson.Bytes(new PnP.Scanning.Core.ClassicPages.Contracts.Audit.ClassicPageAuditChunkSource(0, scope.AuditWindowStart, scope.AuditWindowEnd, "q1", "succeeded", null)), null), VersionedJson.From(new { kind = "AuditChunk" })), CancellationToken.None);
+        await sw.SealAsync(CancellationToken.None);
+        await data.Store.SettleRootAsync(scanId, collId, PnP.Scanning.Core.Storage.ScanStatus.Finished, null, CancellationToken.None);
+        await data.Store.CreateAnalysisAsync(
+            new PhaseRunRow { RunId = runId, AssessmentId = scanId, ParentRunId = collId, SnapshotId = snapId, ModuleKey = ClassicPageModule.Key, InputVersion = ClassicPageModule.InputVersion, RuleVersion = ClassicPageModule.RuleVersion, Kind = PhaseKind.Analysis, CurrentPhase = PhaseKind.Analysis, Status = PnP.Scanning.Core.Storage.ScanStatus.Queued, ParametersJson = (new PipelineRunSettings(1, VersionedJson.Empty.Json, VersionedJson.Empty.Json) with { AnalysisRunId = runId }).Serialize(), CreatedAtUtc = DateTime.UnixEpoch.AddMinutes(1) },
+            CancellationToken.None);
+        await data.Store.SetRunningAsync(scanId, runId, runId, CancellationToken.None);
+        IAnalysisResultWriter rw = data.Store.ResultWriter(scanId, runId);
+        await rw.WriteAsync(new AnalysisResult(scopeObsId, AnalysisOutcome.Analyzed, "ok", VersionedJson.From(new { ok = true })), CancellationToken.None);
+        await rw.WriteAsync(new AnalysisResult(chunkObsId, AnalysisOutcome.Analyzed, "ok", VersionedJson.From(new { ok = true })), CancellationToken.None);
+        static async IAsyncEnumerable<AnalysisReportRow> StreamRows(IEnumerable<AnalysisReportRow> items)
+        {
+            foreach (AnalysisReportRow item in items) yield return item;
+            await Task.CompletedTask;
+        }
+
+        await data.Store.ReportWriter(scanId, runId).PublishStreamingAsync(
+            StreamRows(
+            [
+                new AnalysisReportRow(
+                    ClassicCompatibility.ScopeKind,
+                    "scope",
+                    0,
+                    VersionedJson.From(new ClassicCompatibilityScopePayload(scope, [], [chunkObsId]))),
+                new AnalysisReportRow(ClassicCompatibility.AuditKind, "audit:0", 0, VersionedJson.From(stats)),
+            ]),
+            CancellationToken.None);
+        await data.Store.FinishAnalysisAsync(scanId, runId);
+        await data.Store.MaterializeClassicAsync(scanId, runId, CancellationToken.None);
+
+        using ScanContext verify = data.Store.CreateContext(scanId, readOnly: true);
+        ClassicPageAuditUsage[] allRows = await verify.ClassicPageAuditUsages.AsNoTracking().ToArrayAsync();
+        ClassicPageAuditUsage usageRow = Assert.Single(allRows, r => r.PageUrl == encodedItemPath);
+        Assert.Equal(cafeSite, usageRow.SiteUrl);
+        Assert.Equal(5, usageRow.AuditViewsCount);
+        Assert.Equal(2, usageRow.AuditUniqueUsers);
+        Assert.DoesNotContain(allRows, r => r.SiteUrl == rootSite && r.AuditViewsCount > 0);
+    }
+
     private sealed class DelegatingSink(Action<string> onEmit) : Serilog.Core.ILogEventSink
     {
         public void Emit(Serilog.Events.LogEvent logEvent) => onEmit(logEvent.RenderMessage());

@@ -648,14 +648,64 @@ internal sealed partial class PipelineStore
         return parameter;
     }
 
+    /// <summary>
+    /// Normalizes a site URL or URL prefix (authority + path before query/fragment) for consistent ownership matching
+    /// across decoded and percent-encoded non-ASCII site paths (e.g. <c>/sites/café</c> vs <c>/sites/caf%C3%A9</c>)
+    /// while preserving literal <c>/</c> segment boundaries (<c>%2F</c> is never turned into a separator).
+    /// </summary>
+    internal static string NormalizeOwnerSiteKey(string url)
+    {
+        if (TryCanonicalizeAuditLocator(url, out string? canonical))
+            url = canonical!;
+        int end = url.IndexOfAny(['?', '#']);
+        string raw = (end < 0 ? url : url[..end]).TrimEnd('/');
+        int schemeIdx = raw.IndexOf("://", StringComparison.Ordinal);
+        if (schemeIdx < 0)
+            return raw.ToLowerInvariant();
+        int pathStart = raw.IndexOf('/', schemeIdx + 3);
+        if (pathStart < 0)
+            return raw.ToLowerInvariant();
+        string authority = raw[..pathStart].ToLowerInvariant();
+        string[] segments = raw[(pathStart + 1)..].Split('/');
+        for (int i = 0; i < segments.Length; i++)
+        {
+            if (segments[i].Contains('%'))
+            {
+                // Decode per segment except encoded slashes (%2F/%2f) so segment boundaries stay invariant.
+                segments[i] = DecodeSegmentPreservingEncodedSlashes(segments[i]);
+            }
+        }
+
+        return authority + "/" + string.Join('/', segments).ToLowerInvariant();
+    }
+
+    private static string DecodeSegmentPreservingEncodedSlashes(string segment)
+    {
+        // Replace %2f/%2F temporarily only when present so Uri.UnescapeDataString never turns an encoded slash
+        // inside one path segment into a segment delimiter.
+        if (!segment.Contains("%2f", StringComparison.OrdinalIgnoreCase))
+        {
+            try { return Uri.UnescapeDataString(segment); }
+            catch { return segment; }
+        }
+
+        string[] parts = System.Text.RegularExpressions.Regex.Split(segment, "%2[fF]");
+        for (int i = 0; i < parts.Length; i++)
+        {
+            try { parts[i] = Uri.UnescapeDataString(parts[i]); }
+            catch { }
+        }
+
+        return string.Join("%2f", parts);
+    }
+
     /// <summary>Builds a case-insensitive site-prefix lookup table for O(path-depth) owner-site resolution.</summary>
     internal static Dictionary<string, string> BuildSitePrefixLookup(IEnumerable<string> siteCollectionUrls)
     {
         Dictionary<string, string> lookup = new(StringComparer.OrdinalIgnoreCase);
         foreach (string site in siteCollectionUrls)
         {
-            string key = TryCanonicalizeAuditLocator(site, out string? canonical) ? canonical! : site;
-            lookup[key.TrimEnd('/')] = site;
+            lookup[NormalizeOwnerSiteKey(site)] = site;
         }
 
         return lookup;
@@ -664,19 +714,16 @@ internal sealed partial class PipelineStore
     /// <summary>Resolves the longest matching site-collection prefix in O(path-depth) instead of scanning all sites.</summary>
     internal static string? ResolveOwnerSite(string locator, Dictionary<string, string> siteLookup)
     {
-        if (TryCanonicalizeAuditLocator(locator, out string? canonical))
-            locator = canonical!;
-        int end = locator.IndexOfAny(['?', '#']);
-        ReadOnlySpan<char> path = end < 0 ? locator.AsSpan() : locator.AsSpan(0, end);
-        int authorityEnd = path.IndexOf("://", StringComparison.Ordinal);
+        string normalized = NormalizeOwnerSiteKey(locator);
+        int authorityEnd = normalized.IndexOf("://", StringComparison.Ordinal);
         int minSlash = authorityEnd < 0 ? 0 : authorityEnd + 3;
-        int pos = path.LastIndexOf('/');
+        int pos = normalized.LastIndexOf('/');
         while (pos >= minSlash)
         {
-            string candidate = path[..pos].ToString();
+            string candidate = normalized[..pos];
             if (siteLookup.TryGetValue(candidate, out string? owner))
                 return owner;
-            pos = path[..pos].LastIndexOf('/');
+            pos = normalized[..pos].LastIndexOf('/');
         }
 
         return null;
