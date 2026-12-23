@@ -586,12 +586,16 @@ internal sealed class PipelineCoordinator(
                         execution.Progress = new(PhaseStages.PreparingReport);
                         if (module is IAnalysisFinalizer finalizer)
                         {
-                            await finalizer.FinalizeAsync(
-                                snapshotReader,
-                                store.ResultReader(root.AssessmentId, phase.RunId),
-                                store.ReportWriter(root.AssessmentId, phase.RunId),
-                                new VersionedJson(PipelineRunSettings.Read(root).AnalysisParametersJson),
-                                token);
+                            if (!await store.HasVerifiedPublishedReportsAsync(root.AssessmentId, phase.RunId, token))
+                            {
+                                await finalizer.FinalizeAsync(
+                                    snapshotReader,
+                                    store.ResultReader(root.AssessmentId, phase.RunId),
+                                    store.ReportWriter(root.AssessmentId, phase.RunId),
+                                    new VersionedJson(PipelineRunSettings.Read(root).AnalysisParametersJson),
+                                    token);
+                            }
+
                             await store.FinishAnalysisAsync(root.AssessmentId, phase.RunId, token);
                         }
                         else
@@ -677,6 +681,8 @@ internal sealed class PipelineCoordinator(
     /// <summary>
     /// Determines whether persisted phase rows own the assessment lifecycle.
     /// </summary>
+    internal PipelineStore Store => store;
+
     internal async Task<bool> OwnsAssessmentAsync(Guid assessmentId, CancellationToken token = default)
     {
         if (!File.Exists(store.DatabasePath(assessmentId))) return false;

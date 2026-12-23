@@ -25,6 +25,7 @@
 		<ProjectReference Include="..\PnP.Scanning.Core\PnP.Scanning.Core.csproj" />
 		<ProjectReference Include="..\PnP.Scanning.Process\PnP.Scanning.Process.csproj" />
 		<None Include="..\Reports\Classic\ClassicAssessmentReport.pbit" Link="Fixtures\ClassicAssessmentReport.pbit" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\Reports\Classic\PageDependenciesReport.pbit" Link="Fixtures\PageDependenciesReport.pbit" CopyToOutputDirectory="PreserveNewest" />
 		<None Include="..\Reports\Classic\classicdependencypages.csv" Link="Fixtures\PageDependencies\classicdependencypages.csv" CopyToOutputDirectory="PreserveNewest" />
 		<None Include="..\Reports\Classic\classicdependencies.csv" Link="Fixtures\PageDependencies\classicdependencies.csv" CopyToOutputDirectory="PreserveNewest" />
 		<None Include="..\Reports\Classic\classicdependencyreferences.csv" Link="Fixtures\PageDependencies\classicdependencyreferences.csv" CopyToOutputDirectory="PreserveNewest" />

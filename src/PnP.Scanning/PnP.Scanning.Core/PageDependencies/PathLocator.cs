@@ -11,6 +11,15 @@ namespace PnP.Scanning.Core.PageDependencies;
 /// </param>
 internal sealed record PathTarget(Origin Origin, string Path);
 
+internal enum ScopeTokenKind
+{
+    None,
+    Site,
+    SiteCollection,
+    MasterDefault,
+    MasterCustom
+}
+
 /// <summary>
 /// Resolves a path or URL as SharePoint markup writes it: the tokens ~site, ~sitecollection and ~masterurl, the
 /// $SPUrl expression, protocol-relative and absolute URLs, and paths relative to the file that holds them.
@@ -102,6 +111,32 @@ internal static class PathLocator
     /// <param name="decoded">True when the value is a path as SharePoint gives it, as for <see cref="Locate"/>.</param>
     internal static bool NamesAPath(string value, bool decoded) =>
         (decoded && IsServerRelative(value.Trim())) || AddressOf(value) is not null;
+
+    /// <summary>
+    /// Identifies which page-scope token (<c>~site/</c>, <c>~sitecollection/</c>, <c>~masterurl/default.master</c>,
+    /// or <c>~masterurl/custom.master</c>) begins the resolved address of <paramref name="value"/>, using the exact
+    /// same <c>$SPUrl</c> unwrapping and query/fragment stripping as <see cref="Locate"/>.
+    /// </summary>
+    internal static ScopeTokenKind GetScopeTokenKind(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return ScopeTokenKind.None;
+
+        string? text = AddressOf(value);
+        if (text is null)
+            return ScopeTokenKind.None;
+
+        if (text.StartsWith("~masterurl/default.master", StringComparison.OrdinalIgnoreCase))
+            return ScopeTokenKind.MasterDefault;
+        if (text.StartsWith("~masterurl/custom.master", StringComparison.OrdinalIgnoreCase))
+            return ScopeTokenKind.MasterCustom;
+        if (text.StartsWith("~sitecollection/", StringComparison.OrdinalIgnoreCase))
+            return ScopeTokenKind.SiteCollection;
+        if (text.StartsWith("~site/", StringComparison.OrdinalIgnoreCase))
+            return ScopeTokenKind.Site;
+
+        return ScopeTokenKind.None;
+    }
 
     // The address a value writes, ready to resolve: the URL of a $SPUrl expression, without the query and fragment,
     // and with a scheme when it is protocol-relative. Null when the value names no path wherever it is found: empty,

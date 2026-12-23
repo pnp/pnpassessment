@@ -13,6 +13,10 @@ namespace PnP.Scanning.Core.Services
     internal sealed class ReportManager
     {
         private const string ReportFolder = "report";
+        private const string PageAnalysisReportFolder = "page-analysis-report";
+        private const string PageDependenciesPbit = "PageDependenciesReport.pbit";
+        private const string PageDependenciesResource = "PnP.Scanning.Core.Scanners.Classic.PageDependenciesReport.pbit";
+        private const string ClassicAuthoringLocation = "q:\\\\github\\\\pnpassessment\\\\src\\\\PnP.Scanning\\\\Reports\\\\Classic\\\\";
         private const string ScansCsv = "scans.csv";
         private const string PropertiesCsv = "properties.csv";
         private const string HistoryCsv = "history.csv";
@@ -104,6 +108,11 @@ namespace PnP.Scanning.Core.Services
                 }
                 else if (scan.CLIMode == Mode.Classic.ToString())
                 {
+                    if (await IsPageAnalysisAssessmentAsync(dbContext, scanId))
+                    {
+                        return CreatePageDependenciesPowerBiReport(exportPath, delimiter);
+                    }
+
                     reportFile = "ClassicAssessmentReport.pbit";
                     // Put the report file in the report folder
                     string pbitFile = Path.Combine(exportPath, reportFile);
@@ -116,7 +125,7 @@ namespace PnP.Scanning.Core.Services
                     RewriteDataLocationsInPbit(
                         pbitFile,
                         delimiter,
-                        "q:\\\\github\\\\pnpassessment\\\\src\\\\PnP.Scanning\\\\Reports\\\\Classic\\\\",
+                        ClassicAuthoringLocation,
                         ",");
                 }
                 else if (scan.CLIMode == Mode.InfoPath.ToString())
@@ -205,10 +214,11 @@ namespace PnP.Scanning.Core.Services
             string delimiter = null)
         {
             exportPath = EnsureReportPath(scanId, exportPath);
+            string effectiveDelimiter = NormalizeDelimiter(delimiter);
 
             using (var dbContext = await StorageManager.GetScanContextForDataExportAsync(scanId))
             {
-                var config = new CsvConfiguration(CultureInfo.InvariantCulture) { Delimiter = delimiter, };
+                var config = new CsvConfiguration(CultureInfo.InvariantCulture) { Delimiter = effectiveDelimiter, };
 
                 var scan = await dbContext.Scans.Where(p => p.ScanId == scanId).FirstOrDefaultAsync();
                 if (scan == null)
@@ -221,6 +231,29 @@ namespace PnP.Scanning.Core.Services
                 {
                     Log.Error("Assessment {ScanId} was not Finished or Paused, can't export the data", scanId);
                     throw new Exception($"Assessment {scanId} was not Finished or Paused, can't export the data");
+                }
+
+                if (scan.CLIMode == Mode.Classic.ToString() && await IsPageAnalysisAssessmentAsync(dbContext, scanId))
+                {
+                    string pageStaging = Path.Combine(exportPath, ".staging-" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(pageStaging);
+                    try
+                    {
+                        await PnP.Scanning.Core.PageDependencies.Export.PageDependencyExport.WriteAsync(
+                            dbContext,
+                            scanId,
+                            pageStaging,
+                            config,
+                            default);
+                        PublishStagedDirectory(pageStaging, exportPath, removeStaleUsageCsv: false);
+                    }
+                    finally
+                    {
+                        try { if (Directory.Exists(pageStaging)) Directory.Delete(pageStaging, recursive: true); }
+                        catch { }
+                    }
+
+                    return exportPath;
                 }
 
                 // Write the entire export set to a staging directory and publish only after all files succeed,
@@ -484,10 +517,15 @@ namespace PnP.Scanning.Core.Services
             string exportPath,
             bool removeStaleUsageCsv,
             Action<string, string> moveFile = null,
-            Action<string> deleteFile = null)
+            Action<string> deleteFile = null,
+            Action<string, string, string> replaceFile = null)
         {
             Action<string, string> move = moveFile ?? ((src, dst) => File.Move(src, dst, overwrite: true));
             Action<string> remove = deleteFile ?? File.Delete;
+            Action<string, string, string> replace = replaceFile ??
+                (moveFile == null
+                    ? ((src, dst, bak) => File.Replace(src, dst, bak, ignoreMetadataErrors: true))
+                    : null);
             using Mutex publishMutex = AcquireDirectoryPublishMutex(exportPath);
             try
             {
@@ -508,6 +546,26 @@ namespace PnP.Scanning.Core.Services
                         if (existed)
                         {
                             string backupFile = Path.Join(backupPath, fileName);
+                            if (replace != null)
+                            {
+                                try
+                                {
+                                    // Replace atomically in one OS operation so existing CSVs/PBIT never disappear during publish.
+                                    replace(stagedFile, destFile, backupFile);
+                                    replacedFiles.Add((destFile, backupFile));
+                                }
+                                catch
+                                {
+                                    // ReplaceFileW can fail after moving destFile to backupFile (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2);
+                                    // record the backup so rollback restores destFile rather than deleting it.
+                                    if (File.Exists(backupFile))
+                                        replacedFiles.Add((destFile, backupFile));
+                                    throw;
+                                }
+
+                                continue;
+                            }
+
                             move(destFile, backupFile);
                             replacedFiles.Add((destFile, backupFile));
                         }
@@ -706,16 +764,6 @@ namespace PnP.Scanning.Core.Services
                     scanId,
                     default);
 
-            // The Page dependencies tables: every Classic report writes them, with their headers only when the
-            // assessment has no page analysis, so the shared template always finds them. Their rows are checked
-            // before any file is written.
-            await PnP.Scanning.Core.PageDependencies.Export.PageDependencyExport.WriteAsync(
-                dbContext,
-                scanId,
-                exportPath,
-                config,
-                default);
-
             // Physical inventory, scope coverage, references, pagination, gaps and the final verdict
             // share the assessment-owned discovery.csv report. Stream per distinct RowType in PK_ClassicPageDiscoveries
             // (ScanId, RecordKey) order so SQLite never spills EvidenceJson payloads into a temp B-tree sort.
@@ -858,6 +906,201 @@ namespace PnP.Scanning.Core.Services
                 config);
         }
 
+        internal sealed record PageAnalysisExportSummary(
+            string ExportPath,
+            string ReportFilePath,
+            int IncludedRuns,
+            int ListedPages,
+            int SupersededPages,
+            int Dependencies,
+            int References,
+            IReadOnlyList<PnP.Scanning.Core.Storage.Pipeline.PageDependencyRunCandidate> Skipped);
+
+        internal static string NormalizeDelimiter(string delimiter) =>
+            string.IsNullOrEmpty(delimiter) ? "," : delimiter;
+
+        internal static async Task<bool> IsPageAnalysisAssessmentAsync(ScanContext dbContext, Guid scanId)
+        {
+            try
+            {
+                return await dbContext.PhaseRuns.AsNoTracking()
+                    .AnyAsync(run => run.AssessmentId == scanId &&
+                                     run.ParentRunId == null &&
+                                     run.ModuleKey == PnP.Scanning.Core.PageDependencies.Collection.PageAnalysisModule.Key);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static string CreatePageDependenciesPowerBiReport(string exportPath, string delimiter)
+        {
+            string normalizedExport = Path.GetFullPath(exportPath);
+            string effectiveDelimiter = NormalizeDelimiter(delimiter);
+            Directory.CreateDirectory(normalizedExport);
+            string stagingDir = Path.Combine(normalizedExport, ".staging-pbit-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stagingDir);
+            try
+            {
+                string stagedPbit = Path.Combine(stagingDir, PageDependenciesPbit);
+                PersistPBitFromResource(PageDependenciesResource, stagedPbit);
+                RewriteDataLocationsInPbit(stagedPbit, effectiveDelimiter, ClassicAuthoringLocation, ",", normalizedExport);
+                PublishStagedDirectory(stagingDir, normalizedExport, removeStaleUsageCsv: false);
+                return Path.Combine(normalizedExport, PageDependenciesPbit);
+            }
+            finally
+            {
+                try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); }
+                catch { }
+            }
+        }
+
+        /// <summary>
+        /// Exports PageAnalysis tables (and optionally the dedicated PageDependenciesReport.pbit) into
+        /// <paramref name="exportPath"/>: either one specific assessment when <paramref name="scanId"/> is given, or
+        /// compounded across every compatible finished PageAnalysis assessment under <paramref name="store"/> (latest
+        /// compatible run wins per listed page). All CSVs and the PBIT are staged together and published under one
+        /// directory publish mutex with per-file atomic replacement and rollback on failure (refresh Power BI after the
+        /// export command completes).
+        /// </summary>
+        internal static async Task<PageAnalysisExportSummary> ExportPageAnalysisReportAsync(
+            Guid? scanId,
+            PnP.Scanning.Core.Storage.Pipeline.PipelineStore store,
+            string exportPath,
+            string delimiter,
+            CancellationToken token,
+            bool includePowerBiReport = false)
+        {
+            if (scanId.HasValue && scanId.Value == Guid.Empty)
+                throw new ArgumentException("Assessment id cannot be empty.", nameof(scanId));
+
+            Guid? targetId = scanId;
+            string effectiveDelimiter = NormalizeDelimiter(delimiter);
+            string resolvedPath = Path.GetFullPath(
+                string.IsNullOrEmpty(exportPath)
+                    ? targetId.HasValue
+                        ? Path.Join(store.RootDirectory, targetId.Value.ToString(), ReportFolder)
+                        : Path.Join(store.RootDirectory, PageAnalysisReportFolder)
+                    : exportPath);
+
+            List<PnP.Scanning.Core.PageDependencies.Export.CompoundedPageAnalysisSource> ready = [];
+            List<PnP.Scanning.Core.Storage.Pipeline.PageDependencyRunCandidate> skipped = [];
+
+            IEnumerable<Guid> candidates = targetId.HasValue ? [targetId.Value] : store.AssessmentsOnDisk();
+            foreach (Guid id in candidates)
+            {
+                token.ThrowIfCancellationRequested();
+                string dbPath = store.DatabasePath(id);
+                if (!File.Exists(dbPath))
+                {
+                    if (targetId.HasValue)
+                        throw new Exception($"There was no assessment result found for assessment {id}");
+                    continue;
+                }
+
+                try
+                {
+                    await using ScanContext db = store.CreateContext(id, readOnly: true);
+                    PnP.Scanning.Core.Storage.Pipeline.PageDependencyRunCandidate inspected =
+                        await PnP.Scanning.Core.Storage.Pipeline.PipelineStore
+                            .InspectPageDependencyRunAsync(db, id, token);
+
+                    if (inspected.Readiness == PnP.Scanning.Core.Storage.Pipeline.PageDependencyReadiness.NotPageAnalysis)
+                    {
+                        if (targetId.HasValue)
+                            throw new InvalidOperationException(
+                                $"Assessment {id} is not a PageAnalysis assessment.");
+                        continue;
+                    }
+
+                    if (inspected.Readiness == PnP.Scanning.Core.Storage.Pipeline.PageDependencyReadiness.Ready &&
+                        inspected.AnalysisRunId is Guid runId &&
+                        inspected.RunRow is not null)
+                    {
+                        Guid capturedId = id;
+                        ready.Add(new PnP.Scanning.Core.PageDependencies.Export.CompoundedPageAnalysisSource(
+                            capturedId,
+                            runId,
+                            inspected.RunRow,
+                            _ => Task.FromResult(store.CreateContext(capturedId, readOnly: true))));
+                    }
+                    else
+                    {
+                        if (targetId.HasValue)
+                        {
+                            if (inspected.Readiness == PnP.Scanning.Core.Storage.Pipeline.PageDependencyReadiness.UnsupportedVersion)
+                                throw new NotSupportedException(inspected.Reason);
+                            if (inspected.Readiness == PnP.Scanning.Core.Storage.Pipeline.PageDependencyReadiness.IntegrityError)
+                                throw new PnP.Scanning.Core.Pipeline.Contracts.Module.SnapshotIntegrityException(inspected.Reason);
+                            throw new InvalidOperationException(inspected.Reason);
+                        }
+
+                        skipped.Add(inspected);
+                        Log.Warning("Skipping PageAnalysis assessment {ScanId}: {Reason}", id, inspected.Reason);
+                    }
+                }
+                catch (Exception ex) when (!targetId.HasValue && ex is not OperationCanceledException)
+                {
+                    skipped.Add(new PnP.Scanning.Core.Storage.Pipeline.PageDependencyRunCandidate(
+                        id,
+                        null,
+                        PnP.Scanning.Core.Storage.Pipeline.PageDependencyReadiness.Unreadable,
+                        $"Assessment {id} could not be read: {ex.Message}",
+                        null));
+                    Log.Warning(ex, "Skipping unreadable assessment {ScanId} during PageAnalysis report export", id);
+                }
+            }
+
+            if (ready.Count == 0)
+            {
+                string detail = skipped.Count == 0
+                    ? "No finished PageAnalysis assessments were found."
+                    : $"No compatible finished PageAnalysis assessments were found ({skipped.Count} skipped: " +
+                      $"{string.Join("; ", skipped.Select(s => s.Reason ?? $"{s.AssessmentId} ({s.Readiness})"))}).";
+                throw new InvalidOperationException(detail);
+            }
+
+            Directory.CreateDirectory(resolvedPath);
+            CsvConfiguration config = new(CultureInfo.InvariantCulture) { Delimiter = effectiveDelimiter };
+            string stagingPath = Path.Combine(resolvedPath, ".staging-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stagingPath);
+            try
+            {
+                PnP.Scanning.Core.PageDependencies.Export.CompoundedExportResult result =
+                    await PnP.Scanning.Core.PageDependencies.Export.PageDependencyExport.WriteCompoundedAsync(
+                        ready,
+                        stagingPath,
+                        config,
+                        token);
+
+                string reportFilePath = null;
+                if (includePowerBiReport)
+                {
+                    string stagedPbit = Path.Combine(stagingPath, PageDependenciesPbit);
+                    PersistPBitFromResource(PageDependenciesResource, stagedPbit);
+                    RewriteDataLocationsInPbit(stagedPbit, effectiveDelimiter, ClassicAuthoringLocation, ",", resolvedPath);
+                    reportFilePath = Path.Combine(resolvedPath, PageDependenciesPbit);
+                }
+
+                PublishStagedDirectory(stagingPath, resolvedPath, removeStaleUsageCsv: false);
+                return new PageAnalysisExportSummary(
+                    resolvedPath,
+                    reportFilePath,
+                    result.IncludedRuns,
+                    result.ListedPages,
+                    result.SupersededPages,
+                    result.Dependencies,
+                    result.References,
+                    skipped);
+            }
+            finally
+            {
+                try { if (Directory.Exists(stagingPath)) Directory.Delete(stagingPath, recursive: true); }
+                catch { }
+            }
+        }
+
         private static string EnsureReportPath(Guid scanId, string exportPath)
         {
             // Export the data from the SQLite store
@@ -866,6 +1109,7 @@ namespace PnP.Scanning.Core.Services
                 exportPath = Path.Join(StorageManager.GetScanDataFolder(scanId), ReportFolder);
             }
 
+            exportPath = Path.GetFullPath(exportPath);
             // Ensure path exists
             Directory.CreateDirectory(exportPath);
             return exportPath;
@@ -888,95 +1132,111 @@ namespace PnP.Scanning.Core.Services
             }
         }
 
+        /// <summary>
+        /// Formats a directory path for embedding inside a JSON-encoded Power Query M string literal: appends a
+        /// trailing directory separator, escapes Power Query M string sequences (<c>"</c> -> <c>""</c>,
+        /// <c>#(</c> -> <c>#(#)(</c>), and JSON-escapes the result for <c>DataModelSchema</c>.
+        /// </summary>
+        internal static string EncodePowerQueryDirectoryForJson(string directoryPath)
+        {
+            string fullPath = Path.GetFullPath(directoryPath);
+            if (!fullPath.EndsWith(@"\"))
+                fullPath += @"\";
+
+            string mEscaped = fullPath
+                .Replace("\"", "\"\"", StringComparison.Ordinal)
+                .Replace("#(", "#(#)(", StringComparison.Ordinal);
+
+            return System.Text.Json.JsonEncodedText
+                .Encode(mEscaped, System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
+                .ToString();
+        }
+
         internal static void RewriteDataLocationsInPbit(
             string pbitFile,
             string newDelimiter,
             string oldLocation,
-            string oldDelimiter)
+            string oldDelimiter,
+            string targetCsvDirectory = null)
         {
-            string destinationPath = "";
-            string copiedFile = "";
-
             if (string.IsNullOrEmpty(pbitFile))
             {
                 throw new ArgumentNullException(nameof(pbitFile));
             }
 
-            if (!File.Exists(pbitFile))
+            string fullPbitFile = Path.GetFullPath(pbitFile);
+            if (!File.Exists(fullPbitFile))
             {
                 throw new Exception($"Pbit file {pbitFile} does not exist");
             }
 
-            string newLocation = Path.GetDirectoryName(pbitFile);
-            string extractPath = newLocation;
+            string effectiveDelimiter = NormalizeDelimiter(newDelimiter);
+            string newLocation = EncodePowerQueryDirectoryForJson(
+                string.IsNullOrWhiteSpace(targetCsvDirectory)
+                    ? Path.GetDirectoryName(fullPbitFile)
+                    : targetCsvDirectory);
 
-            if (!newLocation.EndsWith(@"\"))
+            string workDir = Path.Combine(Path.GetTempPath(), "pnp-pbit-rewrite-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(workDir);
+            try
             {
-                newLocation = newLocation + @"\";
-            }
+                string destinationPath = Path.Combine(workDir, "DataModelSchema");
+                string copiedFile = destinationPath + ".bak";
 
-            newLocation = newLocation.Replace(@"\", @"\\");
-
-            using (ZipArchive archive = ZipFile.Open(pbitFile, ZipArchiveMode.Update))
-            {
-                foreach (ZipArchiveEntry entry in archive.Entries)
+                using (ZipArchive archive = ZipFile.Open(fullPbitFile, ZipArchiveMode.Update))
                 {
-                    // Extract the current DataModelSchema file
-                    if (entry.FullName.Equals("DataModelSchema", StringComparison.OrdinalIgnoreCase))
+                    bool found = false;
+                    foreach (ZipArchiveEntry entry in archive.Entries)
                     {
-                        // Gets the full path to ensure that relative segments are removed.
-                        destinationPath = Path.GetFullPath(Path.Combine(extractPath, entry.FullName));
-
-                        // Ordinal match is safest, case-sensitive volumes can be mounted within volumes that
-                        // are case-insensitive.
-                        if (destinationPath.StartsWith(extractPath, StringComparison.Ordinal))
+                        if (entry.FullName.Equals("DataModelSchema", StringComparison.OrdinalIgnoreCase))
                         {
-                            entry.ExtractToFile(destinationPath);
-
-                            // Delete file from archive
+                            entry.ExtractToFile(destinationPath, overwrite: true);
                             entry.Delete();
-
+                            found = true;
                             break;
                         }
                     }
-                }
 
-                copiedFile = destinationPath + ".bak";
-                File.Copy(destinationPath, copiedFile, true);
-                File.Delete(destinationPath);
+                    if (!found)
+                        throw new InvalidDataException($"Pbit file {pbitFile} does not contain DataModelSchema.");
 
-                using (var sw = new StreamWriter(destinationPath, false, Encoding.Unicode))
-                using (var fs = File.OpenRead(copiedFile))
-                using (var sr = new StreamReader(fs, Encoding.Unicode))
-                {
-                    string line, newLine;
+                    File.Copy(destinationPath, copiedFile, true);
+                    File.Delete(destinationPath);
 
-                    while ((line = sr.ReadLine()) != null)
+                    using (var sw = new StreamWriter(destinationPath, false, Encoding.Unicode))
+                    using (var fs = File.OpenRead(copiedFile))
+                    using (var sr = new StreamReader(fs, Encoding.Unicode))
                     {
-                        newLine = line.Replace(oldLocation, newLocation, StringComparison.InvariantCultureIgnoreCase);
+                        string line, newLine;
 
-                        if (newDelimiter != null && newDelimiter != oldDelimiter)
+                        while ((line = sr.ReadLine()) != null)
                         {
-                            newLine = newLine.Replace(
-                                $"Delimiter=\\\"{oldDelimiter}\\\"",
-                                $"Delimiter=\\\"{newDelimiter}\\\"");
+                            newLine = line.Replace(oldLocation, newLocation, StringComparison.InvariantCultureIgnoreCase);
+
+                            if (effectiveDelimiter != oldDelimiter)
+                            {
+                                newLine = newLine.Replace(
+                                    $"Delimiter=\\\"{oldDelimiter}\\\"",
+                                    $"Delimiter=\\\"{effectiveDelimiter}\\\"");
+                            }
+
+                            sw.WriteLine(newLine);
                         }
-
-                        sw.WriteLine(newLine);
                     }
+
+                    // Drop first 2 bytes to get rid of the BOM (\uFEFF)
+                    var bytes = File.ReadAllBytes(destinationPath);
+                    File.WriteAllBytes(destinationPath, bytes.Skip(2).ToArray());
+
+                    // Add the modified DataModelSchema file back to the archive
+                    archive.CreateEntryFromFile(destinationPath, "DataModelSchema");
                 }
-
-                // Drop first 2 bytes to get rid of the BOM (\uFEFF)
-                var bytes = File.ReadAllBytes(destinationPath);
-                File.WriteAllBytes(destinationPath, bytes.Skip(2).ToArray());
-
-                // Add the modified DataModelSchema file back to the archive
-                archive.CreateEntryFromFile(destinationPath, "DataModelSchema");
             }
-
-            // Delete the exported DataModelSchema file
-            File.Delete(destinationPath);
-            File.Delete(copiedFile);
+            finally
+            {
+                try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); }
+                catch { }
+            }
         }
 
         // WebUrl is always "/" for audit usage rows (the web is not resolved during post-scan collection)

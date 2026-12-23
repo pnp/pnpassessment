@@ -1,10 +1,12 @@
-# Page dependencies tabs: model sheet and tab sheet
+# Page dependencies report: model sheet and tab sheet
 
-This sheet describes the **Page dependencies (preview)** and **Dependency details (preview)** tabs of the Classic report as the template holds them: the tables, column types, relationships and measures of the model (sections 1 to 4), and each visual of both tabs with its fields (section 5). The two tabs are part of the existing `ClassicAssessmentReport` template; no other tab changes, and the tabs after the ASPX tab move two positions to the right. The CSV files are described for users in `docs/classic/csv-classicdependency*.md` and `docs/classic/csv-classicpagedependencies.md`.
+This sheet describes the dedicated **`PageDependenciesReport.pbit`** template for `PageAnalysis` (`report --mode PageAnalysis`): the 8 tables, column types, relationships and measures of the model (sections 1 to 4), and each visual of both tabs plus the hidden hover tooltip page (section 5). `ClassicAssessmentReport.pbit` remains untouched for standard Classic tenant scans. The CSV files are described for users in `docs/classic/csv-classicdependency*.md` and `docs/classic/csv-classicpagedependencies.md`.
 
-The tabs were written into the template from this sheet, in the format of the ASPX tab: the model (`DataModelSchema`), the layout (`Report/Layout`) and the model diagram (`DiagramLayout`) of `ClassicAssessmentReport.pbit`, with the document properties left empty. Both copies are the same file: `src/PnP.Scanning/Reports/Classic/ClassicAssessmentReport.pbit` and `src/PnP.Scanning/PnP.Scanning.Core/Scanners/Classic/ClassicAssessmentReport.pbit`. `PbitRewriteTests` checks the tables, relationships, measures and visuals against this sheet.
+Both copies of the dedicated template are byte-identical: `src/PnP.Scanning/Reports/Classic/PageDependenciesReport.pbit` and `src/PnP.Scanning/PnP.Scanning.Core/Scanners/Classic/PageDependenciesReport.pbit`. `PbitRewriteTests` checks the 8 tables, 6 relationships, measures, and visuals against this sheet, and verifies `ClassicAssessmentReport.pbit` carries no Page dependencies tables.
 
-To change the tab in Power BI Desktop, start from the `.pbit`, not from `ClassicAssessmentReport.pbix`, which does not have the tab: open the template against the synthetic sample files in `src/PnP.Scanning/Reports/Classic` (four listed pages on one invented site collection, with dependencies in all ten groups, every "applies through" value and several read states), then follow `src/PnP.Scanning/Reports/instructions for creating and updating power bi pbit files.md` to save it and replace both copies.
+Running `report --mode PageAnalysis` without `--id` compounds all compatible finished `PageAnalysis` assessments on disk (checking `InputVersion`, `AnalysisVersion`, `PatternVersion`, and committed digest), letting the latest compatible run win per listed `PageKey` and updating the export folder atomically so Power BI Desktop **Refresh** pulls in newly analyzed pages.
+
+To change the template in Power BI Desktop, open `PageDependenciesReport.pbit` against the synthetic sample files in `src/PnP.Scanning/Reports/Classic` (four listed pages on one invented site collection, with dependencies in all ten groups, every "applies through" value and several read states), then follow `src/PnP.Scanning/Reports/instructions for creating and updating power bi pbit files.md` to save it and replace both copies.
 
 ## 1. Tables
 
@@ -26,12 +28,17 @@ in
 - `QuoteStyle=QuoteStyle.Csv`. A value can hold commas, quotes and line breaks, for example a reference as written.
 - Columns that can be empty are replaced with null before they are typed: an empty text does not convert to a number or a date.
 - Every column not listed below is text, keys included. The date column is converted in its query with the `en-US` culture, as the template tests require of every date column (the model's `sourceQueryCulture` is already `en-US`).
-- `classicdependencies` adds three computed columns in its query:
+- `classicdependencies` adds nine computed columns in its query:
   - `WhereItLives`: the levels `SiteUrl`, `WebUrl`, `Location`, `Item` and `Part` that apply, joined with ` > `.
-  - `TreeItem` (hidden): unique case-insensitive leaf label within each `DependencyGroup` for Tab 1's SPOM composition matrix (`Part` when disambiguated, otherwise `DisplayName`, appending `[DependencyKey]` whenever two items collide case-insensitively within a group).
-  - `DependencyUrl` (`dataCategory: WebUrl`): clickable `http://` or `https://` URL with decoded path segments escaped via `Uri.EscapeDataString` for site, web, list, page, file, link, and page-hosted web part/zone/content items, or `–` for non-URL SharePoint objects (features, columns, views, content types, assemblies, handlers, settings, navigation menus, custom actions).
-- `classicdependencypages` adds `PageDisplay`: `PageUrl` when unique across the run, or `PageUrl (host)` when two listed pages on different hosts share the same server-relative path.
-- `classicpagedependencies` adds a hidden `AppliesThroughOrder` column (`1` = `Site collection`, `2` = `Web`, `3` = `List or library`, `4` = `Master page`, `5` = `Page layout`, `6` = `Page`) and sets "Sort by column" on `AppliesThrough` so the SPOM composition tree always orders top-down from site collection to page.
+  - `TypeDisplay`: combines `DependencyType` and distinct non-empty `TypeDetail` as `<DependencyType> (<TypeDetail>)` (for example `Web part (SiteFeedWebPart)` or `File (Script)`), falling back to `DependencyType`.
+  - `DependencyUrl` (`dataCategory: WebUrl`): clickable `http://` or `https://` URL with decoded path segments escaped via `Uri.EscapeDataString` for site, web, list, page, file, link, and page-hosted web part/zone/content items, or `–` for non-URL SharePoint objects.
+  - `LocationPathDisplay`: server-relative SharePoint path (or full URL for `External` items, and exact site-relative-resolved `webPath` for `Web` dependencies) so distinguishing paths appear without repeating the tenant hostname.
+  - `DependencyLocation` (sorted by hidden `DependencyLocationOrder` `1..4`): friendly display labels for `Origin` (`On a listed page`, `SharePoint site`, `External host`, `SharePoint platform`).
+  - `ReadStatusDisplay`: friendly display labels for `ReadState` (`NotRequested` → `Not requested`, `TooLarge` → `Size limit exceeded`; others unchanged).
+  - `FileCustomizationDisplay`: friendly display labels for SharePoint's `CustomizedPageStatus` enum (`Uncustomized` → `Built-in (unmodified)`, `Customized` → `Built-in (customized)`, `None` → `Custom file`, blank for non-files).
+  - `TreeItem` (hidden): globally case-insensitively unique, nonblank, progressively context-qualified label used across Tab 1's matrix, Tab 2's Name slicer/inventory, and native Drillthrough (`Name (item/location)` when unique, adding short web leaf, parent folder/site path, short GUID hint, and reserved-set deterministic `[n]` fallback only if still colliding).
+- `classicdependencypages` adds `PageDisplay` (`PageUrl`, or `PageUrl (host)` when two hosts share a server-relative path) and `PageReadStatusDisplay` (`NotRequested` → `Not requested`, `TooLarge` → `Size limit exceeded`). Page type keeps the `ClassicPageRules` constants (`WikiPage`, `WebPartPage`, `PublishingPage`, `ASPXPage`, etc.) consistent with the Pages and ASPX tabs.
+- `classicpagedependencies` adds `AppliesThroughOrder` (hidden, `1` = `Page` … `6` = `Site collection`, Sort by column on `AppliesThrough`), `TreeOrder` (`Int64`, DFS pre-order index per page), and hidden `TreeNode`, `TreeParentKey`, `TreeParentName`, and `TreePath` columns computed per page directly from `classicpagedependencies.csv`, `classicdependencies.csv`, and `classicdependencyreferences.csv` (self-contained with zero cross-query M dependencies). The tree nests components by SharePoint ownership and reference chain (`Site collection` → `Web` → `Master page` / `Holding library` → `[Page]` direct page items → `Web parts` → `Lists & views` → `Files`), prioritizing equal-depth parents matching `AppliesThrough` and bounding ancestor traversal by `List.Count(pKeys) + 1` with an explicit visited-set cycle guard (capping visual indentation at 10 levels).
 
 Table | Columns | Typed columns (empty to null first)
 ------|---------|------------------------------------
@@ -67,38 +74,43 @@ Table | Measure | Definition
 ------|---------|-----------
 `classicdependencypages` | `Listed pages` | `COUNTROWS ( classicdependencypages ) + 0`
 `classicdependencypages` | `Selected page type` | `COALESCE ( SELECTEDVALUE ( classicdependencypages[PageType] ), "–" )`
-`classicdependencypages` | `Selected page read state` | `COALESCE ( SELECTEDVALUE ( classicdependencypages[ReadState] ), "–" )`
+`classicdependencypages` | `Selected page read state` | `COALESCE ( SELECTEDVALUE ( classicdependencypages[PageReadStatusDisplay] ), "–" )`
 `classicdependencies` | `Dependencies` | `COUNTROWS ( classicdependencies ) + 0`
-`classicpagedependencies` | `Used by` | `IF ( COUNTROWS ( classicdependencies ) > 0, CALCULATE ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ), REMOVEFILTERS ( classicdependencypages ), REMOVEFILTERS ( classicpagedependencies[AppliesThrough], classicpagedependencies[AppliesThroughOrder] ) ) + 0 )`
-`classicpagedependencies` | `Pages using` | `DISTINCTCOUNT ( classicpagedependencies[PageKey] ) + 0`
+`classicdependencies` | `Shared dependencies` | `COUNTROWS ( FILTER ( classicdependencies, [Used by] >= 2 ) ) + 0`
+`classicdependencies` | `Incomplete reads` | `COUNTROWS ( FILTER ( classicdependencies, classicdependencies[ReadState] IN { "Missing", "Denied", "Failed", "TooLarge" } ) ) + 0`
+`classicdependencies` | `One dependency selected` | `CALCULATE ( HASONEVALUE ( classicdependencies[DependencyKey] ), REMOVEFILTERS ( classicdependencypages ), REMOVEFILTERS ( classicpagedependencies[PageKey], classicpagedependencies[AppliesThrough], classicpagedependencies[AppliesThroughOrder], classicpagedependencies[Depth], classicpagedependencies[TreeOrder], classicpagedependencies[TreeNode], classicpagedependencies[TreeParentKey], classicpagedependencies[TreeParentName], classicpagedependencies[TreePath] ), REMOVEFILTERS ( classicdependencyreferences[ReferenceKey], classicdependencyreferences[FromKey], classicdependencyreferences[FromName], classicdependencyreferences[FoundIn], classicdependencyreferences[Attribute], classicdependencyreferences[ReferenceAsWritten], classicdependencyreferences[Line] ) )`
+`classicpagedependencies` | `Used by` | `IF ( COUNTROWS ( classicdependencies ) > 0, CALCULATE ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ), REMOVEFILTERS ( classicdependencypages ), REMOVEFILTERS ( classicpagedependencies[AppliesThrough], classicpagedependencies[AppliesThroughOrder], classicpagedependencies[Depth], classicpagedependencies[TreeOrder], classicpagedependencies[TreeNode], classicpagedependencies[TreeParentKey], classicpagedependencies[TreeParentName], classicpagedependencies[TreePath] ) ) + 0 )`
+`classicpagedependencies` | `Composition node` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, ... )` — displays `TreeNode` (`└─ ` indented label) and dynamically appends ` (via <TreeParentName>)` whenever a slicer hides the row's direct parent (`ALLSELECTED ()` visibility check)
+`classicpagedependencies` | `Pages using selected` | `IF ( [One dependency selected], FORMAT ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ) + 0, "#,0" ), "–" )`
 `classicpagedependencies` | `Page items` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, DISTINCTCOUNT ( classicpagedependencies[DependencyKey] ) )`
-`classicpagedependencies` | `Item type` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[DependencyType] ) ) )`
-`classicpagedependencies` | `Item origin` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[Origin] ) ) )`
+`classicpagedependencies` | `Item type` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[TypeDisplay] ) ) )`
+`classicpagedependencies` | `Item location` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[DependencyLocation] ) ) )`
 `classicpagedependencies` | `Item customized` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[CustomizedPageStatus] ) ) )`
-`classicpagedependencies` | `Item read state` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[ReadState] ) ) )`
+`classicpagedependencies` | `Item read state` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[ReadStatusDisplay] ) ) )`
 `classicpagedependencies` | `Item used by` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), [Used by] ) )`
 `classicpagedependencies` | `Item ID` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[DependencyKey] ) ) )`
-`classicdependencies` | `Shared dependencies` | `COUNTROWS ( FILTER ( classicdependencies, [Used by] >= 2 ) ) + 0`
-`classicdependencies` | `Not read` | `COUNTROWS ( FILTER ( classicdependencies, classicdependencies[ReadState] <> "Complete" ) ) + 0`
+`classicpagedependencies` | `Page depth` | `IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( [One dependency selected], MIN ( classicpagedependencies[Depth] ) ) )`
+`classicpagedependencies` | `Tooltip heading`, `Tooltip badge`, `Tooltip description`, `Tooltip footer`, `Tooltip body` | Contextual Microsoft Learn–grounded hover card measures used by the hidden **Composition tooltip** Report Page Tooltip across all 6 `AppliesThrough` scopes, all 10 `DependencyGroup` categories, and all 21 `DependencyType` kinds (`ISFILTERED(classicdependencies[TreeItem])` → `HASONEVALUE(classicdependencygroups[DependencyGroup])` → `AppliesThrough`)
 `classicdependencyreferences` | `References` | `IF ( COUNTROWS ( classicdependencyreferences ) > 0, COUNTROWS ( classicdependencyreferences ) )`
-`classicdependencyreferences` | `Total references` | `COUNTROWS ( classicdependencyreferences ) + 0`
+`classicdependencyreferences` | `Selected references` | `IF ( COUNTROWS ( classicdependencyreferences ) > 0, IF ( [One dependency selected], COUNTROWS ( classicdependencyreferences ) ) )`
+`classicdependencyreferences` | `References to selected` | `IF ( [One dependency selected], FORMAT ( COUNTROWS ( classicdependencyreferences ) + 0, "#,0" ), "–" )`
 
 `Used by` counts the listed pages that use a dependency whichever page the Page slicer selects: with one page selected, the Dependencies table lists that page's dependencies, and `Used by` still says how many of the listed pages use each. `Shared dependencies` follows it: with one page selected, it counts that page's dependencies that another listed page uses too.
 
 `Used by` is blank for a dependency the slicers leave out, and 0 for a dependency that no listed page uses, such as the row of a listed page that no other listed page uses. A table lists a row while one of its measures has a value. Without the test on `classicdependencies`, `Used by` would have a value for every dependency, because it removes the filter of the Page slicer, and the Dependencies table would list every dependency of the run with one page selected. The test is on `classicdependencies` because the Page slicer reaches it through `classicpagedependencies`, the relationship that filters in both directions. A report without page analysis has no dependency, so `Used by` is blank and the table is empty.
 
-`References` counts the references a row of the How it is referenced table stands for. The table groups its rows by what it shows, so two references written alike on one line, or by two dependencies with the same name, are one row with `References` 2. Like `Used by`, it first tests that the rows of its table are there, so it is blank for a reference the slicers leave out.
+`References` and `Selected references` count the references a row of the **References to this dependency** table stands for (`Selected references` stays blank until `[One dependency selected]` is true). The table groups its rows by what it shows, so two references written alike on one line, or by two dependencies with the same name, are one row with `References` 2.
 
-`Dependencies` counts every row, the listed pages included: each listed page is a row of the group `Page`, with its read state, so a listed page that was not read is in the table and in `Not read`. A listed page is not a row of its own page dependencies, so with one page selected it is not counted.
+`Dependencies` counts every row matching the current slicers, the listed pages included: each listed page is a row of the group `Page`, with its read state. `Incomplete reads` counts only dependencies with `ReadState` in `{ Missing, Denied, Failed, TooLarge }` (excluding intentionally `NotRequested` platform or external references).
 
 ## 4. Values the slicers show
 
 Column | Values
 -------|-------
 `DependencyGroup` | The ten groups of `classicdependencygroups`, ordered by `SortOrder` (set "Sort by column" on `DependencyGroup`)
-`Origin` | `Page`, `Site`, `SharePoint`, `External`
-`ReadState` | `Complete`, `Missing`, `Denied`, `TooLarge`, `Failed`, `NotRequested`
-`AppliesThrough` | `Page`, `Page layout`, `Master page`, `List or library`, `Web`, `Site collection`
+`DependencyLocation` | `On a listed page`, `SharePoint site`, `External host`, `SharePoint platform` (ordered by `DependencyLocationOrder`)
+`ReadStatusDisplay` | `Complete`, `Missing`, `Denied`, `Size limit exceeded`, `Failed`, `Not requested`
+`AppliesThrough` | `Page`, `Page layout`, `Master page`, `List or library`, `Web`, `Site collection` (ordered by `AppliesThroughOrder`)
 
 ## 5. The two tabs
 
@@ -106,39 +118,43 @@ The feature provides two tabs following the ASPX tab, reflecting two distinct wo
 
 ### 5.1 Tab 1: Page dependencies (preview)
 
-Title: **Page dependencies (preview)** (directly after ASPX). Single-page SPOM composition perspective.
+Title: **Page dependencies (preview)** (directly after ASPX). Single-page page-first composition perspective.
 
 Area | Visual | Title | Fields and settings
 -----|--------|-------|--------------------
-Top left | Text box | | Title, subtitle and instruction to select one page and copy any Dependency ID for Tab 2
-Top right | Card | Page type | `[Selected page type]`
-Top right | Card | Page read state | `[Selected page read state]`
-Top right | Card | Dependencies | `[Dependencies]`
-Top right | Card | Shared dependencies | `[Shared dependencies]`, subtitle "Used by 2+ listed pages"
-Top right | Card | Not read | `[Not read]`
-Top | Slicer, searchable drop-down (single select) | Page (select one) | `classicdependencypages[PageDisplay]`, `singleSelect: true`, `strictSingleSelect: true`
-Top | Slicer, drop-down | Group | `classicdependencygroups[DependencyGroup]`, in the order of `SortOrder`
-Top | Slicer, drop-down | Comes from | `classicdependencies[Origin]`. Selected by default: every value except `SharePoint`
-Top | Slicer, drop-down | Read state | `classicdependencies[ReadState]`
-Main (full width) | Matrix (stepped layout) | Page composition | Rows (3 non-ragged levels): `classicpagedependencies[AppliesThrough]` (SPOM order, expanded), `classicdependencygroups[DependencyGroup]` (`SortOrder`, expanded), `classicdependencies[TreeItem]` (leaf, no `+` icon). Values: `[Page items]` as "Count", `[Item type]` as "Type", `[Item origin]` as "Comes from", `[Item customized]` as "Customized", `[Item read state]` as "Read state", `[Item used by]` as "Used by", `[Item ID]` as "Dependency ID"
+Top left | Text box | | `#118dff` 14pt bold heading, concise subtitle, and note explaining default exclusions (`Features`, `SharePoint platform`)
+Top right | Card | Page type | `[Selected page type]` (`WikiPage`, `WebPartPage`, etc.)
+Top right | Card | Page read status | `[Selected page read state]`
+Top right | Card | Dependencies shown | `[Dependencies]`
+Top right | Card | Shared (2+ pages) | `[Shared dependencies]`
+Top right | Card | Incomplete reads | `[Incomplete reads]` (`Missing`, `Denied`, `Failed`, `TooLarge`; excludes `NotRequested`)
+Top | Slicer, searchable drop-down (single select) | Page URL | `classicdependencypages[PageDisplay]`, `singleSelect: true`, `strictSingleSelect: true`
+Top | Slicer, drop-down | Dependency group | `classicdependencygroups[DependencyGroup]`, ordered by `SortOrder`; excludes `Features` by default
+Top | Slicer, drop-down | Dependency location | `classicdependencies[DependencyLocation]`, ordered by `DependencyLocationOrder`; excludes `SharePoint platform` by default
+Top | Slicer, drop-down | Dependency read status | `classicdependencies[ReadStatusDisplay]`
+Main (full width) | Table | Page composition | Columns: `TreeOrder` as "#", `[Composition node]` as "Page composition" (nested SPOM tree `Site → Web → Master page / Holding library → [Page] components → Web parts → Lists & views`, appending `(via <Parent>)` when a slicer hides a row's direct parent), `TypeDisplay` as "Type", `DependencyLocation` as "Dependency location", `FileCustomizationDisplay` as "File customization", `ReadStatusDisplay` as "Read status", `[Used by]` as "Pages using", `classicdependencies[DependencyKey]` as "Dependency ID". Sorted by `TreeOrder` ascending. Bound to the hidden **Composition tooltip** Report Page Tooltip (`visualTooltip.type = 'Canvas'`)
 
 ### 5.2 Tab 2: Dependency details (preview)
 
-Title: **Dependency details (preview)** (directly after Page dependencies). Single-dependency impact & reference perspective.
+Title: **Dependency details (preview)** (directly after Page dependencies). Native Drillthrough destination (`pods` binding on `classicdependencies[DependencyKey]`, `Keep all filters: Off`) and standalone dependency lookup.
 
 Area | Visual | Title | Fields and settings
 -----|--------|-------|--------------------
-Top left | Text box | | Title, subtitle and instruction to paste a Dependency ID from Page dependencies or search by name
+Top left | Text box | | `#118dff` 14pt bold heading, subtitle, and browse/search/drillthrough instruction
 Top right | Card | Listed pages | `[Listed pages]`
-Top right | Card | Dependencies | `[Dependencies]`
-Top right | Card | Pages using it | `[Pages using]`
-Top right | Card | Total references | `[Total references]`
-Top | Slicer, searchable drop-down | Dependency ID (paste from Page dependencies) | `classicdependencies[DependencyKey]`, `selfFilterEnabled: true`
-Top | Slicer, searchable drop-down | Name (search) | `classicdependencies[DisplayName]`, `selfFilterEnabled: true`
-Top | Slicer, drop-down | Group | `classicdependencygroups[DependencyGroup]`, in the order of `SortOrder`
-Top | Slicer, drop-down | Comes from | `classicdependencies[Origin]` (all values included by default so pasted SharePoint IDs are always visible)
-Upper (full width) | Table | Dependency details | `DisplayName` as "Name", `DependencyGroup` as "Group", `DependencyType` as "Type", `TypeDetail` as "Type detail", `Origin` as "Comes from", `CustomizedPageStatus` as "Customized", `ReadState` as "Read state", `DependencyUrl` as "URL" (`WebUrl`), `WhereItLives` as "Where it lives", `DependencyKey` as "Dependency ID", `[Used by]` as "Used by (of your listed pages)". Sorted by the last column, largest first
-Bottom left | Table | Pages that use it | `classicdependencypages[PageDisplay]` as "Page URL", `classicdependencypages[PageType]` as "Page type", `classicpagedependencies[AppliesThrough]` as "Applies through", `classicpagedependencies[Depth]` as "Depth"
-Bottom right | Table | How it is referenced | `classicdependencyreferences[FromName]` as "From", `[FoundIn]` as "Found in", `[Attribute]` as "Attribute", `[ReferenceAsWritten]` as "Reference as written", `[Line]` as "Line", `[References]` as "References"
+Top right | Card | Dependencies shown | `[Dependencies]` (cross-filtering from Dependency inventory disabled via section `relationships` `NoFilter` so selecting a row keeps the filtered inventory total)
+Top right | Card | Pages using selected | `[Pages using selected]` (`–` until one dependency is selected, whole integer when selected)
+Top right | Card | References to selected | `[References to selected]` (`–` until one dependency is selected, whole integer when selected)
+Top | Slicer, searchable drop-down | Name (search) | `classicdependencies[TreeItem]`, `selfFilterEnabled: true`
+Top | Slicer, searchable drop-down | Dependency ID (search or paste) | `classicdependencies[DependencyKey]`, `selfFilterEnabled: true`
+Top | Slicer, drop-down | Dependency group | `classicdependencygroups[DependencyGroup]`, ordered by `SortOrder`
+Top | Slicer, drop-down | Dependency location | `classicdependencies[DependencyLocation]` (all locations included by default so drilled-through or pasted platform IDs are always visible)
+Upper (full width) | Table | Dependency inventory | `TreeItem` as "Name", `[Used by]` as "Pages using", `TypeDisplay` as "Type", `DependencyLocation` as "Dependency location", `ReadStatusDisplay` as "Read status", `FileCustomizationDisplay` as "File customization", `LocationPathDisplay` as "Location path", `DependencyUrl` as clickable URL icon ("URL", `urlIcon: true`), `DependencyKey` as "Dependency ID". Sorted by `DependencyLocation` ascending (`On a listed page` → `SharePoint site` → `External host` → `SharePoint platform`), then `[Used by]` descending, then `TreeItem` ascending
+Bottom left | Table | Pages using this dependency | `classicdependencypages[PageDisplay]` as "Page URL" (`wordWrap: true`), `classicdependencypages[PageType]` as "Page type", `classicpagedependencies[AppliesThrough]` as "Applies through", `[Page depth]` as "Depth" (blank until one dependency is selected)
+Bottom right | Table | References to this dependency | `classicdependencyreferences[FromName]` as "Source", `FoundIn` as "Found in", `Attribute` as "Attribute", `[Selected references]` as "References" (blank until one dependency is selected), `Line` as "Line", `ReferenceAsWritten` as "Reference text" (`wordWrap: true`)
 
-Both tabs state facts only. No title, column name or value on either tab says whether a page or dependency is fit for anything.
+### 5.3 Hidden Report Page Tooltip: Composition tooltip
+
+Title: **Composition tooltip** (`ReportSectionCompositionTooltip`, hidden in View mode, `410 × 250` ActualSize, `type: 1`, bound via `PodCompositionTooltip` `type: 2`). Attached via `vcObjects.visualTooltip` (`type: 'Canvas'`) to Tab 1's **Page composition** matrix and Tab 2's **Dependency inventory** table. Displays Microsoft Learn–grounded definitions on hover for every predefined **Applies through** scope (6), **Dependency group** (10), and individual **Dependency type** (21).
+
+Both tabs and the hover tooltip state facts only. No title, column name, tooltip or value on either tab says whether a page or dependency is fit for anything.

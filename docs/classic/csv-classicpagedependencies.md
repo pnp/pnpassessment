@@ -2,9 +2,7 @@
 
 ## Summary
 
-This csv file contains one row per listed page and dependency it reaches: what each listed page depends on, directly or through other dependencies. It joins [classicdependencypages.csv](csv-classicdependencypages.md) to [classicdependencies.csv](csv-classicdependencies.md), so the number of listed pages that use a dependency is the number of its rows here. It is one of the files of the **Page dependencies (preview)** tab of the Classic report, where it fills the "Pages that use it" table.
-
-Every Classic report writes this file. When the assessment did not run `PageAnalysis`, the file holds its header and no rows.
+This csv file contains one row per listed page and dependency it reaches: what each listed page depends on, directly or through other dependencies. It joins [classicdependencypages.csv](csv-classicdependencypages.md) to [classicdependencies.csv](csv-classicdependencies.md), so the number of listed pages that use a dependency is the number of its rows here. It is one of the files of the dedicated `PageDependenciesReport.pbit` Power BI report (`report --mode PageAnalysis`), where it builds the **Page dependencies (preview)** composition tree and fills the "Pages that use it" table.
 
 ## Columns
 
@@ -15,6 +13,7 @@ PageKey | Key of the listed page, a row of [classicdependencypages.csv](csv-clas
 DependencyKey | Key of the dependency, a row of [classicdependencies.csv](csv-classicdependencies.md)
 Depth | Number of references on the shortest path from the page to the dependency. A dependency the page names itself has depth 1
 AppliesThrough | How the dependency reaches the page. See [Applies through](#applies-through)
+ParentKey | Key of the parent dependency on the shortest path from the page within the originating assessment (`PageKey` at depth 1), preserving per-run hierarchy provenance across compounded reports
 
 ## Applies through
 

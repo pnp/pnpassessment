@@ -157,6 +157,24 @@ internal sealed class SharePointFake : ISharePointReads
         return this;
     }
 
+    /// <summary>Overrides the web settings returned for the root or News web.</summary>
+    internal SharePointFake WebSettings(Guid webId, params (string Name, string Value)[] settings)
+    {
+        PageScope scope = webId == RootWebId ? RootScope : NewsScope;
+        Give($"Web|{SiteUrl}{scope.WebUrl}", scope.WebKey, ReadAs.Web, ReadAnswer<WebRead>.Complete(new WebRead(
+            SiteId,
+            scope.WebId,
+            SiteUrl,
+            scope.WebUrl,
+            scope.WebUrl == "/" ? "Marketing" : "News",
+            "STS#0",
+            Values(settings),
+            [],
+            [],
+            [new ListEntry(scope.LibraryId!.Value, "Site Pages", scope.WebPath + "/SitePages")])));
+        return this;
+    }
+
     /// <summary>Answers the text read of a file.</summary>
     internal SharePointFake Text(string path, string markup)
     {

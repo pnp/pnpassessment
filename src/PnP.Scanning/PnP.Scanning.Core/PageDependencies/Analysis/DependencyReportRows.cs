@@ -106,11 +106,19 @@ internal static class DependencyReportRows
             yield return new AnalysisReportRow(refsTable, row.ReferenceKey, i, VersionedJson.From(row));
         }
 
+        IReadOnlyDictionary<(string PageKey, string DependencyKey), string> parentKeys =
+            DependencyTables.ResolveParentKeys(graph);
         string pageDepsTable = TableOf(DependencyTables.PageDependenciesFile);
         for (int i = 0; i < graph.PageDependencies.Count; i++)
         {
             PageDependency item = graph.PageDependencies[i];
-            PageDependencyRow row = new(scanId, item.PageKey.Value, item.DependencyKey.Value, item.Depth, item.AppliesThrough);
+            PageDependencyRow row = new(
+                scanId,
+                item.PageKey.Value,
+                item.DependencyKey.Value,
+                item.Depth,
+                item.AppliesThrough,
+                parentKeys[(item.PageKey.Value, item.DependencyKey.Value)]);
             yield return new AnalysisReportRow(pageDepsTable, row.PageKey + "|" + row.DependencyKey, i, VersionedJson.From(row));
         }
 

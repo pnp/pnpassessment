@@ -201,6 +201,34 @@ public sealed class SiteDependencyTests
         Assert.Equal(JsonSerializer.Serialize(graph), JsonSerializer.Serialize(reversed));
     }
 
+    [Fact]
+    public async Task HiddenAndUntitledListViewsAreExcluded()
+    {
+        Guid hiddenView = new("cccccccc-0000-4000-8000-000000000091");
+        Guid untitledView = new("cccccccc-0000-4000-8000-000000000092");
+
+        PageDependencyFixture site = Site();
+        site.List(
+            TasksList,
+            "Tasks",
+            views:
+            [
+                new ListViewRead(TasksView, "All Tasks", Fields(("JSLink", "~site/SiteAssets/tasks-view.js"))),
+                new ListViewRead(hiddenView, "Hidden Internal View", Fields(("JSLink", "~site/SiteAssets/hidden-only.js")), Hidden: true),
+                new ListViewRead(untitledView, "   ", Fields(("ServerRelativeUrl", SitePath + "/SitePages/Dashboard.aspx")))
+            ],
+            contentTypes: [new ContentTypeRead("0x0108", "Task", Fields(("JSLink", "clienttemplates.js")))]);
+
+        DependencyGraph graph = await site.WalkAsync(DashboardPage);
+
+        Dependency[] listViews = graph.Dependencies
+            .Where(dependency => dependency.Type == DependencyTypes.ListView && dependency.ContainerKey == TasksKey)
+            .ToArray();
+        Assert.Single(listViews);
+        Assert.Equal("All Tasks", listViews[0].DisplayName);
+        Assert.DoesNotContain(graph.Dependencies, dependency => dependency.DisplayName == "hidden-only.js");
+    }
+
     // One site with a web, its site collection, a Tasks list and two listed pages, using every site-level read.
     internal static PageDependencyFixture Site()
     {

@@ -99,7 +99,12 @@ internal sealed record SiteCollectionRead(
 /// <param name="Id">The view id.</param>
 /// <param name="Title">The view title.</param>
 /// <param name="Properties">Its properties by name, such as JSLink.</param>
-internal sealed record ListViewRead(Guid Id, string Title, IReadOnlyDictionary<string, string> Properties);
+/// <param name="Hidden">Whether SharePoint marks the view hidden (for example, internal web-part backing views).</param>
+internal sealed record ListViewRead(
+    Guid Id,
+    string Title,
+    IReadOnlyDictionary<string, string> Properties,
+    bool Hidden = false);
 
 /// <summary>A content type of a list.</summary>
 /// <param name="Id">The content type id, such as 0x0101....</param>
@@ -267,6 +272,10 @@ internal static class DependencyContents
         List<FoundReference> structure = [];
         foreach (ListViewRead view in read.Views.OrderBy(view => view.Id))
         {
+            // Skip SharePoint hidden/untitled internal views (such as per-web-part backing views) that users cannot see or select.
+            if (view.Hidden || string.IsNullOrWhiteSpace(view.Title))
+                continue;
+
             structure.Add(new FoundReference(FoundInValues.ListSchema, DependencyTypes.ListView, view.Id.ToString("D"))
             {
                 InHand = new DependencyContent

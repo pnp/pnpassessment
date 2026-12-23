@@ -55,7 +55,12 @@ internal sealed record Reference(
 /// "Page" when the page owns the whole path, otherwise the type of the first shared dependency on it: a page layout,
 /// master page, list or library, web or site collection.
 /// </param>
-internal sealed record PageDependency(DependencyKey PageKey, DependencyKey DependencyKey, int Depth, string AppliesThrough);
+internal sealed record PageDependency(
+    DependencyKey PageKey,
+    DependencyKey DependencyKey,
+    int Depth,
+    string AppliesThrough,
+    DependencyKey? ParentKey = null);
 
 /// <summary>One page of the page list.</summary>
 /// <param name="PageKey">Its key.</param>

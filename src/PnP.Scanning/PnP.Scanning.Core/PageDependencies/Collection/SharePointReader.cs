@@ -354,6 +354,7 @@ internal sealed class SharePointReader : ISharePointReads
         csom.Load(list.Views, views => views.Include(
             v => v.Id,
             v => v.Title,
+            v => v.Hidden,
             v => v.JSLink,
             v => v.ServerRelativeUrl,
             v => v.ListViewXml));
@@ -386,7 +387,8 @@ internal sealed class SharePointReader : ISharePointReads
                 SharePointAnswers.Values(
                     ("JSLink", view.JSLink),
                     ("XslLink", SharePointAnswers.XslLinkOf(view.ListViewXml)),
-                    ("ServerRelativeUrl", view.ServerRelativeUrl)))).ToList(),
+                    ("ServerRelativeUrl", view.ServerRelativeUrl)),
+                view.Hidden)).ToList(),
             CustomActions(list.UserCustomActions)));
     }
 

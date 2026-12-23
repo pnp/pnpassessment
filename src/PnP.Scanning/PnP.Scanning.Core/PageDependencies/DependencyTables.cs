@@ -50,7 +50,13 @@ internal sealed record DependencyReferenceRow(
     string ToName);
 
 /// <summary>One row of classicpagedependencies.csv: a dependency one listed page reached.</summary>
-internal sealed record PageDependencyRow(Guid ScanId, string PageKey, string DependencyKey, int Depth, string AppliesThrough);
+internal sealed record PageDependencyRow(
+    Guid ScanId,
+    string PageKey,
+    string DependencyKey,
+    int Depth,
+    string AppliesThrough,
+    string ParentKey = "");
 
 /// <summary>One row of classicdependencygroups.csv: a group, its order in the tab, and what it holds.</summary>
 internal sealed record DependencyGroupRow(string DependencyGroup, int SortOrder, string Description);
@@ -219,8 +225,14 @@ internal static class DependencyTables
                 byKey[reference.FromKey].DisplayName,
                 byKey[reference.ToKey].DisplayName))
             .ToList();
+        IReadOnlyDictionary<(string PageKey, string DependencyKey), string> parentKeys = ResolveParentKeys(graph);
         List<PageDependencyRow> pageDependencies = graph.PageDependencies.Select(row => new PageDependencyRow(
-                scanId, row.PageKey.Value, row.DependencyKey.Value, row.Depth, row.AppliesThrough))
+                scanId,
+                row.PageKey.Value,
+                row.DependencyKey.Value,
+                row.Depth,
+                row.AppliesThrough,
+                parentKeys[(row.PageKey.Value, row.DependencyKey.Value)]))
             .ToList();
         DependencyRunRow runRow = new(
             scanId,
@@ -275,6 +287,163 @@ internal static class DependencyTables
 
     private static string Hash(params string[] parts) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', parts))), 0, 16).ToLowerInvariant();
+
+    /// <summary>
+    /// Computes the deterministic <c>ParentKey</c> for every <see cref="PageDependency"/> in <paramref name="graph"/>
+    /// strictly from that single walk's references.
+    /// </summary>
+    internal static IReadOnlyDictionary<(string PageKey, string DependencyKey), string> ResolveParentKeys(DependencyGraph graph)
+    {
+        Dictionary<(string PageKey, string DependencyKey), string> result = new(graph.PageDependencies.Count);
+        bool allHaveParent = graph.PageDependencies.All(row => row.ParentKey is not null);
+        if (allHaveParent)
+        {
+            foreach (PageDependency row in graph.PageDependencies)
+                result[(row.PageKey.Value, row.DependencyKey.Value)] = row.ParentKey!.Value.Value;
+            return result;
+        }
+
+        Dictionary<string, List<string>> incomingByTo = new(StringComparer.Ordinal);
+        foreach (Reference reference in graph.References)
+        {
+            if (!incomingByTo.TryGetValue(reference.ToKey.Value, out List<string>? list))
+            {
+                list = [];
+                incomingByTo[reference.ToKey.Value] = list;
+            }
+
+            list.Add(reference.FromKey.Value);
+        }
+
+        Dictionary<string, (string Type, string CleanName, string ContainerKey)> metaByKey =
+            graph.Dependencies.ToDictionary(
+                d => d.Key.Value,
+                d => (d.Type, CleanTreeLabel(d.DisplayName, d.Name, d.Type), d.ContainerKey?.Value ?? ""),
+                StringComparer.Ordinal);
+
+        Dictionary<string, Dictionary<string, (int Depth, string AppliesThrough)>> perPageDepths =
+            graph.PageDependencies
+                .GroupBy(row => row.PageKey.Value, StringComparer.Ordinal)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.ToDictionary(r => r.DependencyKey.Value, r => (r.Depth, r.AppliesThrough), StringComparer.Ordinal),
+                    StringComparer.Ordinal);
+
+        foreach (PageDependency row in graph.PageDependencies)
+        {
+            string pk = row.PageKey.Value;
+            string dk = row.DependencyKey.Value;
+            result[(pk, dk)] = row.ParentKey is DependencyKey given
+                ? given.Value
+                : ResolveParentKey(pk, dk, row.Depth, row.AppliesThrough, perPageDepths[pk], incomingByTo, metaByKey);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Resolves the deterministic tree parent key for one page dependency strictly from a single run's references,
+    /// matching the Power BI composition tree tie-breaking order (<c>AppliesThrough</c>, type rank, clean label, key).
+    /// </summary>
+    internal static string ResolveParentKey(
+        string pageKey,
+        string dependencyKey,
+        int depth,
+        string appliesThrough,
+        IReadOnlyDictionary<string, (int Depth, string AppliesThrough)> pageDepths,
+        IReadOnlyDictionary<string, List<string>> runIncomingByTo,
+        IReadOnlyDictionary<string, (string Type, string CleanName, string ContainerKey)> depMeta)
+    {
+        if (depth <= 1)
+            return pageKey;
+
+        List<string> candidates = [];
+        if (runIncomingByTo.TryGetValue(dependencyKey, out List<string>? fromKeys))
+        {
+            HashSet<string> seen = new(StringComparer.Ordinal);
+            foreach (string fromKey in fromKeys)
+            {
+                if (fromKey != dependencyKey &&
+                    pageDepths.TryGetValue(fromKey, out (int Depth, string AppliesThrough) fromInfo) &&
+                    fromInfo.Depth == depth - 1 &&
+                    seen.Add(fromKey))
+                {
+                    candidates.Add(fromKey);
+                }
+            }
+        }
+
+        if (candidates.Count == 0 &&
+            depMeta.TryGetValue(dependencyKey, out (string Type, string CleanName, string ContainerKey) selfMeta) &&
+            !string.IsNullOrEmpty(selfMeta.ContainerKey) &&
+            selfMeta.ContainerKey != dependencyKey &&
+            pageDepths.ContainsKey(selfMeta.ContainerKey))
+        {
+            candidates.Add(selfMeta.ContainerKey);
+        }
+
+        if (candidates.Count == 0)
+            return pageKey;
+
+        candidates.Sort((a, b) =>
+        {
+            int sa = pageDepths.TryGetValue(a, out var da) && string.Equals(da.AppliesThrough, appliesThrough, StringComparison.Ordinal) ? 0 : 1;
+            int sb = pageDepths.TryGetValue(b, out var db) && string.Equals(db.AppliesThrough, appliesThrough, StringComparison.Ordinal) ? 0 : 1;
+            int c0 = sa.CompareTo(sb);
+            if (c0 != 0)
+                return c0;
+
+            (string Type, string CleanName, string ContainerKey) ma = depMeta.GetValueOrDefault(a, ("", a, ""));
+            (string Type, string CleanName, string ContainerKey) mb = depMeta.GetValueOrDefault(b, ("", b, ""));
+            int c1 = TreeTypeRank(ma.Type).CompareTo(TreeTypeRank(mb.Type));
+            if (c1 != 0)
+                return c1;
+
+            int c2 = string.Compare(ma.CleanName.ToLowerInvariant(), mb.CleanName.ToLowerInvariant(), StringComparison.Ordinal);
+            return c2 != 0 ? c2 : string.Compare(a, b, StringComparison.Ordinal);
+        });
+
+        return candidates[0];
+    }
+
+    internal static string CleanTreeLabel(string? displayName, string? name, string? dependencyType)
+    {
+        string d = (displayName ?? "").Trim();
+        string n = (name ?? "").Trim();
+        string t = (dependencyType ?? "").Trim();
+        bool isGuid = n.Length == 36 && n[8] == '-' && n[13] == '-' && n[18] == '-' && n[23] == '-';
+        if (d.Length > 0 && d != "–")
+            return d;
+        if (n.Length > 0 && n != "–" && !isGuid)
+            return n;
+        return "(Untitled " + (t.Length > 0 ? t : "item") + ")";
+    }
+
+    private static int TreeTypeRank(string? dt) => dt switch
+    {
+        DependencyTypes.SiteCollection => 1,
+        DependencyTypes.Web => 2,
+        DependencyTypes.WebSetting => 3,
+        DependencyTypes.CustomAction => 4,
+        DependencyTypes.Feature => 95,
+        DependencyTypes.MasterPage => 6,
+        DependencyTypes.PageLayout => 7,
+        DependencyTypes.NavigationMenu => 8,
+        DependencyTypes.ListOrLibrary => 9,
+        DependencyTypes.WebPartZone => 10,
+        DependencyTypes.WebPart => 11,
+        DependencyTypes.HtmlContent => 12,
+        DependencyTypes.UserControl => 13,
+        DependencyTypes.Column => 14,
+        DependencyTypes.File => 15,
+        DependencyTypes.Link => 16,
+        DependencyTypes.PageHandler => 17,
+        DependencyTypes.Assembly => 18,
+        DependencyTypes.ListView => 19,
+        DependencyTypes.ContentType => 20,
+        DependencyTypes.Page => 21,
+        _ => 99
+    };
 
     private static string Level(string value) => string.IsNullOrWhiteSpace(value) ? WhereItLives.NotApplicable : value;
 }

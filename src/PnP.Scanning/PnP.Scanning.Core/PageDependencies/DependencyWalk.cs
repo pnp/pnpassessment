@@ -21,6 +21,7 @@ internal sealed class DependencyWalk
     private readonly Dictionary<DependencyKey, Entry> entries = new();
     private readonly HashSet<Reference> references = [];
     private readonly List<PageDependency> pageDependencies = [];
+    private readonly Dictionary<DependencyKey, Dictionary<string, List<string>>> incomingByPage = new();
     private readonly HashSet<DependencyKey> stopped = [];
     private List<PageScope> scopes = [];
     private bool changed;
@@ -71,6 +72,7 @@ internal sealed class DependencyWalk
             changed = false;
             references.Clear();
             pageDependencies.Clear();
+            incomingByPage.Clear();
             stopped.Clear();
             foreach (ListedUrl page in listed)
                 await TraverseAsync(entries[page.Key], cancellationToken);
@@ -136,6 +138,8 @@ internal sealed class DependencyWalk
     {
         PageScope? scope = page.Content.Scope;
         HashSet<DependencyKey> reached = [page.Key];
+        Dictionary<string, List<string>> pageIncoming = new(StringComparer.Ordinal);
+        incomingByPage[page.Key] = pageIncoming;
         Queue<(Entry Holder, int Depth, string Through)> queue = new();
         queue.Enqueue((page, 0, DependencyTypes.Page));
         int pageReferences = 0;
@@ -191,6 +195,13 @@ internal sealed class DependencyWalk
                 }
 
                 Entry entry = await ReachAsync(target, cancellationToken, eagerRead: false);
+                if (!pageIncoming.TryGetValue(entry.Key.Value, out List<string>? incomingFroms))
+                {
+                    incomingFroms = [];
+                    pageIncoming[entry.Key.Value] = incomingFroms;
+                }
+
+                incomingFroms.Add(holder.Key.Value);
                 references.Add(new Reference(
                     holder.Key, entry.Key, found.FoundIn, found.Attribute, found.AsWritten, found.Line, found.Occurrence));
                 if (seen)
@@ -833,7 +844,29 @@ internal sealed class DependencyWalk
             .ThenBy(reference => reference.ReferenceAsWritten, StringComparer.Ordinal)
             .ThenBy(reference => reference.Occurrence)
             .ToList();
+        Dictionary<string, (string Type, string CleanName, string ContainerKey)> depMeta =
+            dependencies.ToDictionary(
+                d => d.Key.Value,
+                d => (d.Type, DependencyTables.CleanTreeLabel(d.DisplayName, d.Name, d.Type), d.ContainerKey?.Value ?? ""),
+                StringComparer.Ordinal);
+        Dictionary<string, Dictionary<string, (int Depth, string AppliesThrough)>> perPageDepths =
+            pageDependencies
+                .GroupBy(row => row.PageKey.Value, StringComparer.Ordinal)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.ToDictionary(r => r.DependencyKey.Value, r => (r.Depth, r.AppliesThrough), StringComparer.Ordinal),
+                    StringComparer.Ordinal);
         List<PageDependency> sortedPageDependencies = pageDependencies
+            .Select(row =>
+            {
+                string pk = row.PageKey.Value;
+                string dk = row.DependencyKey.Value;
+                Dictionary<string, List<string>> pageIncoming =
+                    incomingByPage.TryGetValue(row.PageKey, out Dictionary<string, List<string>>? inc) ? inc : [];
+                string parentKey = DependencyTables.ResolveParentKey(
+                    pk, dk, row.Depth, row.AppliesThrough, perPageDepths[pk], pageIncoming, depMeta);
+                return row with { ParentKey = new DependencyKey(parentKey) };
+            })
             .OrderBy(row => row.PageKey)
             .ThenBy(row => row.DependencyKey)
             .ToList();

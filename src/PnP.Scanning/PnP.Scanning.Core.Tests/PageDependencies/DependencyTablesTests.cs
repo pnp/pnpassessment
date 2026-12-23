@@ -49,7 +49,7 @@ public sealed class DependencyTablesTests
                 "ScanId", "ReferenceKey", "FromKey", "ToKey", "FoundIn", "Attribute", "ReferenceAsWritten", "Line",
                 "FromName", "ToName"
             ],
-            [DependencyTables.PageDependenciesFile] = ["ScanId", "PageKey", "DependencyKey", "Depth", "AppliesThrough"],
+            [DependencyTables.PageDependenciesFile] = ["ScanId", "PageKey", "DependencyKey", "Depth", "AppliesThrough", "ParentKey"],
             [DependencyTables.GroupsFile] = ["DependencyGroup", "SortOrder", "Description"],
             [DependencyTables.RunFile] =
             [

@@ -13,7 +13,7 @@ For each listed page the tool reads, from the page and from what the page names:
 
 - master pages and page layouts;
 - web parts and web part zones;
-- lists and libraries, their views and content types, and the columns a page or web part names;
+- lists and libraries, their visible views and content types, and the columns a page or web part names;
 - the web and site collection that hold the page, their settings and navigation menus;
 - page handlers, assemblies and user controls the markup names;
 - the HTML content of the page, and the files and links it and its web parts name;
@@ -56,7 +56,8 @@ Task | CLI
 -----|------
 Analyze the pages in a page list (application permissions) | microsoft365-assessment.exe start --mode Classic --classicinclude PageAnalysis --pagesfile "c:\assessment\pages.txt" <br> --authmode application --tenant contoso.sharepoint.com --applicationid 26ff597b-03bf-401a-9f4f-bb3ee8b82478 <br> --certpath "My&#124;CurrentUser&#124;A1FCF8AFC6E7421CCB2FA2877743E74C6CE80ABD"
 Follow the assessment | microsoft365-assessment.exe status
-Generate the Power BI report | microsoft365-assessment.exe report --id 22989c75-f08f-4af9-8857-6f19e333d6d3
+Export all compatible analyzed pages into the dedicated Power BI report | microsoft365-assessment.exe report --mode PageAnalysis --path "c:\assessment\page-report"
+Export a single assessment into the dedicated Power BI report | microsoft365-assessment.exe report --mode PageAnalysis --id 22989c75-f08f-4af9-8857-6f19e333d6d3
 
 `PageAnalysis` runs on its own:
 
@@ -71,39 +72,40 @@ The path of the page list file stays on your machine: it is kept with the assess
 
 [!INCLUDE [Clarify the --id parameter](./../fragments/clarify-id-parameter.md)]
 
-## The Page dependencies (preview) and Dependency details (preview) tabs
+## The dedicated PageDependenciesReport Power BI report
 
-Open the report in Power BI Desktop as described in [The Power BI report](report-intro.md). Two tabs follow the **ASPX** tab, each focused on one workflow:
+Page analysis exports into its own lightweight, dedicated template (**`PageDependenciesReport.pbit`**) rather than embedding inside `ClassicAssessmentReport.pbit`. Running `microsoft365-assessment.exe report --mode PageAnalysis --path <folder>` compounds **every compatible finished PageAnalysis assessment** on disk into `<folder>` (latest compatible run wins per page when a page is re-analyzed; incompatible versions or unfinished runs are skipped with a warning). Re-running the export into the same `<folder>` updates the CSVs atomically so clicking **Refresh** in Power BI Desktop pulls newly analyzed pages right in.
+
+Two visible tabs are included (plus a hidden Microsoft Learn hover tooltip page), each focused on one workflow:
 
 ### 1. Page dependencies (preview) — break down one page
 
-Select **one listed page** at a time in the **Page (select one)** drop-down. The cards at the top summarize that page:
+Select **one listed page** at a time in the **Page URL** drop-down. The cards at the top summarize that page:
 
 Card | What it shows
 -----|--------------
 Page type | The selected page's type (`WikiPage`, `WebPartPage`, `PublishingPage`, `ASPXPage`, and so on)
-Page read state | Whether the selected page was read completely (`Complete`, `Denied`, `Missing`, `Failed`, `TooLarge`)
-Dependencies | The dependencies of the selected page
-Shared dependencies | The dependencies of the selected page that two or more of your listed pages use
-Not read | The dependencies of the selected page whose read state is not `Complete`
+Page read status | Whether the selected page was read completely (`Complete`, `Denied`, `Missing`, `Failed`, `Size limit exceeded`)
+Dependencies shown | The dependencies of the selected page matching the current filters
+Shared (2+ pages) | The shown dependencies of the selected page that two or more of your listed pages use
+Incomplete reads | The shown dependencies that could not be read completely (`Missing`, `Denied`, `Failed`, `Size limit exceeded`; excludes intentionally unrequested platform or external references)
 
-The slicers narrow the view by **Group** (ordered as in [classicdependencygroups.csv](csv-classicdependencygroups.md)), **Comes from** (`Page`, `Site`, `SharePoint`, `External` — everything except `SharePoint` is selected by default), and **Read state** (see [Read states](#read-states)).
+The slicers narrow the view by **Dependency group** (ordered as in [classicdependencygroups.csv](csv-classicdependencygroups.md), excluding `Features` by default), **Dependency location** (`On a listed page`, `SharePoint site`, `External host`, `SharePoint platform` — excluding `SharePoint platform` by default so custom page and site components stay in focus), and **Dependency read status** (see [Read states](#read-states)). Select `Features` or `SharePoint platform` in those slicers whenever you want to inspect the full list.
 
-The full-width **Page composition** matrix breaks the selected page down as a three-level tree ordered like the SharePoint object model (`Site collection` → `Web` → `List or library` → `Master page` → `Page layout` → `Page`), then by **Group**, then each individual dependency. Each dependency row shows its **Type**, **Comes from**, **Customized**, **Read state**, **Used by** (how many of your listed pages share it), and its **Dependency ID**. Right-click any **Dependency ID** cell and copy its value to inspect that dependency on the second tab.
+The full-width **Page composition** tree nests the selected page's dependencies by actual SharePoint ownership and reference chains (`Site collection` → `Web` → `Master page` / `Holding library` → `[Page]` direct page components → `Web parts` → `Lists & views` → `Files`). If a filter hides a component's parent, the row notes `(via <parent>)` so parent–child relationships remain clear. Hover over any row to see a Microsoft Learn–based definition explaining the component type, group, scope, and full tree path. Each row also shows **Type** (including type details such as specific web part or file kinds), **Dependency location**, **File customization**, **Read status**, **Pages using** (how many of your listed pages share it), and its **Dependency ID**. Right-click any row to **Drill through** directly to **Dependency details (preview)** (or copy its **Dependency ID**).
 
 ### 2. Dependency details (preview) — inspect one dependency
 
-Switch to **Dependency details (preview)** to inspect a single dependency across all listed pages:
+Drill through from any row on **Page dependencies (preview)** or switch directly to **Dependency details (preview)** to inspect a single dependency across all listed pages:
 
-- Paste a **Dependency ID** copied from **Page dependencies (preview)** into the **Dependency ID** search box, search by **Name**, or click any row in **Dependency details** (sorted by most-used first). All **Comes from** values including `SharePoint` are visible by default so pasted SharePoint IDs are always found.
-- The top cards show **Listed pages**, **Dependencies**, **Pages using it**, and **Total references**.
-- **Dependency details** shows the dependency's **Name**, **Group**, **Type**, **Type detail**, **Comes from**, **Customized**, **Read state**, clickable **URL** (for site, web, list, page, file, link and page-hosted items; `–` for features, columns, views, content types, assemblies, handlers and settings), **Where it lives**, **Dependency ID**, and **Used by**.
-- **Pages that use it** lists every listed page that uses the dependency, its **Page type**, **Applies through** (see [classicpagedependencies.csv](csv-classicpagedependencies.md#applies-through)) and **Depth**.
-- **How it is referenced** lists what names the dependency (**From**), **Found in** (see [classicdependencyreferences.csv](csv-classicdependencyreferences.md#found-in)), **Attribute**, **Reference as written**, **Line**, and **References** (2 when the same reference is written twice on one line).
+- Browse **Dependency inventory** (ordered page and site components first, then most-used first), search by **Name (search)**, or paste a **Dependency ID** into **Dependency ID (search or paste)**. All **Dependency location** values including `SharePoint platform` are visible by default so drilled-through or pasted platform items are always found.
+- The top cards show **Listed pages**, **Dependencies shown** (matching the current slicers), **Pages using selected**, and **References to selected** (`–` until one dependency is selected).
+- **Dependency inventory** shows each dependency's **Name**, **Pages using**, **Type**, **Dependency location**, **Read status**, **File customization**, server-relative **Location path**, clickable **URL** icon (for site, web, list, page, file, link and page-hosted items), and **Dependency ID**.
+- Select one dependency row (or drill through from Tab 1) to populate **Pages using this dependency** (full wrapped **Page URL**, **Page type**, **Applies through**, and **Depth**) and **References to this dependency** (**Source**, **Found in**, **Attribute**, **References**, **Line**, and **Reference text**).
 
-A user custom action of a web or site collection applies to a page without the page naming it. It is a dependency of the page all the same, and "How it is referenced" shows the web or site collection that holds it.
+A user custom action of a web or site collection applies to a page without the page naming it. It is a dependency of the page all the same, and **References to this dependency** shows the web or site collection that holds it.
 
-A Classic report of an assessment that did not run `PageAnalysis` still has both tabs: their tables and matrix are empty and their numeric cards show 0.
+A single-run report (`report --id <id>` or `report --mode PageAnalysis --id <id>`) also uses `PageDependenciesReport.pbit` for that assessment. Standard Classic tenant reports (`ClassicAssessmentReport.pbit`) remain untouched.
 
 ## Read states
 
