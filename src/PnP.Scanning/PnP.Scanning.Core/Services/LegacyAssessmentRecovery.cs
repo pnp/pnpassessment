@@ -21,7 +21,7 @@ internal sealed class LegacyAssessmentRecovery(PipelineStore store) : IHostedSer
         {
             try
             {
-                await TerminateInterruptedAsync(assessmentId, cancellationToken);
+                await TerminateInterruptedAsync(store, assessmentId, cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -31,28 +31,47 @@ internal sealed class LegacyAssessmentRecovery(PipelineStore store) : IHostedSer
     }
 
     /// <summary>
-    /// Marks one historical assessment that was still running when the engine stopped as terminated.
+    /// Marks one historical assessment that was still running when the engine stopped as terminated, returning its
+    /// effective durable status and whether recovery actually modified it.
     /// </summary>
-    private async Task TerminateInterruptedAsync(Guid assessmentId, CancellationToken cancellationToken)
+    internal static async Task<(ScanStatus EffectiveStatus, bool StatusChanged, bool ScanFound)> TerminateInterruptedAsync(
+        PipelineStore store,
+        Guid assessmentId,
+        CancellationToken cancellationToken)
     {
+        string dbPath = store.DatabasePath(assessmentId);
+        if (!File.Exists(dbPath))
+            throw new AssessmentStorageUnavailableException($"Assessment database '{dbPath}' not found.", dbPath);
         await store.EnsureDatabaseAsync(assessmentId, cancellationToken);
-        using ScanContext db = store.CreateContext(assessmentId);
-        Storage.Scan scan = await db.Scans.SingleOrDefaultAsync(x => x.ScanId == assessmentId, cancellationToken);
-        if (scan == null || await db.PhaseRuns.AnyAsync(x => x.AssessmentId == assessmentId, cancellationToken) ||
-            scan.Status != ScanStatus.Running)
-            return;
-        db.History.Add(
-            new History
+        return await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+            dbPath,
+            async () =>
             {
-                ScanId = assessmentId,
-                Event = Constants.EventAssessmentStatusChange,
-                EventDate = DateTime.Now,
-                Message = $"From {ScanStatus.Running} to {ScanStatus.Terminated}",
-            });
-        scan.Status = ScanStatus.Terminated;
-        scan.EndDate = DateTime.Now;
-        await db.SaveChangesAsync(cancellationToken);
-        await db.Database.ExecuteSqlRawAsync("PRAGMA wal_checkpoint(RESTART);", cancellationToken);
+                if (!File.Exists(dbPath))
+                    throw new AssessmentStorageUnavailableException($"Assessment database '{dbPath}' not found.", dbPath);
+                using ScanContext db = store.CreateContext(assessmentId, readOnly: false, mustExist: true);
+                Storage.Scan scan = await db.Scans.SingleOrDefaultAsync(x => x.ScanId == assessmentId, cancellationToken);
+                if (scan == null)
+                    return (ScanStatus.Terminated, false, false);
+                if (SqliteDatabaseCoordinator.IsLegacyDatabaseActive(dbPath) ||
+                    await db.PhaseRuns.AnyAsync(x => x.AssessmentId == assessmentId, cancellationToken) ||
+                    scan.Status is not (ScanStatus.Queued or ScanStatus.Running or ScanStatus.Pausing))
+                    return (scan.Status, false, true);
+                db.History.Add(
+                    new History
+                    {
+                        ScanId = assessmentId,
+                        Event = Constants.EventAssessmentStatusChange,
+                        EventDate = DateTime.Now,
+                        Message = $"From {scan.Status} to {ScanStatus.Terminated}",
+                    });
+                scan.Status = ScanStatus.Terminated;
+                scan.EndDate = DateTime.Now;
+                await db.SaveChangesAsync(cancellationToken);
+                await SqliteDatabaseCoordinator.TryCheckpointWalBestEffortAsync(db, dbPath, force: true);
+                return (ScanStatus.Terminated, true, true);
+            },
+            cancellationToken);
     }
 
     /// <summary>

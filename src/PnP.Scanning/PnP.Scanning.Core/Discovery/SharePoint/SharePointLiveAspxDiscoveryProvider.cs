@@ -203,7 +203,8 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
         {
             throw;
         }
-        catch (Exception ex) when (options.Intent != AspxDiscoveryIntent.HomePageOnly)
+        catch (Exception ex) when (options.Intent != AspxDiscoveryIntent.HomePageOnly &&
+                                   !Storage.StorageExceptionClassifier.IsLocalStorageOrIntegrityFailure(ex))
         {
             ReferenceCollector.AddReference(
                 Candidate(
@@ -2653,7 +2654,7 @@ internal sealed class SharePointLiveAspxDiscoveryProvider : IAspxDiscoveryProvid
                     providerOutcome = DiscoveryTerminalOutcome.Cancelled;
                     throw;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!Storage.StorageExceptionClassifier.IsLocalStorageOrIntegrityFailure(ex))
                 {
                     page = new SharePointRestPage(
                         next,

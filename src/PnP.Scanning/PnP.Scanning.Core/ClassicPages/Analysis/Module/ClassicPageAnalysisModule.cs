@@ -213,21 +213,26 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         // scope-level rows) keep all scope discovery inside ClassicCompatibilityScope for byte-identical compatibility;
         // large tenants spill site-level scope discovery into bounded DiscoveryChunkRowLimit chunks as sites stream.
         Dictionary<(string, string, string RecordKey), DiscoveryEvidence> inlineScopeDiscoveries = [];
+        long inlineScopeBytes = 256;
         bool scopeDiscoverySpilled = false;
+        bool anyChunkedOrFragmentedRows = false;
         int scopeChunkOrdinal = 0;
         int webOrdinal = 0;
         int discoveryGlobalOrdinal = 0;
 
         List<DiscoveryEvidence> scopeChunkBuffer = [];
+        long scopeChunkBytes = 64;
 
         // Feed assessment-level scope evidence (SiteUrl == "", e.g., assessment:site-selection / assessment:page-selection)
-        // first, retaining any site-scoped rows from scope.Evidence in bounded site-keyed order only if present.
+        // first, accounting for its exact UTF-8 byte footprint and retaining any site-scoped rows from scope.Evidence
+        // in bounded site-keyed order only if present.
         Dictionary<string, List<DiscoveryEvidence>>? extraScopeEvidenceBySite = null;
         foreach (DiscoveryEvidence row in scope.Evidence)
         {
             if (string.IsNullOrEmpty(row.SiteUrl))
             {
                 inlineScopeDiscoveries[("", row.WebUrl ?? "", row.RecordKey)] = row;
+                inlineScopeBytes += JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
                 coverage.Add(row);
             }
             else
@@ -246,26 +251,48 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
 
         coverage.FlushCurrentWeb();
 
-        // Stream sites ordered by SiteUrl (UTF-8 ordinal) one site at a time, then each site's Webs ordered by WebUrl.
-        int[] siteOrder = Enumerable.Range(0, scope.SiteCollections.Length).ToArray();
+        // Stream sites in ONE unified pass ordered by exact original case-sensitive UTF-8 BINARY SiteUrl so:
+        // 1. Each site's site-level discovery rows AND Web discovery rows feed CoverageAccumulator contiguously
+        //    (preserving LocationTally's per-site deduplication without double-counting incomplete sites!).
+        // 2. Web publication ordinals align 1:1 with SQLite's ORDER BY SiteUrl COLLATE BINARY merge cursor in
+        //    ClassicReportCsvProjection publishing export (even for mixed-case URLs like /sites/Zulu vs /sites/alpha).
+        // 3. When deferred SiteCollectionScope receipts exist, one single batched ReadPrefixAsync scan populates an
+        //    OS-auto-deleted anonymous SQLite temp table (O(1) managed RAM, zero per-site assessment.db point queries)
+        //    that serves both this pass AND StreamScopeReportRowsAsync below.
+        int[] siteBinaryOrder = Enumerable.Range(0, scope.SiteCollections.Length).ToArray();
         Array.Sort(
-            siteOrder,
+            siteBinaryOrder,
             (left, right) => AnalysisReportDigest.Utf8Ordinal.Compare(
                 scope.SiteCollections[left].SiteUrl,
                 scope.SiteCollections[right].SiteUrl));
 
-        for (int siteCursor = 0; siteCursor < siteOrder.Length;)
+        bool anyDeferredSiteReceipts = scope.SiteCollections.Any(scope.NeedsReceiptResolution);
+        Func<string, SiteCollectionScope?>? receiptLookup = null;
+        IDisposable? receiptHandleTemp = null;
+        if (anyDeferredSiteReceipts)
         {
-            string currentSiteKey = scope.SiteCollections[siteOrder[siteCursor]].SiteUrl.TrimEnd('/');
+            (receiptLookup, receiptHandleTemp) = await ClassicCompatibility.BuildDeferredSiteReceiptLookupAsync(
+                source.ReadPrefixAsync("SiteCollectionScope:", token),
+                token);
+        }
+
+        using IDisposable? receiptHandle = receiptHandleTemp;
+        SiteCollectionScope ResolveDeferredReceipt(string expectedSiteUrl) =>
+            receiptLookup!(expectedSiteUrl) ??
+            throw new SnapshotIntegrityException($"Deferred SiteCollectionScope receipt is missing for '{expectedSiteUrl}'.");
+
+        for (int siteCursor = 0; siteCursor < siteBinaryOrder.Length;)
+        {
+            string currentSiteKey = scope.SiteCollections[siteBinaryOrder[siteCursor]].SiteUrl.TrimEnd('/');
             int groupEnd = siteCursor + 1;
-            while (groupEnd < siteOrder.Length &&
+            while (groupEnd < siteBinaryOrder.Length &&
                    string.Equals(
-                       scope.SiteCollections[siteOrder[groupEnd]].SiteUrl.TrimEnd('/'),
+                       scope.SiteCollections[siteBinaryOrder[groupEnd]].SiteUrl.TrimEnd('/'),
                        currentSiteKey,
                        StringComparison.OrdinalIgnoreCase))
                 groupEnd++;
 
-            // Collect and feed only this single site's scope-level discovery rows.
+            // Collect and feed this site's scope-level discovery rows first.
             Dictionary<(string, string, string RecordKey), DiscoveryEvidence> thisSiteScopeRows = [];
             if (extraScopeEvidenceBySite != null &&
                 extraScopeEvidenceBySite.Remove(currentSiteKey, out List<DiscoveryEvidence>? extra))
@@ -274,9 +301,14 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                     thisSiteScopeRows[(row.SiteUrl ?? "", row.WebUrl ?? "", row.RecordKey)] = row;
             }
 
+            List<WebScope> siteWebs = [];
             for (int i = siteCursor; i < groupEnd; i++)
             {
-                SiteCollectionScope site = scope.SiteCollections[siteOrder[i]];
+                SiteCollectionScope stubSite = scope.SiteCollections[siteBinaryOrder[i]];
+                SiteCollectionScope site = scope.NeedsReceiptResolution(stubSite)
+                    ? ResolveDeferredReceipt(stubSite.SiteUrl)
+                    : stubSite;
+                siteWebs.AddRange(site.Webs);
                 foreach (DiscoveryEvidence row in site.Evidence ?? [])
                     thisSiteScopeRows[(row.SiteUrl ?? "", row.WebUrl ?? "", row.RecordKey)] = row;
                 DiscoveryEvidence siteRow = new()
@@ -301,13 +333,16 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             foreach (DiscoveryEvidence row in thisSiteScopeRows.Values)
             {
                 coverage.Add(row);
+                long rowBytes = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
                 if (!scopeDiscoverySpilled)
                 {
                     inlineScopeDiscoveries[(row.SiteUrl ?? "", row.WebUrl ?? "", row.RecordKey)] = row;
-                    if (inlineScopeDiscoveries.Count > DiscoveryChunkRowLimit)
+                    inlineScopeBytes += rowBytes;
+                    if (inlineScopeDiscoveries.Count > DiscoveryChunkRowLimit ||
+                        inlineScopeBytes > ClassicCompatibility.MaxReportRowBytes)
                     {
-                        // Spill accumulated site-scoped rows into bounded DiscoveryKind chunks so large tenants never
-                        // retain tenant-wide site/web enumeration discovery in RAM or in one giant Scope payload.
+                        // Spill accumulated site-scoped rows into bounded DiscoveryKind chunks so large tenants or
+                        // verbose site-enumeration errors never build one giant Scope payload.
                         scopeDiscoverySpilled = true;
                         KeyValuePair<(string, string, string), DiscoveryEvidence>[] toSpill = inlineScopeDiscoveries
                             .Where(kv => !string.IsNullOrEmpty(kv.Key.Item1))
@@ -318,40 +353,53 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                         foreach (var kv in toSpill)
                         {
                             inlineScopeDiscoveries.Remove(kv.Key);
-                            scopeChunkBuffer.Add(kv.Value);
-                            if (scopeChunkBuffer.Count >= DiscoveryChunkRowLimit)
+                            long itemBytes = JsonSerializer.SerializeToUtf8Bytes(kv.Value).Length + 1;
+                            if (scopeChunkBuffer.Count > 0 &&
+                                (scopeChunkBuffer.Count >= DiscoveryChunkRowLimit ||
+                                 scopeChunkBytes + itemBytes > ClassicCompatibility.MaxReportRowBytes))
                             {
-                                yield return ClassicCompatibility.CreateDiscoveryChunkReportRow(
-                                    "scope",
-                                    scopeChunkOrdinal++,
-                                    discoveryGlobalOrdinal++,
-                                    scopeChunkBuffer.ToArray());
+                                foreach (AnalysisReportRow chunkRow in ClassicCompatibility.CreateDiscoveryChunkReportRows(
+                                             "scope", ref scopeChunkOrdinal, ref discoveryGlobalOrdinal, scopeChunkBuffer, DiscoveryChunkRowLimit))
+                                {
+                                    if (chunkRow.Kind == ClassicCompatibility.DiscoveryFragmentKind)
+                                        anyChunkedOrFragmentedRows = true;
+                                    yield return chunkRow;
+                                }
                                 scopeChunkBuffer.Clear();
+                                scopeChunkBytes = 64;
                             }
+
+                            scopeChunkBuffer.Add(kv.Value);
+                            scopeChunkBytes += itemBytes;
                         }
                     }
                 }
                 else
                 {
-                    scopeChunkBuffer.Add(row);
-                    if (scopeChunkBuffer.Count >= DiscoveryChunkRowLimit)
+                    if (scopeChunkBuffer.Count > 0 &&
+                        (scopeChunkBuffer.Count >= DiscoveryChunkRowLimit ||
+                         scopeChunkBytes + rowBytes > ClassicCompatibility.MaxReportRowBytes))
                     {
-                        yield return ClassicCompatibility.CreateDiscoveryChunkReportRow(
-                            "scope",
-                            scopeChunkOrdinal++,
-                            discoveryGlobalOrdinal++,
-                            scopeChunkBuffer.ToArray());
+                        foreach (AnalysisReportRow chunkRow in ClassicCompatibility.CreateDiscoveryChunkReportRows(
+                                     "scope", ref scopeChunkOrdinal, ref discoveryGlobalOrdinal, scopeChunkBuffer, DiscoveryChunkRowLimit))
+                        {
+                            if (chunkRow.Kind == ClassicCompatibility.DiscoveryFragmentKind)
+                                anyChunkedOrFragmentedRows = true;
+                            yield return chunkRow;
+                        }
                         scopeChunkBuffer.Clear();
+                        scopeChunkBytes = 64;
                     }
+
+                    scopeChunkBuffer.Add(row);
+                    scopeChunkBytes += rowBytes;
                 }
             }
 
             coverage.FlushCurrentWeb();
 
-            // Stream this site's Webs in deterministic SiteUrl -> WebUrl UTF-8 binary order.
-            List<WebScope> siteWebs = [];
-            for (int i = siteCursor; i < groupEnd; i++)
-                siteWebs.AddRange(scope.SiteCollections[siteOrder[i]].Webs);
+            // Immediately stream this site's Webs in deterministic SiteUrl -> WebUrl UTF-8 BINARY order so
+            // coverage stays contiguous per site AND Web ordinals match SQLite BINARY publishing summaries.
             siteWebs.Sort((left, right) =>
             {
                 int cmp = AnalysisReportDigest.Utf8Ordinal.Compare(left.SiteCollectionUrl, right.SiteCollectionUrl);
@@ -370,28 +418,30 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                     resolveAspxSources: preResolvedAspx == null,
                     token,
                     preResolvedAspx);
-                (AnalysisReportRow webRow, DiscoveryEvidence[] nonPageDiscoveries) =
+                (IReadOnlyList<AnalysisReportRow> webRows, DiscoveryEvidence[] nonPageDiscoveries) =
                     await BuildWebReportRowsAsync(webCtx, webOrdinal++, scope, results, coverage, token);
-                yield return webRow;
+                foreach (AnalysisReportRow webRow in webRows)
+                {
+                    if (webRow.Kind == ClassicCompatibility.WebContinuationKind)
+                        anyChunkedOrFragmentedRows = true;
+                    yield return webRow;
+                }
 
                 int chunkOrdinal = 0;
-                for (int offset = 0; offset < nonPageDiscoveries.Length; offset += DiscoveryChunkRowLimit)
+                foreach (AnalysisReportRow discRow in ClassicCompatibility.CreateDiscoveryChunkReportRows(
+                             webKey, ref chunkOrdinal, ref discoveryGlobalOrdinal, nonPageDiscoveries, DiscoveryChunkRowLimit))
                 {
-                    int count = Math.Min(DiscoveryChunkRowLimit, nonPageDiscoveries.Length - offset);
-                    DiscoveryEvidence[] slice = new DiscoveryEvidence[count];
-                    Array.Copy(nonPageDiscoveries, offset, slice, 0, count);
-                    yield return ClassicCompatibility.CreateDiscoveryChunkReportRow(
-                        webKey,
-                        chunkOrdinal++,
-                        discoveryGlobalOrdinal++,
-                        slice);
+                    if (discRow.Kind == ClassicCompatibility.DiscoveryFragmentKind)
+                        anyChunkedOrFragmentedRows = true;
+                    yield return discRow;
                 }
             }
 
             siteCursor = groupEnd;
         }
 
-        // Feed any remaining site-level discovery rows from scope.Evidence whose site had no SiteCollectionScope entry.
+        // Feed any remaining site-level discovery rows from scope.Evidence whose site had no SiteCollectionScope entry
+        // using the exact same row- and 2 MiB byte-bounded spill/fragmentation logic as primary site rows.
         if (extraScopeEvidenceBySite != null && extraScopeEvidenceBySite.Count > 0)
         {
             foreach (KeyValuePair<string, List<DiscoveryEvidence>> remaining in extraScopeEvidenceBySite
@@ -400,22 +450,64 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                 foreach (DiscoveryEvidence row in remaining.Value)
                 {
                     coverage.Add(row);
+                    long rowBytes = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
                     if (!scopeDiscoverySpilled)
                     {
                         inlineScopeDiscoveries[(row.SiteUrl ?? "", row.WebUrl ?? "", row.RecordKey)] = row;
+                        inlineScopeBytes += rowBytes;
+                        if (inlineScopeDiscoveries.Count > DiscoveryChunkRowLimit ||
+                            inlineScopeBytes > ClassicCompatibility.MaxReportRowBytes)
+                        {
+                            scopeDiscoverySpilled = true;
+                            KeyValuePair<(string, string, string), DiscoveryEvidence>[] toSpill = inlineScopeDiscoveries
+                                .Where(kv => !string.IsNullOrEmpty(kv.Key.Item1))
+                                .OrderBy(kv => kv.Key.Item1, StringComparer.Ordinal)
+                                .ThenBy(kv => kv.Key.Item2, StringComparer.Ordinal)
+                                .ThenBy(kv => kv.Key.Item3, StringComparer.Ordinal)
+                                .ToArray();
+                            foreach (var kv in toSpill)
+                            {
+                                inlineScopeDiscoveries.Remove(kv.Key);
+                                long itemBytes = JsonSerializer.SerializeToUtf8Bytes(kv.Value).Length + 1;
+                                if (scopeChunkBuffer.Count > 0 &&
+                                    (scopeChunkBuffer.Count >= DiscoveryChunkRowLimit ||
+                                     scopeChunkBytes + itemBytes > ClassicCompatibility.MaxReportRowBytes))
+                                {
+                                    foreach (AnalysisReportRow chunkRow in ClassicCompatibility.CreateDiscoveryChunkReportRows(
+                                                 "scope", ref scopeChunkOrdinal, ref discoveryGlobalOrdinal, scopeChunkBuffer, DiscoveryChunkRowLimit))
+                                    {
+                                        if (chunkRow.Kind == ClassicCompatibility.DiscoveryFragmentKind)
+                                            anyChunkedOrFragmentedRows = true;
+                                        yield return chunkRow;
+                                    }
+                                    scopeChunkBuffer.Clear();
+                                    scopeChunkBytes = 64;
+                                }
+
+                                scopeChunkBuffer.Add(kv.Value);
+                                scopeChunkBytes += itemBytes;
+                            }
+                        }
                     }
                     else
                     {
-                        scopeChunkBuffer.Add(row);
-                        if (scopeChunkBuffer.Count >= DiscoveryChunkRowLimit)
+                        if (scopeChunkBuffer.Count > 0 &&
+                            (scopeChunkBuffer.Count >= DiscoveryChunkRowLimit ||
+                             scopeChunkBytes + rowBytes > ClassicCompatibility.MaxReportRowBytes))
                         {
-                            yield return ClassicCompatibility.CreateDiscoveryChunkReportRow(
-                                "scope",
-                                scopeChunkOrdinal++,
-                                discoveryGlobalOrdinal++,
-                                scopeChunkBuffer.ToArray());
+                            foreach (AnalysisReportRow chunkRow in ClassicCompatibility.CreateDiscoveryChunkReportRows(
+                                         "scope", ref scopeChunkOrdinal, ref discoveryGlobalOrdinal, scopeChunkBuffer, DiscoveryChunkRowLimit))
+                            {
+                                if (chunkRow.Kind == ClassicCompatibility.DiscoveryFragmentKind)
+                                    anyChunkedOrFragmentedRows = true;
+                                yield return chunkRow;
+                            }
                             scopeChunkBuffer.Clear();
+                            scopeChunkBytes = 64;
                         }
+
+                        scopeChunkBuffer.Add(row);
+                        scopeChunkBytes += rowBytes;
                     }
                 }
 
@@ -425,16 +517,23 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
 
         if (scopeChunkBuffer.Count > 0)
         {
-            yield return ClassicCompatibility.CreateDiscoveryChunkReportRow(
-                "scope",
-                scopeChunkOrdinal++,
-                discoveryGlobalOrdinal++,
-                scopeChunkBuffer.ToArray());
+            foreach (AnalysisReportRow chunkRow in ClassicCompatibility.CreateDiscoveryChunkReportRows(
+                         "scope", ref scopeChunkOrdinal, ref discoveryGlobalOrdinal, scopeChunkBuffer, DiscoveryChunkRowLimit))
+            {
+                if (chunkRow.Kind == ClassicCompatibility.DiscoveryFragmentKind)
+                    anyChunkedOrFragmentedRows = true;
+                yield return chunkRow;
+            }
+
             scopeChunkBuffer.Clear();
         }
 
-        // Stream AuditPage results in bounded chunks so audit data never builds one giant JSON string.
+        // Stream AuditPage results in row- and exact-JSON-byte-bounded chunks so non-ASCII escaping and large
+        // user-hash arrays never cause a serialized audit report row to exceed the 2 MiB budget.
+        const long auditChunkByteLimit = 2L * 1024 * 1024;
+        const long auditEnvelopeOverhead = 64;
         List<ClassicAuditPageStats> auditBuffer = new(AuditChunkRowLimit);
+        long auditBufferBytes = auditEnvelopeOverhead;
         int auditOrdinal = 0;
         long unrecognizedAuditRecords = 0;
         await foreach (AnalysisResult result in results.StreamByIdentityPrefixAsync("AuditPage:", token))
@@ -451,12 +550,17 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             if (stats == null || stats.Length == 0) continue;
             foreach (ClassicAuditPageStats stat in stats)
             {
-                auditBuffer.Add(stat);
-                if (auditBuffer.Count >= AuditChunkRowLimit)
+                long statBytes = JsonSerializer.SerializeToUtf8Bytes(stat).Length + 1;
+                if (auditBuffer.Count > 0 &&
+                    (auditBuffer.Count >= AuditChunkRowLimit || auditBufferBytes + statBytes > auditChunkByteLimit))
                 {
                     yield return ClassicCompatibility.CreateAuditReportRow(auditOrdinal++, auditBuffer.ToArray());
                     auditBuffer.Clear();
+                    auditBufferBytes = auditEnvelopeOverhead;
                 }
+
+                auditBuffer.Add(stat);
+                auditBufferBytes += statBytes;
             }
         }
 
@@ -466,9 +570,9 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             auditBuffer.Clear();
         }
 
-        // Emit finalized scope & coverage row once all Webs have contributed to CoverageAccumulator. When site-level
-        // scope discovery spilled into bounded DiscoveryKind chunks, publish a compact scope that drops already-chunked
-        // per-site Webs and enumeration Evidence arrays so the scope payload stays O(sites) metadata, not O(tenant) JSON.
+        // Emit finalized scope & coverage row(s) once all Webs have contributed to CoverageAccumulator. When site-level
+        // scope discovery spilled into bounded DiscoveryKind chunks or the site list exceeds 2 MiB (e.g. 10,000+ sites),
+        // CreateScopeReportRows emits bounded <= 2 MiB ScopeSiteChunkKind rows alongside a compact primary Scope row.
         DiscoveryEvidence summaryRow = coverage.Build(assessmentId, scope.AuditWindowEnd);
         inlineScopeDiscoveries[("", "", summaryRow.RecordKey)] = summaryRow;
         DiscoveryEvidence[] orderedScopeDiscovery = inlineScopeDiscoveries.Values
@@ -485,45 +589,49 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
                 Evidence = scope.Evidence.Where(row => string.IsNullOrEmpty(row.SiteUrl)).ToArray(),
             }
             : scope;
-        yield return ClassicCompatibility.CreateScopeReportRow(
-            publishedScope,
-            orderedScopeDiscovery,
-            summary.AuditChunkObservationIds,
-            unrecognizedAuditRecords);
+        await foreach (AnalysisReportRow scopeRow in ClassicCompatibility.StreamScopeReportRowsAsync(
+                           publishedScope,
+                           orderedScopeDiscovery,
+                           summary.AuditChunkObservationIds,
+                           resolveSiteAsync: receiptLookup != null
+                               ? (stub, _) => Task.FromResult(ResolveDeferredReceipt(stub.SiteUrl))
+                               : null,
+                           streamReceiptsAsync: null,
+                           requiresChunkedFormat: anyChunkedOrFragmentedRows,
+                           unrecognizedAuditRecordCount: unrecognizedAuditRecords,
+                           token: token))
+            yield return scopeRow;
     }
 
-    /// <summary>Reads compact already-parsed ASPX evidence from the Web's FileInventory AnalysisResult so AspxSource is never reparsed.</summary>
+    /// <summary>Reads compact already-parsed ASPX evidence from the Web's exact FileInventory AnalysisResult so AspxSource is never reparsed and child prefixes never collide.</summary>
     private static async Task<Dictionary<(Guid Site, Guid File), string>?> ReadPreResolvedAspxAsync(
         IAnalysisResultReader results,
         string webKey,
         CancellationToken token)
     {
-        await foreach (AnalysisResult result in results.StreamByIdentityPrefixAsync("FileInventory:" + webKey, token))
+        AnalysisResult? result = await results.TryReadByIdentityAsync("FileInventory:" + webKey, token);
+        if (result == null) return null;
+        using JsonDocument doc = JsonDocument.Parse(result.Payload.Json);
+        JsonElement value = doc.RootElement.GetProperty("value");
+        if (value.GetProperty("kind").GetString() != "FileInventory" ||
+            !value.TryGetProperty("parsedAspx", out JsonElement parsed) ||
+            parsed.ValueKind != JsonValueKind.Object)
+            return null;
+        Dictionary<(Guid Site, Guid File), string> map = [];
+        foreach (JsonProperty prop in parsed.EnumerateObject())
         {
-            using JsonDocument doc = JsonDocument.Parse(result.Payload.Json);
-            JsonElement value = doc.RootElement.GetProperty("value");
-            if (value.GetProperty("kind").GetString() != "FileInventory" ||
-                !value.TryGetProperty("parsedAspx", out JsonElement parsed) ||
-                parsed.ValueKind != JsonValueKind.Object)
-                continue;
-            Dictionary<(Guid Site, Guid File), string> map = [];
-            foreach (JsonProperty prop in parsed.EnumerateObject())
-            {
-                int sep = prop.Name.IndexOf('|');
-                if (sep > 0 &&
-                    Guid.TryParse(prop.Name.AsSpan(0, sep), out Guid siteId) &&
-                    Guid.TryParse(prop.Name.AsSpan(sep + 1), out Guid fileId) &&
-                    prop.Value.GetString() is string json)
-                    map[(siteId, fileId)] = json;
-            }
-
-            return map;
+            int sep = prop.Name.IndexOf('|');
+            if (sep > 0 &&
+                Guid.TryParse(prop.Name.AsSpan(0, sep), out Guid siteId) &&
+                Guid.TryParse(prop.Name.AsSpan(sep + 1), out Guid fileId) &&
+                prop.Value.GetString() is string json)
+                map[(siteId, fileId)] = json;
         }
 
-        return null;
+        return map;
     }
 
-    private async Task<(AnalysisReportRow WebRow, DiscoveryEvidence[] NonPageDiscoveries)> BuildWebReportRowsAsync(
+    private async Task<(IReadOnlyList<AnalysisReportRow> WebRows, DiscoveryEvidence[] NonPageDiscoveries)> BuildWebReportRowsAsync(
         ClassicWebContext webCtx,
         int ordinal,
         ClassicCollectionScope scope,
@@ -619,7 +727,7 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             .ThenBy(x => x.FileUniqueId)
             .ToArray();
 
-        AnalysisReportRow webRow = ClassicCompatibility.CreateWebReportRow(
+        IReadOnlyList<AnalysisReportRow> webRows = ClassicCompatibility.CreateWebReportRows(
             webCtx.WebKey,
             ordinal,
             webCtx.Web,
@@ -628,7 +736,7 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             pageDiscoveries,
             orderedFiles,
             webCtx.Components);
-        return (webRow, nonPageDiscoveries);
+        return (webRows, nonPageDiscoveries);
     }
 
     private void AddWebItemAcquisitionEvidence(

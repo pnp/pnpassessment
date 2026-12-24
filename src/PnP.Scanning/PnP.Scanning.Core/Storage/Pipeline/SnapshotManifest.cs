@@ -23,8 +23,24 @@ internal sealed class EphemeralFingerprintStore : IDisposable
     private readonly SqliteConnection connection;
     private readonly SqliteCommand lookupCommand;
     private readonly SqliteParameter lookupIdParam;
+    private readonly SqliteCommand lookupIdentityCommand;
+    private readonly SqliteParameter lookupIdentityParam;
+    private readonly SqliteCommand verifyHeaderCommand;
+    private readonly SqliteParameter verifyHeaderSidParam;
+    private readonly SqliteParameter verifyHeaderObsParam;
+    private readonly SqliteParameter verifyHeaderStatusParam;
+    private readonly SqliteParameter verifyHeaderKindParam;
+    private readonly SqliteCommand countIdentityPrefixCommand;
+    private readonly SqliteParameter countPrefixLoParam;
+    private readonly SqliteParameter countPrefixHiParam;
+    private readonly SqliteCommand lookupOwnerCountCommand;
+    private readonly SqliteParameter lookupOwnerKindParam;
+    private readonly SqliteParameter lookupOwnerKeyParam;
     private readonly object sync = new();
     private bool disposed;
+
+    internal const int OwnerCountKindWebContinuation = 1;
+    internal const int OwnerCountKindDiscoveryFragment = 2;
 
     private EphemeralFingerprintStore(string path, SqliteConnection connection)
     {
@@ -33,16 +49,34 @@ internal sealed class EphemeralFingerprintStore : IDisposable
         lookupCommand = connection.CreateCommand();
         lookupCommand.CommandText = "SELECT Hi, Lo FROM Fingerprints WHERE ObservationId = $id;";
         lookupIdParam = lookupCommand.Parameters.Add("$id", SqliteType.Blob);
+
+        lookupIdentityCommand = connection.CreateCommand();
+        lookupIdentityCommand.CommandText = "SELECT ObservationId FROM Identities WHERE SourceIdentity = $sid;";
+        lookupIdentityParam = lookupIdentityCommand.Parameters.Add("$sid", SqliteType.Text);
+
+        verifyHeaderCommand = connection.CreateCommand();
+        verifyHeaderCommand.CommandText =
+            "SELECT 1 FROM Identities WHERE SourceIdentity = $sid AND ObservationId = $obs AND AcquisitionStatus = $status AND ((MetadataKind IS NULL AND $kind IS NULL) OR MetadataKind = $kind);";
+        verifyHeaderSidParam = verifyHeaderCommand.Parameters.Add("$sid", SqliteType.Text);
+        verifyHeaderObsParam = verifyHeaderCommand.Parameters.Add("$obs", SqliteType.Blob);
+        verifyHeaderStatusParam = verifyHeaderCommand.Parameters.Add("$status", SqliteType.Integer);
+        verifyHeaderKindParam = verifyHeaderCommand.Parameters.Add("$kind", SqliteType.Text);
+
+        countIdentityPrefixCommand = connection.CreateCommand();
+        countIdentityPrefixCommand.CommandText =
+            "SELECT COUNT(*) FROM Identities WHERE SourceIdentity >= $lo AND SourceIdentity < $hi;";
+        countPrefixLoParam = countIdentityPrefixCommand.Parameters.Add("$lo", SqliteType.Text);
+        countPrefixHiParam = countIdentityPrefixCommand.Parameters.Add("$hi", SqliteType.Text);
+
+        lookupOwnerCountCommand = connection.CreateCommand();
+        lookupOwnerCountCommand.CommandText = "SELECT Cnt FROM OwnerCounts WHERE Kind = $kind AND OwnerKey = $key;";
+        lookupOwnerKindParam = lookupOwnerCountCommand.Parameters.Add("$kind", SqliteType.Integer);
+        lookupOwnerKeyParam = lookupOwnerCountCommand.Parameters.Add("$key", SqliteType.Text);
     }
 
     internal static Builder CreateBuilder()
     {
-        string tempPath = Path.Combine(Path.GetTempPath(), $"pnp-fp-{Guid.NewGuid():N}.db");
-        SqliteConnection conn = new(new SqliteConnectionStringBuilder
-        {
-            DataSource = tempPath,
-            Pooling = false,
-        }.ToString());
+        SqliteConnection conn = new("Data Source=;Pooling=False;");
         conn.Open();
         try
         {
@@ -51,20 +85,32 @@ internal sealed class EphemeralFingerprintStore : IDisposable
                 """
                 PRAGMA journal_mode = OFF;
                 PRAGMA synchronous = OFF;
+                PRAGMA temp_store = FILE;
                 PRAGMA cache_size = -2000;
                 CREATE TABLE Fingerprints (
                     ObservationId BLOB PRIMARY KEY,
                     Hi INTEGER NOT NULL,
                     Lo INTEGER NOT NULL
                 ) WITHOUT ROWID;
+                CREATE TABLE Identities (
+                    SourceIdentity TEXT PRIMARY KEY,
+                    ObservationId BLOB NOT NULL,
+                    AcquisitionStatus INTEGER NOT NULL,
+                    MetadataKind TEXT
+                ) WITHOUT ROWID;
+                CREATE TABLE OwnerCounts (
+                    Kind INTEGER NOT NULL,
+                    OwnerKey TEXT NOT NULL,
+                    Cnt INTEGER NOT NULL,
+                    PRIMARY KEY (Kind, OwnerKey)
+                ) WITHOUT ROWID;
                 """;
             setup.ExecuteNonQuery();
-            return new Builder(tempPath, conn);
+            return new Builder("", conn);
         }
         catch
         {
             conn.Dispose();
-            DeleteQuietly(tempPath);
             throw;
         }
     }
@@ -90,6 +136,68 @@ internal sealed class EphemeralFingerprintStore : IDisposable
         }
     }
 
+    internal bool TryGetIdentity(string sourceIdentity, out Guid observationId)
+    {
+        lock (sync)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(EphemeralFingerprintStore));
+            lookupIdentityParam.Value = sourceIdentity;
+            object? raw = lookupIdentityCommand.ExecuteScalar();
+            if (raw is not byte[] bytes || bytes.Length != 16)
+            {
+                observationId = Guid.Empty;
+                return false;
+            }
+
+            observationId = new Guid(bytes);
+            return true;
+        }
+    }
+
+    internal bool VerifyPinnedHeader(
+        string sourceIdentity,
+        Guid observationId,
+        AcquisitionStatus acquisitionStatus,
+        string? metadataKind)
+    {
+        lock (sync)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(EphemeralFingerprintStore));
+            verifyHeaderSidParam.Value = sourceIdentity;
+            verifyHeaderObsParam.Value = observationId.ToByteArray();
+            verifyHeaderStatusParam.Value = (int)acquisitionStatus;
+            verifyHeaderKindParam.Value = (object?)metadataKind ?? DBNull.Value;
+            return verifyHeaderCommand.ExecuteScalar() != null;
+        }
+    }
+
+    internal int CountIdentityPrefix(string prefix, string upper)
+    {
+        lock (sync)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(EphemeralFingerprintStore));
+            countPrefixLoParam.Value = prefix;
+            countPrefixHiParam.Value = upper;
+            return Convert.ToInt32(countIdentityPrefixCommand.ExecuteScalar());
+        }
+    }
+
+    internal int GetOwnerCount(int kind, string ownerKey)
+    {
+        lock (sync)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(EphemeralFingerprintStore));
+            lookupOwnerKindParam.Value = kind;
+            lookupOwnerKeyParam.Value = ownerKey;
+            object? raw = lookupOwnerCountCommand.ExecuteScalar();
+            return raw == null || raw is DBNull ? 0 : Convert.ToInt32(raw);
+        }
+    }
+
     public void Dispose()
     {
         lock (sync)
@@ -97,6 +205,10 @@ internal sealed class EphemeralFingerprintStore : IDisposable
             if (disposed) return;
             disposed = true;
             try { lookupCommand.Dispose(); } catch { }
+            try { lookupIdentityCommand.Dispose(); } catch { }
+            try { verifyHeaderCommand.Dispose(); } catch { }
+            try { countIdentityPrefixCommand.Dispose(); } catch { }
+            try { lookupOwnerCountCommand.Dispose(); } catch { }
             try { connection.Dispose(); } catch { }
             DeleteQuietly(path);
         }
@@ -107,6 +219,10 @@ internal sealed class EphemeralFingerprintStore : IDisposable
     ~EphemeralFingerprintStore()
     {
         try { lookupCommand.Dispose(); } catch { }
+        try { lookupIdentityCommand.Dispose(); } catch { }
+        try { verifyHeaderCommand.Dispose(); } catch { }
+        try { countIdentityPrefixCommand.Dispose(); } catch { }
+        try { lookupOwnerCountCommand.Dispose(); } catch { }
         try { connection.Dispose(); } catch { }
         DeleteQuietly(path);
     }
@@ -132,6 +248,14 @@ internal sealed class EphemeralFingerprintStore : IDisposable
         private readonly SqliteParameter pId;
         private readonly SqliteParameter pHi;
         private readonly SqliteParameter pLo;
+        private readonly SqliteCommand insertIdentityCommand;
+        private readonly SqliteParameter pSid;
+        private readonly SqliteParameter pSidObs;
+        private readonly SqliteParameter pSidStatus;
+        private readonly SqliteParameter pSidKind;
+        private readonly SqliteCommand incrementOwnerCountCommand;
+        private readonly SqliteParameter pOwnerKind;
+        private readonly SqliteParameter pOwnerKey;
         private SqliteTransaction? transaction;
         private int inBatch;
         private bool built;
@@ -148,20 +272,61 @@ internal sealed class EphemeralFingerprintStore : IDisposable
             pId = insertCommand.Parameters.Add("$id", SqliteType.Blob);
             pHi = insertCommand.Parameters.Add("$hi", SqliteType.Integer);
             pLo = insertCommand.Parameters.Add("$lo", SqliteType.Integer);
+
+            insertIdentityCommand = connection.CreateCommand();
+            insertIdentityCommand.Transaction = transaction;
+            insertIdentityCommand.CommandText =
+                "INSERT OR IGNORE INTO Identities (SourceIdentity, ObservationId, AcquisitionStatus, MetadataKind) VALUES ($sid, $obs, $status, $kind);";
+            pSid = insertIdentityCommand.Parameters.Add("$sid", SqliteType.Text);
+            pSidObs = insertIdentityCommand.Parameters.Add("$obs", SqliteType.Blob);
+            pSidStatus = insertIdentityCommand.Parameters.Add("$status", SqliteType.Integer);
+            pSidKind = insertIdentityCommand.Parameters.Add("$kind", SqliteType.Text);
+
+            incrementOwnerCountCommand = connection.CreateCommand();
+            incrementOwnerCountCommand.Transaction = transaction;
+            incrementOwnerCountCommand.CommandText =
+                "INSERT INTO OwnerCounts (Kind, OwnerKey, Cnt) VALUES ($kind, $key, 1) ON CONFLICT(Kind, OwnerKey) DO UPDATE SET Cnt = Cnt + 1;";
+            pOwnerKind = incrementOwnerCountCommand.Parameters.Add("$kind", SqliteType.Integer);
+            pOwnerKey = incrementOwnerCountCommand.Parameters.Add("$key", SqliteType.Text);
         }
 
-        internal bool TryAdd(Guid observationId, MemberFingerprint fp)
+        internal void IncrementOwnerCount(int kind, string ownerKey)
         {
-            pId.Value = observationId.ToByteArray();
+            pOwnerKind.Value = kind;
+            pOwnerKey.Value = ownerKey;
+            incrementOwnerCountCommand.ExecuteNonQuery();
+        }
+
+        internal bool TryAdd(
+            Guid observationId,
+            MemberFingerprint fp,
+            string? sourceIdentity = null,
+            AcquisitionStatus acquisitionStatus = default,
+            string? metadataKind = null)
+        {
+            byte[] idBytes = observationId.ToByteArray();
+            pId.Value = idBytes;
             pHi.Value = unchecked((long)fp.Hi);
             pLo.Value = unchecked((long)fp.Lo);
             bool inserted = insertCommand.ExecuteNonQuery() > 0;
+            if (inserted && sourceIdentity != null)
+            {
+                pSid.Value = sourceIdentity;
+                pSidObs.Value = idBytes;
+                pSidStatus.Value = (int)acquisitionStatus;
+                pSidKind.Value = (object?)metadataKind ?? DBNull.Value;
+                if (insertIdentityCommand.ExecuteNonQuery() <= 0)
+                    throw new SnapshotIntegrityException($"Duplicate source observation identity '{sourceIdentity}'.");
+            }
+
             if (++inBatch >= CommitBatchSize)
             {
                 transaction!.Commit();
                 transaction.Dispose();
                 transaction = connection.BeginTransaction();
                 insertCommand.Transaction = transaction;
+                insertIdentityCommand.Transaction = transaction;
+                incrementOwnerCountCommand.Transaction = transaction;
                 inBatch = 0;
             }
 
@@ -178,6 +343,8 @@ internal sealed class EphemeralFingerprintStore : IDisposable
             }
 
             insertCommand.Dispose();
+            insertIdentityCommand.Dispose();
+            incrementOwnerCountCommand.Dispose();
             built = true;
             return new EphemeralFingerprintStore(path, connection);
         }
@@ -187,6 +354,8 @@ internal sealed class EphemeralFingerprintStore : IDisposable
             if (built) return;
             try { transaction?.Dispose(); } catch { }
             try { insertCommand.Dispose(); } catch { }
+            try { insertIdentityCommand.Dispose(); } catch { }
+            try { incrementOwnerCountCommand.Dispose(); } catch { }
             try { connection.Dispose(); } catch { }
             DeleteQuietly(path);
         }
@@ -332,7 +501,13 @@ internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Gu
             BinaryPrimitives.WriteUInt64LittleEndian(fpBytes.AsSpan(8, 8), fp.Lo);
             membersHash.AppendData(fpBytes);
 
-            if (fpBuilder != null && !fpBuilder.TryAdd(observation.ObservationId, fp))
+            if (fpBuilder != null &&
+                !fpBuilder.TryAdd(
+                    observation.ObservationId,
+                    fp,
+                    observation.SourceIdentity,
+                    observation.AcquisitionStatus,
+                    CollectionJson.TryKind(observation.MetadataJson)))
                 throw new SnapshotIntegrityException($"Duplicate source observation ID {observation.ObservationId}.");
             count++;
         }
@@ -405,7 +580,12 @@ internal sealed record SnapshotManifest(int FormatVersion, Guid AssessmentId, Gu
                     member.AcquisitionError,
                     member.Length,
                     member.Sha256);
-                if (!builder.TryAdd(member.ObservationId, fp))
+                if (!builder.TryAdd(
+                        member.ObservationId,
+                        fp,
+                        member.SourceIdentity,
+                        member.AcquisitionStatus,
+                        CollectionJson.TryKind(member.MetadataJson)))
                     throw new SnapshotIntegrityException($"Duplicate source observation ID {member.ObservationId}.");
             }
 

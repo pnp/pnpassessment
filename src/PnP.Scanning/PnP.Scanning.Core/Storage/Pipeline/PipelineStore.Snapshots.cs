@@ -91,8 +91,8 @@ internal sealed partial class PipelineStore
                         if (item.AcquisitionStatus != AcquisitionStatus.Complete)
                         {
                             run.ErrorCount++;
-                            run.LastError =
-                                $"{item.AcquisitionStatus}: {item.AcquisitionError ?? "Content acquisition was not complete."}";
+                            run.LastError = BoundDiagnosticText(
+                                $"{item.AcquisitionStatus}: {item.AcquisitionError ?? "Content acquisition was not complete."}");
                         }
                     }
                 }
@@ -264,7 +264,7 @@ internal sealed partial class PipelineStore
             throw new SnapshotIntegrityException("The pinned snapshot seal or manifest changed.");
     }
 
-    private static SourceRecord ValidateAndDetachObservation(
+    private static void VerifyObservationMatchesManifest(
         SnapshotSeal seal,
         SourceObservationRow observation,
         PinnedManifest pinned)
@@ -277,6 +277,14 @@ internal sealed partial class PipelineStore
             SnapshotManifest.ComputeMemberFingerprint(observation) != expected)
             throw new SnapshotIntegrityException(
                 $"Source observation differs from sealed input: {observation.ObservationId}.");
+    }
+
+    private static SourceRecord ValidateAndDetachObservation(
+        SnapshotSeal seal,
+        SourceObservationRow observation,
+        PinnedManifest pinned)
+    {
+        VerifyObservationMatchesManifest(seal, observation, pinned);
         return new(
             observation.ObservationId,
             seal.SnapshotId,
@@ -286,6 +294,30 @@ internal sealed partial class PipelineStore
             new VersionedJson(observation.MetadataJson),
             new SourceArtifact(observation.Length, observation.Sha256, observation.RawBytes),
             observation.AcquisitionError);
+    }
+
+    /// <summary>
+    /// Verifies one stored observation against the pinned snapshot seal and fingerprint without constructing a detached
+    /// <see cref="SourceRecord"/> or copying its <see cref="SourceObservationRow.RawBytes"/> buffer.
+    /// </summary>
+    private static async Task VerifySelectedObservationAsync(
+        ScanContext db,
+        SnapshotSeal seal,
+        Guid observationId,
+        PinnedManifest pinned,
+        CancellationToken token)
+    {
+        ValidateSeal(seal, pinned);
+        EphemeralFingerprintStore fingerprints = pinned.Fingerprints ??
+            throw new SnapshotIntegrityException("Pinned snapshot fingerprints are unavailable.");
+        if (!fingerprints.Contains(observationId))
+            throw new SnapshotIntegrityException("The requested observation is not a member of the selected snapshot.");
+        SourceObservationRow observation =
+            await db.SourceObservations.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.ObservationId == observationId, token) ??
+            throw new SnapshotIntegrityException($"Missing source observation {observationId}.");
+        VerifyObservationMatchesManifest(seal, observation, pinned);
+        observation.RawBytes = null;
     }
 
     /// <summary>

@@ -32,6 +32,26 @@ internal sealed class AcquisitionJournal(CollectionContext context)
         Writer.ContainsIdentityAsync(kind + ":" + key, token);
 
     /// <summary>
+    /// Reads an already-committed receipt without executing a network acquisition.
+    /// </summary>
+    internal async Task<T?> TryReadAsync<T>(string kind, string key, CancellationToken token) where T : class
+    {
+        CollectedObservation? existing = await Writer.TryReadByIdentityAsync(kind + ":" + key, token);
+        return existing != null ? CollectionJson.Read<T>(existing.RawBytes) : null;
+    }
+
+    /// <summary>
+    /// Streams all committed receipts of one kind in byte-bounded SQLite prefix batches without per-item point queries.
+    /// </summary>
+    internal async IAsyncEnumerable<T> StreamKindAsync<T>(
+        string kind,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token) where T : class
+    {
+        await foreach (CollectedObservation obs in Writer.ReadByPrefixAsync(kind + ":", token))
+            yield return CollectionJson.Read<T>(obs.RawBytes);
+    }
+
+    /// <summary>
     /// Validates journal readiness without loading committed observations into memory.
     /// </summary>
     internal Task InitializeAsync(CancellationToken token)

@@ -12,31 +12,49 @@ namespace PnP.Scanning.Core.Storage.Pipeline;
 internal sealed partial class PipelineStore
 {
     /// <summary>Creates foundation rows without changing the existing scanner or its lifecycle.</summary>
-    internal Task<bool> CreateCollectionAsync(
+    internal async Task<bool> CreateCollectionAsync(
         Scan assessment,
         SourceSnapshotRow snapshot,
         PhaseRunRow collection,
-        CancellationToken token = default) =>
-        WriteAsync(
-            snapshot.AssessmentId,
-            db =>
-            {
-                if (assessment.ScanId != snapshot.AssessmentId || snapshot.IsSealed || snapshot.SealedAtUtc != null ||
-                    snapshot.ManifestJson != null || snapshot.ManifestDigest != null ||
-                    snapshot.MemberIdsJson != null || collection.Kind != PhaseKind.Collection ||
-                    collection.Status != ScanStatus.Queued || collection.CompletedRecords != 0 ||
-                    collection.TotalRecords < 0 || collection.ParentRunId != null)
-                    throw new ArgumentException(
-                        "A new collection requires an unsealed snapshot and a queued collection root.");
-                SnapshotManifest.ValidateHeader(snapshot);
-                ValidatePhase(collection, snapshot);
-                db.Scans.Add(assessment);
-                db.SourceSnapshots.Add(snapshot);
-                db.PhaseRuns.Add(collection);
-                return Task.FromResult(true);
-            },
-            token,
-            create: true);
+        CancellationToken token = default)
+    {
+        bool wasReconciled = reconciledAssessments.ContainsKey(snapshot.AssessmentId);
+        admittingAssessments[snapshot.AssessmentId] = 1;
+        reconciledAssessments[snapshot.AssessmentId] = 1;
+        try
+        {
+            return await WriteAsync(
+                snapshot.AssessmentId,
+                db =>
+                {
+                    if (assessment.ScanId != snapshot.AssessmentId || snapshot.IsSealed || snapshot.SealedAtUtc != null ||
+                        snapshot.ManifestJson != null || snapshot.ManifestDigest != null ||
+                        snapshot.MemberIdsJson != null || collection.Kind != PhaseKind.Collection ||
+                        collection.Status != ScanStatus.Queued || collection.CompletedRecords != 0 ||
+                        collection.TotalRecords < 0 || collection.ParentRunId != null)
+                        throw new ArgumentException(
+                            "A new collection requires an unsealed snapshot and a queued collection root.");
+                    SnapshotManifest.ValidateHeader(snapshot);
+                    ValidatePhase(collection, snapshot);
+                    db.Scans.Add(assessment);
+                    db.SourceSnapshots.Add(snapshot);
+                    db.PhaseRuns.Add(collection);
+                    reconciledAssessments[snapshot.AssessmentId] = 1;
+                    return Task.FromResult(true);
+                },
+                token,
+                create: true);
+        }
+        catch
+        {
+            if (!wasReconciled) reconciledAssessments.TryRemove(snapshot.AssessmentId, out _);
+            throw;
+        }
+        finally
+        {
+            admittingAssessments.TryRemove(snapshot.AssessmentId, out _);
+        }
+    }
 
     /// <summary>
     /// Validates a sealed source and persists a queued analysis with pinned rule parameters and manifest.
@@ -70,6 +88,7 @@ internal sealed partial class PipelineStore
                         ManifestDigest = manifest.ManifestDigest,
                         CreatedAtUtc = phase.CreatedAtUtc,
                     });
+                reconciledAssessments[phase.AssessmentId] = 1;
                 return true;
             },
             token);
@@ -98,6 +117,24 @@ internal sealed partial class PipelineStore
                 return true;
             },
             token);
+
+    /// <summary>
+    /// Returns true when an analysis run has already committed every source result and published a verified report
+    /// digest (e.g., resuming a detached Classic analysis interrupted during compatibility materialization).
+    /// </summary>
+    internal async Task<bool> IsAnalysisPublishedAsync(Guid assessmentId, Guid runId, CancellationToken token)
+    {
+        using IDisposable readLease = await EnterReadAsync(assessmentId, token);
+        using ScanContext db = CreateContext(assessmentId, readOnly: true);
+        AnalysisRunRow? run = await db.AnalysisRuns.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.AnalysisRunId == runId, token);
+        if (run?.ReportDigest == null || run.ReportPublishedAtUtc == null)
+            return false;
+        using PinnedManifest manifest = await AnalysisManifestAsync(db, runId, token, collectFingerprints: false);
+        await VerifyAllResultsCommittedAsync(db, runId, manifest, token);
+        await VerifyReportsDigestAsync(db, runId, token);
+        return true;
+    }
 
     /// <summary>
     /// Requires complete source results and immutable projection publication before finishing analysis.
@@ -226,13 +263,17 @@ internal sealed partial class PipelineStore
         if (pinned.Digest != run.ManifestDigest)
             throw new SnapshotIntegrityException("The analysis input digest changed.");
         SnapshotSeal seal = await ReadSealAsync(db, run.SnapshotId, token);
-        await ReadSelectedObservationAsync(db, seal, result.ObservationId, pinned, token);
+        await VerifySelectedObservationAsync(db, seal, result.ObservationId, pinned, token);
+        string boundedReason = BoundDiagnosticText(result.Reason);
         AnalysisResultRow? previous = await db.AnalysisResults.SingleOrDefaultAsync(
             x => x.AnalysisRunId == runId && x.ObservationId == result.ObservationId,
             token);
         if (previous != null)
         {
-            if (previous.Outcome != result.Outcome || previous.Reason != result.Reason ||
+            // Support idempotent replay of both canonical bounded reasons and pre-upgrade shipped untruncated rows,
+            // while rejecting distinct long reasons via the SHA-256 tail tag embedded in boundedReason.
+            bool reasonMatches = previous.Reason == boundedReason || previous.Reason == result.Reason;
+            if (previous.Outcome != result.Outcome || !reasonMatches ||
                 previous.PayloadJson != result.Payload.Json)
                 throw new SnapshotIntegrityException("Cannot replace a committed result; create a new analysis run.");
             return false;
@@ -247,7 +288,7 @@ internal sealed partial class PipelineStore
                 ObservationId = result.ObservationId,
                 SnapshotId = run.SnapshotId,
                 Outcome = result.Outcome,
-                Reason = result.Reason,
+                Reason = boundedReason,
                 PayloadJson = result.Payload.Json,
                 CommittedAtUtc = DateTime.UtcNow,
             });
@@ -255,7 +296,7 @@ internal sealed partial class PipelineStore
         if (result.Outcome is AnalysisOutcome.Unknown or AnalysisOutcome.Failed)
         {
             phase.ErrorCount++;
-            phase.LastError = $"{result.Outcome}: {result.Reason}";
+            phase.LastError = BoundDiagnosticText($"{result.Outcome}: {boundedReason}");
         }
 
         phase.CheckpointJson = VersionedJson.From(

@@ -267,6 +267,11 @@ internal static class FilePageProjection
         string? error = null;
         if (type is ClassicPageRules.WebPartPage or ClassicPageRules.WikiPage or ClassicPageRules.PublishingPage)
         {
+            // Apply the independent CanModernizeHomepage API result regardless of Web Part acquisition outcome
+            // so persisted summaries match CSV projection even when Web Part reads fail.
+            if (page.HomePage == true && web.CanModernizeState.Succeeded)
+                page.UncustomizedHomePage = web.CanModernizeHomepage == true;
+
             if (ClassicWebPartReadStates.Read(source.WebPartsState))
             {
                 try
@@ -298,11 +303,10 @@ internal static class FilePageProjection
                                 new(ClassicWebPartReadStates.ExportXmlUnreadableCode, error));
                         }
                     }
-                    if (page.HomePage == true)
+
+                    if (page.HomePage == true && !web.CanModernizeState.Succeeded)
                     {
-                        if (web.CanModernizeState.Succeeded)
-                            page.UncustomizedHomePage = web.CanModernizeHomepage == true;
-                        else if (web.HomeFallbackState.Succeeded && source.HomeFallbackState.Succeeded)
+                        if (web.HomeFallbackState.Succeeded && source.HomeFallbackState.Succeeded)
                             page.UncustomizedHomePage = HomeFallback(web, page, source, parts);
                         else
                             error = "Home page API and fallback were not available: " +

@@ -535,6 +535,13 @@ public sealed class ClassicPagesRefactorEquivalenceTests
         public Task<IReadOnlyList<AnalysisResult>> ReadAsync(CancellationToken cancellationToken) =>
             Task.FromResult<IReadOnlyList<AnalysisResult>>(Results);
 
+        Task<AnalysisResult?> IAnalysisResultReader.TryReadByIdentityAsync(string sourceIdentity, CancellationToken cancellationToken)
+        {
+            SourceRecord? record = Records.SingleOrDefault(r => string.Equals(r.SourceIdentity, sourceIdentity, StringComparison.Ordinal));
+            if (record == null) return Task.FromResult<AnalysisResult?>(null);
+            return Task.FromResult(Results.SingleOrDefault(r => r.ObservationId == record.ObservationId));
+        }
+
         public async IAsyncEnumerable<AnalysisResult> StreamByIdentityPrefixAsync(
             string identityPrefix,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)

@@ -19,15 +19,26 @@ namespace PnP.Scanning.Core.Pipeline.Orchestration;
 /// <summary>
 /// Schedules internal collection and offline-analysis phases behind the existing public lifecycle.
 /// </summary>
-internal sealed class PipelineCoordinator(
-    PipelineStore store,
-    ModuleRegistry registry,
-    ICollectionEnvironment collectionEnvironment) : IHostedService
+internal sealed class PipelineCoordinator : IHostedService
 {
+    private readonly PipelineStore store;
+    private readonly ModuleRegistry registry;
+    private readonly ICollectionEnvironment collectionEnvironment;
     private readonly SemaphoreSlim scheduling = new(1, 1);
     private readonly ConcurrentDictionary<Guid, ActiveExecution> active = new();
     private readonly object lifecycle = new();
     private volatile bool stopping;
+
+    public PipelineCoordinator(
+        PipelineStore store,
+        ModuleRegistry registry,
+        ICollectionEnvironment collectionEnvironment)
+    {
+        this.store = store;
+        this.registry = registry;
+        this.collectionEnvironment = collectionEnvironment;
+        store.IsAssessmentActive = IsActive;
+    }
 
     internal int ActiveCount => active.Count;
 
@@ -35,6 +46,8 @@ internal sealed class PipelineCoordinator(
     /// The time a stop or pause request waits for the active module to settle before the run is terminated.
     /// </summary>
     internal TimeSpan SettlementTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    internal Func<Task, TimeSpan, CancellationToken, Task>? WaitForSettlementForTesting { get; set; }
 
     /// <summary>
     /// Called with the assessment id once a run that collected and analyzed has settled as finished. The run is
@@ -65,9 +78,20 @@ internal sealed class PipelineCoordinator(
     }
 
     /// <summary>
-    /// Marks persisted unfinished pipeline runs interrupted before accepting work.
+    /// Marks persisted unfinished pipeline runs interrupted before accepting work, retaining any transient failures for
+    /// deferred reconciliation on first access so assessments never stay permanently stuck.
     /// </summary>
-    public Task StartAsync(CancellationToken cancellationToken) => store.MarkInterruptedRunsAsync(cancellationToken);
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        PipelineStore.StartupRecoveryResult recovery = await store.MarkInterruptedRunsAsync(cancellationToken);
+        if (recovery.FailedSettlements.Count > 0 || recovery.FailedDiscoveries.Count > 0)
+        {
+            Serilog.Log.Warning(
+                "Startup recovery deferred {SettlementFailures} interrupted root settlement(s) and {DiscoveryFailures} discovery failure(s) for on-demand reconciliation",
+                recovery.FailedSettlements.Count,
+                recovery.FailedDiscoveries.Count);
+        }
+    }
 
     /// <summary>
     /// Stops admission, cancels active phases, and waits for durable settlement. A run whose module does not settle
@@ -258,6 +282,7 @@ internal sealed class PipelineCoordinator(
         CancellationToken token)
     {
         if (!File.Exists(store.DatabasePath(assessment))) return null;
+        await store.EnsureStartupRecoveredAsync(assessment, token);
         await store.EnsureDatabaseAsync(assessment, token);
         using ScanContext? db = store.CreateContext(assessment, readOnly: true);
         Storage.Scan? saved = await db.Scans.AsNoTracking().SingleOrDefaultAsync(x => x.ScanId == assessment, token);
@@ -319,6 +344,7 @@ internal sealed class PipelineCoordinator(
         try
         {
             CheckCapacity(assessmentId);
+            await store.EnsureStartupRecoveredAsync(assessmentId, token);
             Guid id = Guid.NewGuid();
             PhaseRunRow? root = NewRun(
                 assessmentId,
@@ -483,22 +509,39 @@ internal sealed class PipelineCoordinator(
 
         try
         {
-            await execution.Completion.Task.WaitAsync(SettlementTimeout, token);
+            await (WaitForSettlementForTesting != null
+                ? WaitForSettlementForTesting(execution.Completion.Task, SettlementTimeout, token)
+                : execution.Completion.Task.WaitAsync(SettlementTimeout, token));
         }
         catch (TimeoutException)
         {
             await execution.Control.WaitAsync(token);
             try
             {
-                if (execution.Settled) return;
+                if (execution.Settled || execution.SettlementTimedOut) return;
                 execution.RequestedStatus = ScanStatus.Terminated;
-                await store.SettleRootAsync(
-                    execution.Root.AssessmentId,
-                    execution.Root.RunId,
-                    ScanStatus.Terminated,
-                    $"A module did not settle cancellation within {SettlementTimeout.TotalSeconds:0} seconds.",
-                    token);
                 execution.SettlementTimedOut = true;
+                string timeoutError = $"A module did not settle cancellation within {SettlementTimeout.TotalSeconds:0} seconds.";
+                try
+                {
+                    await PipelineStore.RetryTransientStartupAsync(
+                        () => store.SettleRootAsync(
+                            execution.Root.AssessmentId,
+                            execution.Root.RunId,
+                            ScanStatus.Terminated,
+                            timeoutError),
+                        token);
+                }
+                catch
+                {
+                    store.RegisterPendingSettlement(
+                        execution.Root.AssessmentId,
+                        execution.Root.RunId,
+                        ScanStatus.Terminated,
+                        timeoutError,
+                        allowReplayWhileActive: true);
+                    throw;
+                }
             }
             finally
             {
@@ -565,38 +608,49 @@ internal sealed class PipelineCoordinator(
                 PhaseRunRow? phase = root.Kind == PhaseKind.Collection
                     ? root
                     : runs.Single(x => x.ParentRunId == root.RunId && x.Kind == PhaseKind.Collection);
-                CollectionRegistration? registration = registry.GetCollector(root.ModuleKey, root.InputVersion);
-                ICollectionModule? module = registration.Create();
-                if (!module.ModuleKey.Equals(registration.ModuleKey, StringComparison.OrdinalIgnoreCase) ||
-                    module.InputVersion != registration.InputVersion)
-                    throw new InvalidOperationException(
-                        "Collection implementation differs from its registered contract.");
-                await store.SetRunningAsync(root.AssessmentId, root.RunId, phase.RunId, token);
-                PipelineRunSettings? settings = PipelineRunSettings.Read(root);
-                string? savedOptions = settings.CollectionOptionsJson ??
-                                       await store.ReadCollectionOptionsAsync(root.AssessmentId, root.RunId, token) ??
-                                       throw new InvalidDataException("Saved collection options are absent.");
-                StartRequest? options =
-                    collectionEnvironment.Restore(JsonParser.Default.Parse<StartRequest>(savedOptions));
-                options.Threads = settings.Threads;
-                ISnapshotWriter? writer = store.SnapshotWriter(root.AssessmentId, root.SnapshotId, phase.RunId);
-                ICollectionJournal? journal = store.CollectionJournal(root.AssessmentId, root.SnapshotId, phase.RunId);
-                CollectionContext? context = new CollectionContext(
-                    options,
-                    new VersionedJson(settings.CollectionParametersJson),
-                    phase.CheckpointJson == null ? null : new VersionedJson(phase.CheckpointJson),
-                    collectionEnvironment,
-                    root.AssessmentId,
-                    journal,
-                    progress => execution.Progress = progress);
-                await foreach (CollectionRecord? record in module.CollectAsync(context, token).WithCancellation(token))
-                    await writer.CommitAsync(record, token);
-                token.ThrowIfCancellationRequested();
-                execution.Progress = new(PhaseStages.Checking);
-                if (module is ICollectionSnapshotValidator validator) await validator.ValidateAsync(journal, token);
-                await writer.SealAsync(token);
-                // Analysis progress is the persisted record count, so the live collection step ends here.
-                execution.Progress = null;
+                if (await store.IsSnapshotSealedAsync(root.AssessmentId, root.SnapshotId, token))
+                {
+                    // Reconcile an already-sealed collection offline (for example, resuming a pre-upgrade standalone
+                    // collection that was paused/terminated after sealing) without restoring credentials or re-running
+                    // the online collector against the immutable sealed snapshot.
+                    await store.CompleteSealedCollectionPhaseAsync(root.AssessmentId, root.SnapshotId, phase.RunId, token);
+                    execution.Progress = null;
+                }
+                else
+                {
+                    CollectionRegistration? registration = registry.GetCollector(root.ModuleKey, root.InputVersion);
+                    ICollectionModule? module = registration.Create();
+                    if (!module.ModuleKey.Equals(registration.ModuleKey, StringComparison.OrdinalIgnoreCase) ||
+                        module.InputVersion != registration.InputVersion)
+                        throw new InvalidOperationException(
+                            "Collection implementation differs from its registered contract.");
+                    await store.SetRunningAsync(root.AssessmentId, root.RunId, phase.RunId, token);
+                    PipelineRunSettings? settings = PipelineRunSettings.Read(root);
+                    string? savedOptions = settings.CollectionOptionsJson ??
+                                           await store.ReadCollectionOptionsAsync(root.AssessmentId, root.RunId, token) ??
+                                           throw new InvalidDataException("Saved collection options are absent.");
+                    StartRequest? options =
+                        collectionEnvironment.Restore(JsonParser.Default.Parse<StartRequest>(savedOptions));
+                    options.Threads = settings.Threads;
+                    ISnapshotWriter? writer = store.SnapshotWriter(root.AssessmentId, root.SnapshotId, phase.RunId);
+                    ICollectionJournal? journal = store.CollectionJournal(root.AssessmentId, root.SnapshotId, phase.RunId);
+                    CollectionContext? context = new CollectionContext(
+                        options,
+                        new VersionedJson(settings.CollectionParametersJson),
+                        phase.CheckpointJson == null ? null : new VersionedJson(phase.CheckpointJson),
+                        collectionEnvironment,
+                        root.AssessmentId,
+                        journal,
+                        progress => execution.Progress = progress);
+                    await foreach (CollectionRecord? record in module.CollectAsync(context, token).WithCancellation(token))
+                        await writer.CommitAsync(record, token);
+                    token.ThrowIfCancellationRequested();
+                    execution.Progress = new(PhaseStages.Checking);
+                    if (module is ICollectionSnapshotValidator validator) await validator.ValidateAsync(journal, token);
+                    await writer.SealAsync(token);
+                    // Analysis progress is the persisted record count, so the live collection step ends here.
+                    execution.Progress = null;
+                }
             }
 
             if (root.Kind != PhaseKind.Collection)
@@ -618,6 +672,7 @@ internal sealed class PipelineCoordinator(
                     await store.SetRunningAsync(root.AssessmentId, root.RunId, phase.RunId, token);
                     ISnapshotReader snapshotReader = store.SnapshotReader(root.AssessmentId, root.SnapshotId);
                     IAnalysisResultWriter resultWriter = store.ResultWriter(root.AssessmentId, phase.RunId);
+                    IAnalysisResultReader? resultReader = null;
                     try
                     {
                         await new AnalysisExecutor().ExecuteAsync(
@@ -630,12 +685,19 @@ internal sealed class PipelineCoordinator(
                         execution.Progress = new(PhaseStages.PreparingReport);
                         if (module is IAnalysisFinalizer finalizer)
                         {
-                            await finalizer.FinalizeAsync(
-                                snapshotReader,
-                                store.ResultReader(root.AssessmentId, phase.RunId),
-                                store.ReportWriter(root.AssessmentId, phase.RunId),
-                                new VersionedJson(PipelineRunSettings.Read(root).AnalysisParametersJson),
-                                token);
+                            // Reuse an already-verified immutable publication (for example, resuming an interrupted
+                            // pre-upgrade run after ReportDigest committed but before FinishAnalysisAsync settled).
+                            if (!await store.IsAnalysisPublishedAsync(root.AssessmentId, phase.RunId, token))
+                            {
+                                resultReader = store.ResultReader(root.AssessmentId, phase.RunId);
+                                await finalizer.FinalizeAsync(
+                                    snapshotReader,
+                                    resultReader,
+                                    store.ReportWriter(root.AssessmentId, phase.RunId),
+                                    new VersionedJson(PipelineRunSettings.Read(root).AnalysisParametersJson),
+                                    token);
+                            }
+
                             await store.FinishAnalysisAsync(root.AssessmentId, phase.RunId, token);
                         }
                         else
@@ -643,6 +705,7 @@ internal sealed class PipelineCoordinator(
                     }
                     finally
                     {
+                        (resultReader as IDisposable)?.Dispose();
                         (resultWriter as IDisposable)?.Dispose();
                         (snapshotReader as IDisposable)?.Dispose();
                     }
@@ -666,24 +729,45 @@ internal sealed class PipelineCoordinator(
 
         bool finished = false;
         await execution.Control.WaitAsync();
+        ScanStatus status = execution.RequestedStatus ??
+                            (failure == null ? ScanStatus.Finished : ScanStatus.Terminated);
+        string? error = failure?.ToString() ??
+                        (status == ScanStatus.Terminated ? "Execution was canceled by stop." : null);
         try
         {
-            ScanStatus status = execution.RequestedStatus ??
-                                (failure == null ? ScanStatus.Finished : ScanStatus.Terminated);
-            string? error = failure?.ToString() ??
-                            (status == ScanStatus.Terminated ? "Execution was canceled by stop." : null);
-            await store.SettleRootAsync(root.AssessmentId, root.RunId, status, error);
-            execution.Settled = true;
-            active.TryRemove(root.AssessmentId, out _);
-            execution.Completion.TrySetResult(status);
-            finished = status == ScanStatus.Finished && root.Kind == PhaseKind.Pipeline;
+            if (execution.SettlementTimedOut)
+            {
+                // Timeout settlement already committed or was registered for deferred replay; never overwrite or duplicate it.
+                if (store.HasPendingStartupRecovery(root.AssessmentId))
+                {
+                    try { await store.EnsureStartupRecoveredAsync(root.AssessmentId, CancellationToken.None); }
+                    catch { /* Pending timeout settlement remains registered for replay once storage recovers. */ }
+                }
+
+                execution.Settled = true;
+                active.TryRemove(root.AssessmentId, out _);
+                execution.Completion.TrySetResult(ScanStatus.Terminated);
+            }
+            else
+            {
+                ScanStatus effectiveStatus = await PipelineStore.RetryTransientStartupAsync(
+                    () => store.SettleRootAsync(root.AssessmentId, root.RunId, status, error),
+                    CancellationToken.None);
+                execution.Settled = true;
+                active.TryRemove(root.AssessmentId, out _);
+                execution.Completion.TrySetResult(effectiveStatus);
+                finished = effectiveStatus == ScanStatus.Finished && root.Kind == PhaseKind.Pipeline;
+            }
         }
         catch (Exception ex)
         {
+            // Register exact deferred settlement BEFORE removing from active so there is zero race window where
+            // readers see an inactive Running root without deferred reconciliation.
+            store.RegisterPendingSettlement(root.AssessmentId, root.RunId, status, error);
             execution.Settled = true;
             active.TryRemove(root.AssessmentId, out _);
             execution.Completion.TrySetException(ex);
-            Serilog.Log.Error(ex, "Pipeline run {RunId} could not persist settlement", root.RunId);
+            Serilog.Log.Error(ex, "Pipeline run {RunId} could not persist settlement; registered for deferred reconciliation", root.RunId);
         }
         finally
         {
