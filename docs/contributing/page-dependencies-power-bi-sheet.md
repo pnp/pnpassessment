@@ -109,6 +109,7 @@ Column | Values
 -------|-------
 `DependencyGroup` | The ten groups of `classicdependencygroups`, ordered by `SortOrder` (set "Sort by column" on `DependencyGroup`)
 `DependencyLocation` | `On a listed page`, `SharePoint site`, `External host`, `SharePoint platform` (ordered by `DependencyLocationOrder`)
+`SnapshotScope` | `Page & custom`, `Container background` (ordered by `SnapshotScopeOrder`); classifies `Feature` rows and uncustomized OOB `Content type` / `List view` rows (no outgoing non-`SharePoint` reference) as `Container background`
 `ReadStatusDisplay` | `Complete`, `Missing`, `Denied`, `Size limit exceeded`, `Failed`, `Not requested`
 `AppliesThrough` | `Page`, `Page layout`, `Master page`, `List or library`, `Web`, `Site collection` (ordered by `AppliesThroughOrder`)
 
@@ -122,15 +123,16 @@ Title: **Page dependencies (preview)** (directly after ASPX). Single-page page-f
 
 Area | Visual | Title | Fields and settings
 -----|--------|-------|--------------------
-Top left | Text box | | `#118dff` 14pt bold heading, concise subtitle, and note explaining default exclusions (`Features`, `SharePoint platform`)
+Top left | Text box | | `#118dff` 14pt bold heading, concise subtitle, and note explaining default exclusions (`Container background`, `SharePoint platform`)
 Top right | Card | Page type | `[Selected page type]` (`WikiPage`, `WebPartPage`, etc.)
 Top right | Card | Page read status | `[Selected page read state]`
 Top right | Card | Dependencies shown | `[Dependencies]`
 Top right | Card | Shared (2+ pages) | `[Shared dependencies]`
 Top right | Card | Incomplete reads | `[Incomplete reads]` (`Missing`, `Denied`, `Failed`, `TooLarge`; excludes `NotRequested`)
 Top | Slicer, searchable drop-down (single select) | Page URL | `classicdependencypages[PageDisplay]`, `singleSelect: true`, `strictSingleSelect: true`
-Top | Slicer, drop-down | Dependency group | `classicdependencygroups[DependencyGroup]`, ordered by `SortOrder`; excludes `Features` by default
+Top | Slicer, drop-down | Dependency group | `classicdependencygroups[DependencyGroup]`, ordered by `SortOrder`
 Top | Slicer, drop-down | Dependency location | `classicdependencies[DependencyLocation]`, ordered by `DependencyLocationOrder`; excludes `SharePoint platform` by default
+Top | Slicer, drop-down | Snapshot scope | `classicdependencies[SnapshotScope]`, ordered by `SnapshotScopeOrder`; excludes `Container background` (`Feature`, plus uncustomized OOB `Content type` and `List view` rows) by default — check `Container background` to inspect the full container snapshot
 Top | Slicer, drop-down | Dependency read status | `classicdependencies[ReadStatusDisplay]`
 Main (full width) | Table | Page composition | Columns: `TreeOrder` as "#", `[Composition node]` as "Page composition" (nested SPOM tree `Site → Web → Master page / Holding library → [Page] components → Web parts → Lists & views`, appending `(via <Parent>)` when a slicer hides a row's direct parent), `TypeDisplay` as "Type", `DependencyLocation` as "Dependency location", `FileCustomizationDisplay` as "File customization", `ReadStatusDisplay` as "Read status", `[Used by]` as "Pages using", `classicdependencies[DependencyKey]` as "Dependency ID". Sorted by `TreeOrder` ascending. Bound to the hidden **Composition tooltip** Report Page Tooltip (`visualTooltip.type = 'Canvas'`)
 

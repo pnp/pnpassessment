@@ -22,7 +22,7 @@ public sealed class ReferencePatternTests
         ReferencePatterns patterns = ReferencePatterns.Embedded;
 
         Assert.Equal(1, patterns.Version);
-        Assert.Equal(123, patterns.All.Count);
+        Assert.Equal(126, patterns.All.Count);
         Assert.All(patterns.All, pattern =>
         {
             Assert.Contains(pattern.FoundIn, FoundInValues.Matched);

@@ -229,6 +229,43 @@ public sealed class SiteDependencyTests
         Assert.DoesNotContain(graph.Dependencies, dependency => dependency.DisplayName == "hidden-only.js");
     }
 
+    /// <summary>
+    /// A content type customized only via DisplayFormUrl, EditFormUrl, or NewFormUrl (without JSLink) emits outgoing
+    /// File references to each custom form so the report keeps it visible as a customized component.
+    /// </summary>
+    [Fact]
+    public async Task ContentTypeCustomFormUrlsAreExtracted()
+    {
+        string dispForm = SitePath + "/Lists/Tasks/CustomDisp.aspx";
+        string editForm = SitePath + "/Lists/Tasks/CustomEdit.aspx";
+        string newForm = SitePath + "/Lists/Tasks/CustomNew.aspx";
+        PageDependencyFixture site = Site();
+        site.List(
+            TasksList,
+            "Tasks",
+            views: [new ListViewRead(TasksView, "All Tasks", Fields())],
+            contentTypes:
+            [
+                new ContentTypeRead(
+                    "0x0108",
+                    "Custom Task",
+                    Fields(
+                        ("DisplayFormUrl", dispForm),
+                        ("EditFormUrl", editForm),
+                        ("NewFormUrl", newForm)))
+            ])
+            .Facts(dispForm)
+            .Facts(editForm)
+            .Facts(newForm);
+
+        DependencyGraph graph = await site.WalkAsync(DashboardPage);
+        DependencyKey ctKey = TasksKey.Child("ctype", "0x0108");
+
+        Assert.Contains(graph.References, r => r.FromKey == ctKey && r.ToKey == Key(dispForm) && r.Attribute == "DisplayFormUrl");
+        Assert.Contains(graph.References, r => r.FromKey == ctKey && r.ToKey == Key(editForm) && r.Attribute == "EditFormUrl");
+        Assert.Contains(graph.References, r => r.FromKey == ctKey && r.ToKey == Key(newForm) && r.Attribute == "NewFormUrl");
+    }
+
     // One site with a web, its site collection, a Tasks list and two listed pages, using every site-level read.
     internal static PageDependencyFixture Site()
     {

@@ -123,6 +123,9 @@
     {"foundIn": "List schema", "on": "View", "attribute": "JSLink", "yields": "File", "under": "/_layouts/15", "separator": "|"},
     {"foundIn": "List schema", "on": "View", "attribute": "XslLink", "yields": "File", "under": "/_layouts/15/xsl"},
     {"foundIn": "List schema", "on": "Column", "attribute": "JSLink", "yields": "File", "under": "/_layouts/15", "separator": "|"},
-    {"foundIn": "List schema", "on": "Content type", "attribute": "JSLink", "yields": "File", "under": "/_layouts/15", "separator": "|"}
+    {"foundIn": "List schema", "on": "Content type", "attribute": "JSLink", "yields": "File", "under": "/_layouts/15", "separator": "|"},
+    {"foundIn": "List schema", "on": "Content type", "attribute": "DisplayFormUrl", "yields": "File"},
+    {"foundIn": "List schema", "on": "Content type", "attribute": "EditFormUrl", "yields": "File"},
+    {"foundIn": "List schema", "on": "Content type", "attribute": "NewFormUrl", "yields": "File"}
   ]
 }

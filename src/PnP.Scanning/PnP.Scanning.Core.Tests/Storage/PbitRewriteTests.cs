@@ -374,6 +374,18 @@ namespace PnP.Scanning.Core.Tests.Storage
                         }
                     }
                 }
+                else if (file == DependencyTables.DependenciesFile)
+                {
+                    csvLines.Should().HaveCount(2);
+                    foreach (var aux in csvLines)
+                    {
+                        aux.Should()
+                            .Contain("q:\\github\\pnpassessment\\src\\PnP.Scanning\\Reports\\Classic\\")
+                            .And.Contain("Delimiter=\",\"")
+                            .And.Contain("Encoding=65001");
+                        aux.Should().MatchRegex(@"QuoteStyle\s*=\s*QuoteStyle\.Csv");
+                    }
+                }
                 else
                 {
                     csvLines.Should().HaveCount(1);
@@ -391,6 +403,8 @@ namespace PnP.Scanning.Core.Tests.Storage
                         "TypeDisplay",
                         "LocationPathDisplay",
                         "FileCustomizationDisplay",
+                        "SnapshotScope",
+                        "SnapshotScopeOrder",
                     })
                     : file == DependencyTables.PageDependenciesFile
                         ? columns.Concat(new[] { "AppliesThroughOrder", "TreeOrder", "TreeNode", "TreeParentKey", "TreeParentName", "TreePath" })
@@ -412,6 +426,10 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .GetProperty("isHidden").GetBoolean().Should().BeTrue();
                     depCols.Single(column => column.GetProperty("name").GetString() == "DependencyLocation")
                         .GetProperty("sortByColumn").GetString().Should().Be("DependencyLocationOrder");
+                    depCols.Single(column => column.GetProperty("name").GetString() == "SnapshotScopeOrder")
+                        .GetProperty("isHidden").GetBoolean().Should().BeTrue();
+                    depCols.Single(column => column.GetProperty("name").GetString() == "SnapshotScope")
+                        .GetProperty("sortByColumn").GetString().Should().Be("SnapshotScopeOrder");
                     depCols.Single(column => column.GetProperty("name").GetString() == "DependencyUrl")
                         .GetProperty("dataCategory").GetString().Should().Be("WebUrl");
                     var depQuery = string.Join("\n", GetQueryLines(table));
@@ -424,6 +442,9 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .And.Contain("dt = \"Web\" and webPath <> \"\"")
                         .And.Contain("reserved = List.Buffer(List.Distinct(pass3Key[_Cand4Key]))")
                         .And.Contain("Record.HasFields(reservedSet,")
+                        .And.Contain("Record.HasFields(customOutSet,")
+                        .And.Contain("Container background")
+                        .And.Contain("Page & custom")
                         .And.Contain("nextFree =");
                 }
                 if (file == DependencyTables.PageDependenciesFile)
@@ -593,13 +614,13 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .GroupBy(type => type)
                 .ToDictionary(group => group.Key, group => group.Count())
                 .Should()
-                .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 5, ["slicer"] = 4, ["tableEx"] = 1 });
+                .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 5, ["slicer"] = 5, ["tableEx"] = 1 });
 
             var text1 = VisualsOfType(visuals1, "textbox").Single().GetRawText();
             text1.Should()
                 .Contain(PageDependenciesTab)
                 .And.Contain("SharePoint composition tree for one listed page")
-                .And.Contain("Excludes Features & SharePoint platform by default");
+                .And.Contain("Excludes Container background & SharePoint platform by default");
 
             VisualsOfType(visuals1, "card").SelectMany(card => Projections(card, "Values"))
                 .Should()
@@ -617,6 +638,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                     "classicdependencypages.PageDisplay",
                     "classicdependencygroups.DependencyGroup",
                     "classicdependencies.DependencyLocation",
+                    "classicdependencies.SnapshotScope",
                     "classicdependencies.ReadStatusDisplay");
             var pageSel = slicers1[0].GetProperty("objects").GetProperty("selection")[0].GetProperty("properties");
             Literal(pageSel.GetProperty("singleSelect")).Should().Be("true");
@@ -625,21 +647,15 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .Should()
                 .Be("true");
 
-            // Group slicer excludes Features by default
+            // Group slicer stays a Dropdown with no default exclusion (SnapshotScope now governs Container background)
             var groupObj = slicers1[1].GetProperty("objects");
-            Literal(groupObj.GetProperty("data")[0].GetProperty("properties").GetProperty("isInvertedSelectionMode"))
+            Literal(groupObj.GetProperty("data")[0].GetProperty("properties").GetProperty("mode"))
                 .Should()
-                .Be("true");
-            var excludedGroups = groupObj.GetProperty("general")[0].GetProperty("properties").GetProperty("filter")
-                .GetProperty("filter").GetProperty("Where")[0].GetProperty("Condition").GetProperty("Not")
-                .GetProperty("Expression").GetProperty("In");
-            excludedGroups.GetProperty("Expressions")[0].GetProperty("Column").GetProperty("Property").GetString()
+                .Be("'Dropdown'");
+            groupObj.GetProperty("data")[0].GetProperty("properties").TryGetProperty("isInvertedSelectionMode", out _)
                 .Should()
-                .Be("DependencyGroup");
-            excludedGroups.GetProperty("Values").EnumerateArray()
-                .Select(value => value[0].GetProperty("Literal").GetProperty("Value").GetString())
-                .Should()
-                .Equal("'Features'");
+                .BeFalse();
+            groupObj.TryGetProperty("general", out _).Should().BeFalse();
 
             // Dependency location slicer excludes SharePoint platform by default
             var locObj = slicers1[2].GetProperty("objects");
@@ -656,6 +672,22 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .Select(value => value[0].GetProperty("Literal").GetProperty("Value").GetString())
                 .Should()
                 .Equal("'SharePoint platform'");
+
+            // Snapshot scope slicer excludes Container background (Features + uncustomized OOB Content types / List views) by default
+            var scopeObj = slicers1[3].GetProperty("objects");
+            Literal(scopeObj.GetProperty("data")[0].GetProperty("properties").GetProperty("isInvertedSelectionMode"))
+                .Should()
+                .Be("true");
+            var excludedScopes = scopeObj.GetProperty("general")[0].GetProperty("properties").GetProperty("filter")
+                .GetProperty("filter").GetProperty("Where")[0].GetProperty("Condition").GetProperty("Not")
+                .GetProperty("Expression").GetProperty("In");
+            excludedScopes.GetProperty("Expressions")[0].GetProperty("Column").GetProperty("Property").GetString()
+                .Should()
+                .Be("SnapshotScope");
+            excludedScopes.GetProperty("Values").EnumerateArray()
+                .Select(value => value[0].GetProperty("Literal").GetProperty("Value").GetString())
+                .Should()
+                .Equal("'Container background'");
 
             var treeTable = VisualsOfType(visuals1, "tableEx").Single();
             Title(treeTable).Should().Be("'Page composition'");
