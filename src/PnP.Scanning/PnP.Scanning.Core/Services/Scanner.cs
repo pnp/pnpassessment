@@ -507,6 +507,20 @@ namespace PnP.Scanning.Core.Services
                     Log.Warning("Usage data is missing or incomplete in the report for assessment {ScanId}", scanId);
                 }
 
+                long unrecognizedAuditRecords = PnP.Scanning.Core.ClassicPages.Compatibility
+                    .ClassicReportCsvProjection.ReadUnrecognizedAuditRecordCount(dataExportPath, scanId);
+                string unrecognizedAuditWarning = PnP.Scanning.Core.ClassicPages.Compatibility
+                    .ClassicReportCsvProjection.UnrecognizedAuditWarning(unrecognizedAuditRecords);
+                if (unrecognizedAuditWarning != null)
+                {
+                    await responseStream.WriteAsync(
+                        new ReportStatus { Status = unrecognizedAuditWarning, Type = Constants.MessageWarning });
+                    Log.Warning(
+                        "{Count} Purview audit log record(s) could not be recognized or attributed to a page for assessment {ScanId}",
+                        unrecognizedAuditRecords,
+                        scanId);
+                }
+
                 ReportManager.IncompleteListings incomplete = await reportManager.CountIncompleteListingsAsync(scanId);
                 if (incomplete.Message != null)
                 {

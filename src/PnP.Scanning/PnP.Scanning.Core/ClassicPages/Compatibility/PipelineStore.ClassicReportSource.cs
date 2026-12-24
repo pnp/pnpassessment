@@ -45,14 +45,16 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
     private readonly SqliteCommand lookupOneUsers;
     private readonly SqliteCommand lookupTwoAgg;
     private readonly SqliteCommand lookupTwoUsers;
+    private readonly SqliteCommand claimListItemKey;
 
-    private EphemeralAuditIndex(string path, SqliteConnection connection)
+    private EphemeralAuditIndex(string path, SqliteConnection connection, long skippedRecordCount)
     {
         this.path = path;
         this.connection = connection;
+        SkippedRecordCount = skippedRecordCount;
 
         lookupOneAgg = connection.CreateCommand();
-        lookupOneAgg.CommandText = "SELECT Views, Creates, Edits FROM AuditAgg WHERE LocatorKey = $k1;";
+        lookupOneAgg.CommandText = "SELECT Views, Creates, Edits, OwnerSite FROM AuditAgg WHERE LocatorKey = $k1;";
         lookupOneAgg.Parameters.Add("$k1", SqliteType.Text);
 
         lookupOneUsers = connection.CreateCommand();
@@ -62,19 +64,34 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         lookupTwoAgg = connection.CreateCommand();
         lookupTwoAgg.CommandText =
             "SELECT COUNT(*), COALESCE(SUM(Views), 0), COALESCE(SUM(Creates), 0), COALESCE(SUM(Edits), 0) " +
-            "FROM AuditAgg WHERE LocatorKey IN ($k1, $k2);";
+            "FROM AuditAgg WHERE LocatorKey IN ($k1, $k2) AND ($o IS NULL OR OwnerSite = $o);";
         lookupTwoAgg.Parameters.Add("$k1", SqliteType.Text);
         lookupTwoAgg.Parameters.Add("$k2", SqliteType.Text);
+        lookupTwoAgg.Parameters.Add("$o", SqliteType.Text);
 
         lookupTwoUsers = connection.CreateCommand();
-        lookupTwoUsers.CommandText = "SELECT COUNT(DISTINCT UserHash) FROM AuditUsers WHERE LocatorKey IN ($k1, $k2);";
+        lookupTwoUsers.CommandText =
+            "SELECT COUNT(DISTINCT u.UserHash) FROM AuditUsers u " +
+            "INNER JOIN AuditAgg a ON a.LocatorKey = u.LocatorKey " +
+            "WHERE u.LocatorKey IN ($k1, $k2) AND ($o IS NULL OR a.OwnerSite = $o);";
         lookupTwoUsers.Parameters.Add("$k1", SqliteType.Text);
         lookupTwoUsers.Parameters.Add("$k2", SqliteType.Text);
+        lookupTwoUsers.Parameters.Add("$o", SqliteType.Text);
+
+        claimListItemKey = connection.CreateCommand();
+        claimListItemKey.CommandText =
+            "INSERT OR IGNORE INTO ClaimedListItemKeys (OwnerSite, AuditKey) VALUES ($o, $k);";
+        claimListItemKey.Parameters.Add("$o", SqliteType.Text);
+        claimListItemKey.Parameters.Add("$k", SqliteType.Text);
     }
 
-        internal static async Task<EphemeralAuditIndex> BuildFromStatsAsync(
+    internal long SkippedRecordCount { get; }
+
+    internal static async Task<EphemeralAuditIndex> BuildFromStatsAsync(
         IEnumerable<ClassicAuditPageStats> stats,
-        CancellationToken token)
+        string[] siteCollectionUrls,
+        CancellationToken token,
+        Guid? scanId = null)
     {
         async IAsyncEnumerable<ClassicAuditPageStats[]> SingleBatch()
         {
@@ -82,13 +99,15 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             yield return stats.ToArray();
         }
 
-        return await BuildCoreAsync(SingleBatch(), token);
+        return await BuildCoreAsync(SingleBatch(), siteCollectionUrls, scanId, token);
     }
 
     internal static Task<EphemeralAuditIndex> BuildAsync(
         ScanContext context,
         Guid analysisRunId,
-        CancellationToken token)
+        string[] siteCollectionUrls,
+        CancellationToken token,
+        Guid? scanId = null)
     {
         async IAsyncEnumerable<ClassicAuditPageStats[]> StreamChunks()
         {
@@ -103,13 +122,17 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             }
         }
 
-        return BuildCoreAsync(StreamChunks(), token);
+        return BuildCoreAsync(StreamChunks(), siteCollectionUrls, scanId, token);
     }
 
     private static async Task<EphemeralAuditIndex> BuildCoreAsync(
         IAsyncEnumerable<ClassicAuditPageStats[]> statChunks,
+        string[] siteCollectionUrls,
+        Guid? scanId,
         CancellationToken token)
     {
+        string? uniqueAuthority = PipelineStore.TryResolveUniqueAuditAuthority(siteCollectionUrls);
+        Dictionary<string, string> siteLookup = PipelineStore.BuildSitePrefixLookup(siteCollectionUrls);
         string tempPath = Path.Combine(Path.GetTempPath(), $"pnp-audit-export-{Guid.NewGuid():N}.db");
         SqliteConnection conn = new(new SqliteConnectionStringBuilder { DataSource = tempPath, Pooling = false }.ToString());
         await conn.OpenAsync(token);
@@ -124,6 +147,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
                     PRAGMA cache_size = -2000;
                     CREATE TABLE AuditAgg (
                         LocatorKey TEXT PRIMARY KEY,
+                        OwnerSite TEXT NOT NULL,
                         Views INTEGER NOT NULL,
                         Creates INTEGER NOT NULL,
                         Edits INTEGER NOT NULL
@@ -133,6 +157,11 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
                         UserHash TEXT NOT NULL,
                         PRIMARY KEY (LocatorKey, UserHash)
                     );
+                    CREATE TABLE ClaimedListItemKeys (
+                        OwnerSite TEXT NOT NULL,
+                        AuditKey TEXT NOT NULL,
+                        PRIMARY KEY (OwnerSite, AuditKey)
+                    ) WITHOUT ROWID;
                     """;
                 await setup.ExecuteNonQueryAsync(token);
             }
@@ -142,14 +171,15 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             upsertAgg.Transaction = tx;
             upsertAgg.CommandText =
                 """
-                INSERT INTO AuditAgg (LocatorKey, Views, Creates, Edits)
-                VALUES ($k, $v, $c, $e)
+                INSERT INTO AuditAgg (LocatorKey, OwnerSite, Views, Creates, Edits)
+                VALUES ($k, $o, $v, $c, $e)
                 ON CONFLICT(LocatorKey) DO UPDATE SET
                     Views = Views + excluded.Views,
                     Creates = Creates + excluded.Creates,
                     Edits = Edits + excluded.Edits;
                 """;
             SqliteParameter pKey = upsertAgg.Parameters.Add("$k", SqliteType.Text);
+            SqliteParameter pOwner = upsertAgg.Parameters.Add("$o", SqliteType.Text);
             SqliteParameter pViews = upsertAgg.Parameters.Add("$v", SqliteType.Integer);
             SqliteParameter pCreates = upsertAgg.Parameters.Add("$c", SqliteType.Integer);
             SqliteParameter pEdits = upsertAgg.Parameters.Add("$e", SqliteType.Integer);
@@ -160,13 +190,50 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             SqliteParameter pUserKey = insertUser.Parameters.Add("$k", SqliteType.Text);
             SqliteParameter pUserHash = insertUser.Parameters.Add("$u", SqliteType.Text);
 
+            HashSet<string>? declaredSitePaths = null;
+            long skippedRecords = 0;
+            Dictionary<string, long>? skippedByReason = null;
+            List<string>? skippedFingerprints = null;
+
             await foreach (ClassicAuditPageStats[] stats in statChunks.WithCancellation(token))
             {
                 foreach (ClassicAuditPageStats stat in stats)
                 {
-                    if (stat.PageUrl == null) continue;
-                    string key = ClassicPageAuditAnalysis.LocatorKey(stat.PageUrl);
+                    long recordCount = (long)stat.Views + stat.Creates + stat.Edits;
+                    if (recordCount <= 0)
+                        continue;
+                    if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out string? errorCode))
+                    {
+                        if (errorCode == "ambiguous_server_relative_authority")
+                        {
+                            declaredSitePaths ??= PipelineStore.BuildSitePathPrefixSet(siteCollectionUrls);
+                            if (!PipelineStore.CouldMatchAnyDeclaredSitePath(stat.PageUrl, declaredSitePaths))
+                                continue;
+                        }
+
+                        string reason = errorCode ?? "invalid_locator";
+                        skippedRecords += recordCount;
+                        skippedByReason ??= new Dictionary<string, long>(StringComparer.Ordinal);
+                        skippedByReason[reason] = skippedByReason.GetValueOrDefault(reason) + recordCount;
+                        skippedFingerprints ??= new List<string>(3);
+                        if (skippedFingerprints.Count < 3)
+                        {
+                            string hash = string.IsNullOrEmpty(stat.PageUrl)
+                                ? "empty"
+                                : Convert.ToHexString(
+                                    System.Security.Cryptography.SHA256.HashData(
+                                        System.Text.Encoding.UTF8.GetBytes(stat.PageUrl)))[..12];
+                            skippedFingerprints.Add($"{reason}:{hash}");
+                        }
+
+                        continue;
+                    }
+                    string? ownerSite = PipelineStore.ResolveOwnerSite(canonical!, siteLookup);
+                    if (ownerSite == null)
+                        continue;
+                    string key = ClassicPageAuditAnalysis.AuditUriKey(canonical!);
                     pKey.Value = key;
+                    pOwner.Value = NormalizeOwnerSite(ownerSite);
                     pViews.Value = stat.Views;
                     pCreates.Value = stat.Creates;
                     pEdits.Value = stat.Edits;
@@ -182,7 +249,31 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             }
 
             tx.Commit();
-            return new EphemeralAuditIndex(tempPath, conn);
+            if (skippedRecords > 0 && skippedByReason != null)
+            {
+                string reasons = string.Join(
+                    ", ",
+                    skippedByReason.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"));
+                if (scanId.HasValue)
+                {
+                    Serilog.Log.ForContext("ScanId", scanId.Value).Warning(
+                        "[Audit] skipped {SkippedCount} unrecognized/unattributable Purview audit record(s) during CSV export for assessment {ScanId} ({Reasons}; sample hashes: {Fingerprints})",
+                        skippedRecords,
+                        scanId.Value,
+                        reasons,
+                        string.Join(", ", skippedFingerprints ?? []));
+                }
+                else
+                {
+                    Serilog.Log.Warning(
+                        "[Audit] skipped {SkippedCount} unrecognized/unattributable Purview audit record(s) during CSV export ({Reasons}; sample hashes: {Fingerprints})",
+                        skippedRecords,
+                        reasons,
+                        string.Join(", ", skippedFingerprints ?? []));
+                }
+            }
+
+            return new EphemeralAuditIndex(tempPath, conn, skippedRecords);
         }
         catch
         {
@@ -192,8 +283,21 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         }
     }
 
+    private static string NormalizeOwnerSite(string siteUrl) =>
+        PipelineStore.NormalizeOwnerSiteKey(siteUrl);
+
     /// <summary>Computes aggregated audit totals directly in SQLite without materializing user hash strings in memory.</summary>
-    internal AggregatedAuditUsage? LookupAggregated(string? firstKey, string? secondKey)
+    internal AggregatedAuditUsage? LookupAggregated(string? firstKey, string? secondKey) =>
+        LookupAggregatedCore(null, firstKey, secondKey);
+
+    /// <summary>
+    /// Computes aggregated audit totals only when the audit event's resolved owning site collection matches
+    /// <paramref name="expectedOwnerSite"/>, preserving exact 1:1 ownership parity with SQLite materialization.
+    /// </summary>
+    internal AggregatedAuditUsage? LookupAggregatedForSite(string expectedOwnerSite, string? firstKey, string? secondKey) =>
+        LookupAggregatedCore(NormalizeOwnerSite(expectedOwnerSite), firstKey, secondKey);
+
+    private AggregatedAuditUsage? LookupAggregatedCore(string? normalizedOwnerSite, string? firstKey, string? secondKey)
     {
         if (firstKey == null && secondKey == null) return null;
         if (firstKey == null || secondKey == null || string.Equals(firstKey, secondKey, StringComparison.Ordinal))
@@ -202,6 +306,9 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             lookupOneAgg.Parameters["$k1"].Value = key;
             using SqliteDataReader reader = lookupOneAgg.ExecuteReader();
             if (!reader.Read()) return null;
+            if (normalizedOwnerSite != null &&
+                !string.Equals(reader.GetString(3), normalizedOwnerSite, StringComparison.Ordinal))
+                return null;
             int views = reader.GetInt32(0);
             int creates = reader.GetInt32(1);
             int edits = reader.GetInt32(2);
@@ -214,6 +321,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
 
         lookupTwoAgg.Parameters["$k1"].Value = firstKey;
         lookupTwoAgg.Parameters["$k2"].Value = secondKey;
+        lookupTwoAgg.Parameters["$o"].Value = (object?)normalizedOwnerSite ?? DBNull.Value;
         using (SqliteDataReader reader = lookupTwoAgg.ExecuteReader())
         {
             if (!reader.Read() || reader.GetInt32(0) == 0) return null;
@@ -224,9 +332,22 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
 
             lookupTwoUsers.Parameters["$k1"].Value = firstKey;
             lookupTwoUsers.Parameters["$k2"].Value = secondKey;
+            lookupTwoUsers.Parameters["$o"].Value = (object?)normalizedOwnerSite ?? DBNull.Value;
             int uniqueUsers = Convert.ToInt32(lookupTwoUsers.ExecuteScalar());
             return new AggregatedAuditUsage(views, creates, edits, uniqueUsers);
         }
+    }
+
+    /// <summary>
+    /// Claims exclusive site-wide audit attribution ownership for a URI-addressed <c>ListItem</c> key in O(1) RAM
+    /// (backed by the ephemeral SQLite database) so two Posts lists in different webs declaring encoding-equivalent
+    /// site-relative renderers never double-count the same Purview audit events.
+    /// </summary>
+    internal bool TryClaimListItemAuditKey(string ownerSite, string auditKey)
+    {
+        claimListItemKey.Parameters["$o"].Value = NormalizeOwnerSite(ownerSite);
+        claimListItemKey.Parameters["$k"].Value = auditKey;
+        return claimListItemKey.ExecuteNonQuery() > 0;
     }
 
     public async ValueTask DisposeAsync()
@@ -235,6 +356,7 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         lookupOneUsers.Dispose();
         lookupTwoAgg.Dispose();
         lookupTwoUsers.Dispose();
+        claimListItemKey.Dispose();
         await connection.DisposeAsync();
         TryDelete(path);
     }
@@ -276,7 +398,8 @@ internal sealed class ClassicReportStream : IAsyncDisposable
         IDisposable? manifestOwner,
         Func<string, ClassicCompatibilityWebPayload, CancellationToken,
             Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>>> readWebMeasurements,
-        ClassicCompatibilityPayload? legacyV1Payload = null)
+        ClassicCompatibilityPayload? legacyV1Payload = null,
+        long parseUnrecognizedAuditRecords = 0)
     {
         this.context = context;
         AssessmentId = assessmentId;
@@ -288,6 +411,9 @@ internal sealed class ClassicReportStream : IAsyncDisposable
         this.manifestOwner = manifestOwner;
         this.readWebMeasurements = readWebMeasurements;
         this.legacyV1Payload = legacyV1Payload;
+        UnrecognizedAuditRecordCount = auditIndex == null
+            ? 0
+            : Math.Max(0L, parseUnrecognizedAuditRecords) + auditIndex.SkippedRecordCount;
     }
 
     internal Guid AssessmentId { get; }
@@ -296,8 +422,11 @@ internal sealed class ClassicReportStream : IAsyncDisposable
     internal ClassicCollectionScope Scope { get; }
     internal ClassicPageAuditChunkSource[] AuditChunks { get; }
     internal ClassicCompatibilityPayload? LegacyV1Payload => legacyV1Payload;
-    internal Func<string?, string?, AggregatedAuditUsage?>? AuditLookup =>
-        auditIndex == null ? null : auditIndex.LookupAggregated;
+    internal long UnrecognizedAuditRecordCount { get; }
+    internal Func<string, string?, string?, AggregatedAuditUsage?>? AuditLookup =>
+        auditIndex == null ? null : auditIndex.LookupAggregatedForSite;
+    internal Func<string, string, bool>? TryClaimListItemAuditKey =>
+        auditIndex == null ? null : auditIndex.TryClaimListItemAuditKey;
 
     /// <summary>Streams verified per-Web publications ordered by SiteUrl and WebUrl using PK_AnalysisReportRows (zero temp sort).</summary>
     internal async IAsyncEnumerable<(string WebKey, ClassicCompatibilityWebPayload Payload)> StreamWebsAsync(
@@ -433,7 +562,11 @@ internal sealed partial class PipelineStore
 
                 EphemeralAuditIndex? legacyAuditIndex =
                     !legacyPayload.Scope.Options.SkipUsageInformation && legacyChunks.Any(c => c.Status == "succeeded")
-                        ? await EphemeralAuditIndex.BuildFromStatsAsync(legacyPayload.Audit, token)
+                        ? await EphemeralAuditIndex.BuildFromStatsAsync(
+                            legacyPayload.Audit,
+                            legacyPayload.Scope.SiteCollectionUrls,
+                            token,
+                            assessmentId)
                         : null;
 
                 return new(
@@ -467,7 +600,12 @@ internal sealed partial class PipelineStore
 
             EphemeralAuditIndex? auditIndex =
                 !scopePayload.Scope.Options.SkipUsageInformation && chunks.Any(c => c.Status == "succeeded")
-                    ? await EphemeralAuditIndex.BuildAsync(context, phase.RunId, token)
+                    ? await EphemeralAuditIndex.BuildAsync(
+                        context,
+                        phase.RunId,
+                        scopePayload.Scope.SiteCollectionUrls,
+                        token,
+                        assessmentId)
                     : null;
 
             return new(
@@ -479,7 +617,8 @@ internal sealed partial class PipelineStore
                 chunks.ToArray(),
                 auditIndex,
                 manifest,
-                ReadMeasurementsForWebAsync);
+                ReadMeasurementsForWebAsync,
+                parseUnrecognizedAuditRecords: scopePayload.UnrecognizedAuditRecordCount);
         }
         catch
         {
@@ -662,7 +801,7 @@ internal sealed partial class PipelineStore
             throw new InvalidOperationException(
                 "The latest Classic analysis is incomplete; older report rows cannot substitute for it.");
         if (phase.InputVersion != ClassicContentContract.InputVersion ||
-            phase.RuleVersion != ClassicContentContract.RuleVersion)
+            phase.RuleVersion is not (ClassicContentContract.RuleVersion or ClassicContentContract.PreviousExportableRuleVersion))
             throw new NotSupportedException(
                 "Native CSV reporting requires the current Classic source/rule contract; older sealed evidence is not reinterpreted.");
         return phase;

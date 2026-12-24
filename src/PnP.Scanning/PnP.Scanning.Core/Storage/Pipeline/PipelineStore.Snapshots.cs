@@ -158,7 +158,8 @@ internal sealed partial class PipelineStore
 
                 return manifest.Info(() => LoadObservationIds(assessmentId, snapshotId));
             },
-            token);
+            token,
+            checkpointWal: true);
 
     private IReadOnlyList<Guid> LoadObservationIds(Guid assessmentId, Guid snapshotId)
     {

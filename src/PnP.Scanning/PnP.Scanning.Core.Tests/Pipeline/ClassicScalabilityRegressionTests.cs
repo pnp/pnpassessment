@@ -758,7 +758,11 @@ public sealed class ClassicScalabilityRegressionTests
         await data.Store.ReportWriter(assessmentId, analysisRunId).PublishStreamingAsync(Stream(rows), default);
 
         using ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true);
-        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildAsync(db, analysisRunId, default);
+        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildAsync(
+            db,
+            analysisRunId,
+            ["https://contoso.sharepoint.com/sites/busy"],
+            default);
         string locatorKey = Core.ClassicPages.Analysis.Audit.ClassicPageAuditAnalysis.LocatorKey(pageUrl);
         AggregatedAuditUsage? usage = index.LookupAggregated(locatorKey, null);
         Assert.NotNull(usage);
@@ -2223,6 +2227,7 @@ public sealed class ClassicScalabilityRegressionTests
         Dictionary<string, string> telemetryProps = new(StringComparer.Ordinal);
         TelemetryManager.AddStoredSetting(telemetryProps, "ClassicMaterializedRunId", "abc");
         TelemetryManager.AddStoredSetting(telemetryProps, "ClassicMaterializedReportDigest", "def");
+        TelemetryManager.AddStoredSetting(telemetryProps, PipelineStore.MaterializedVersionProperty, PipelineStore.CurrentMaterializedVersion);
         TelemetryManager.AddStoredSetting(telemetryProps, "PipelineCollectionOptions:1234", "{\"Tenant\":\"secret\"}");
         TelemetryManager.AddStoredSetting(telemetryProps, "ClassicPages", "True");
         Assert.Single(telemetryProps);

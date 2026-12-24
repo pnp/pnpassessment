@@ -6,6 +6,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using PnP.Scanning.Core.ClassicPages.Analysis.Audit;
+using PnP.Scanning.Core.ClassicPages.Analysis.Page;
 using PnP.Scanning.Core.ClassicPages.Contracts.Audit;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
@@ -20,14 +21,20 @@ internal sealed partial class PipelineStore
 {
     private const string MaterializedRunIdProperty = "ClassicMaterializedRunId";
     private const string MaterializedReportDigestProperty = "ClassicMaterializedReportDigest";
+    internal const string MaterializedVersionProperty = "ClassicMaterializedVersion";
+    internal const string CurrentMaterializedVersion = "3";
+    private int materializeExecutionsForTesting;
+    internal int MaterializeExecutionsForTesting => Volatile.Read(ref materializeExecutionsForTesting);
 
     /// <summary>
     /// Ensures compatibility tables are ready for report export: avoids rebuilding already-materialized v2 projections
-    /// and skips materialization for finished format v1 assessments (leaving full stream validation to the exporter so
-    /// fingerprint/audit indexes are built only once per export).
+    /// matching the current materialization policy version, refreshes older projections once on upgrade (rechecking
+    /// inside the serialized write transaction so concurrent exports never rebuild twice), and skips materialization
+    /// for finished format v1 assessments.
     /// </summary>
     internal async Task EnsureClassicReportReadyAsync(Guid assessmentId, Guid runId, CancellationToken token)
     {
+        using (await EnterReadAsync(assessmentId, token))
         using (ScanContext db = CreateContext(assessmentId, readOnly: true))
         {
             PhaseRunRow phase = await db.PhaseRuns.AsNoTracking()
@@ -48,41 +55,62 @@ internal sealed partial class PipelineStore
                 return;
             }
 
-            Dictionary<string, string> markers = await db.Properties.AsNoTracking()
-                .Where(p => p.ScanId == assessmentId &&
-                            (p.Name == MaterializedRunIdProperty || p.Name == MaterializedReportDigestProperty))
-                .ToDictionaryAsync(p => p.Name, p => p.Value, StringComparer.Ordinal, token);
-
-            bool alreadyMaterialized =
-                run.ReportDigest != null &&
-                markers.TryGetValue(MaterializedRunIdProperty, out string? savedRunId) &&
-                string.Equals(savedRunId, runId.ToString("D"), StringComparison.OrdinalIgnoreCase) &&
-                markers.TryGetValue(MaterializedReportDigestProperty, out string? savedDigest) &&
-                string.Equals(savedDigest, run.ReportDigest, StringComparison.Ordinal);
-
-            if (alreadyMaterialized)
+            if (await IsAlreadyMaterializedAsync(db, assessmentId, runId, run.ReportDigest, token))
                 return;
         }
 
-        await MaterializeClassicAsync(assessmentId, runId, token);
+        await MaterializeClassicAsync(assessmentId, runId, token, skipIfCurrent: true);
+    }
+
+    private static async Task<bool> IsAlreadyMaterializedAsync(
+        ScanContext db,
+        Guid assessmentId,
+        Guid runId,
+        string? reportDigest,
+        CancellationToken token)
+    {
+        if (reportDigest == null) return false;
+        Dictionary<string, string> markers = await db.Properties.AsNoTracking()
+            .Where(p => p.ScanId == assessmentId &&
+                        (p.Name == MaterializedRunIdProperty ||
+                         p.Name == MaterializedReportDigestProperty ||
+                         p.Name == MaterializedVersionProperty))
+            .ToDictionaryAsync(p => p.Name, p => p.Value, StringComparer.Ordinal, token);
+
+        return markers.TryGetValue(MaterializedRunIdProperty, out string? savedRunId) &&
+               string.Equals(savedRunId, runId.ToString("D"), StringComparison.OrdinalIgnoreCase) &&
+               markers.TryGetValue(MaterializedReportDigestProperty, out string? savedDigest) &&
+               string.Equals(savedDigest, reportDigest, StringComparison.Ordinal) &&
+               markers.TryGetValue(MaterializedVersionProperty, out string? savedVersion) &&
+               string.Equals(savedVersion, CurrentMaterializedVersion, StringComparison.Ordinal);
     }
 
     /// <summary>
     /// Atomically validates and materializes immutable per-Web compatibility output into existing assessment report
     /// tables in bounded O(1 Web) memory with batched EF Core change-tracker clears.
     /// </summary>
-    internal Task<bool> MaterializeClassicAsync(Guid assessment, Guid runId, CancellationToken token) =>
+    internal Task<bool> MaterializeClassicAsync(
+        Guid assessment,
+        Guid runId,
+        CancellationToken token,
+        bool skipIfCurrent = false) =>
         WriteAsync(
             assessment,
             async db =>
             {
-                using PinnedManifest manifest = await AnalysisManifestAsync(db, runId, token);
                 PhaseRunRow phase = await db.PhaseRuns.AsNoTracking().SingleAsync(x => x.RunId == runId, token);
                 if (phase.Status != ScanStatus.Finished || phase.ModuleKey != "classicpage")
                     throw new InvalidOperationException("Classic reporting requires a completed analysis.");
+                AnalysisRunRow analysisRun = await db.AnalysisRuns.AsNoTracking()
+                    .SingleAsync(x => x.AnalysisRunId == runId, token);
+                if (skipIfCurrent &&
+                    await IsAlreadyMaterializedAsync(db, assessment, runId, analysisRun.ReportDigest, token))
+                    return false;
+
+                Interlocked.Increment(ref materializeExecutionsForTesting);
+                using PinnedManifest manifest = await AnalysisManifestAsync(db, runId, token);
                 await VerifyReportsDigestAsync(db, runId, token);
-                string reportDigest = (await db.AnalysisRuns.AsNoTracking()
-                    .SingleAsync(x => x.AnalysisRunId == runId, token)).ReportDigest!;
+                string reportDigest = analysisRun.ReportDigest!;
 
                 AnalysisReportRowEntry scopeEntry = await db.AnalysisReportRows.AsNoTracking()
                     .SingleOrDefaultAsync(
@@ -317,10 +345,12 @@ internal sealed partial class PipelineStore
                 scan.CLIMode = Services.Mode.Classic.ToString();
                 scan.PreScanStatus = scan.PostScanStatus = SiteWebStatus.Finished;
 
-                // Record the exact materialized run + report digest so repeated report exports reuse tables read-only.
+                // Record the exact materialized run + report digest + version so repeated exports reuse tables read-only.
                 await db.Properties
                     .Where(p => p.ScanId == assessment &&
-                                (p.Name == MaterializedRunIdProperty || p.Name == MaterializedReportDigestProperty))
+                                (p.Name == MaterializedRunIdProperty ||
+                                 p.Name == MaterializedReportDigestProperty ||
+                                 p.Name == MaterializedVersionProperty))
                     .ExecuteDeleteAsync(token);
                 db.Properties.Add(new Property
                 {
@@ -335,6 +365,13 @@ internal sealed partial class PipelineStore
                     Name = MaterializedReportDigestProperty,
                     Type = "System.String",
                     Value = reportDigest,
+                });
+                db.Properties.Add(new Property
+                {
+                    ScanId = assessment,
+                    Name = MaterializedVersionProperty,
+                    Type = "System.String",
+                    Value = CurrentMaterializedVersion,
                 });
                 return true;
             },
@@ -415,7 +452,25 @@ internal sealed partial class PipelineStore
             DbParameter pUserKey = AddParam(insertUser, "$k");
             DbParameter pUserHash = AddParam(insertUser, "$u");
 
-            Lazy<string> uniqueAuthority = new(() => ResolveUniqueAuditAuthority(scope.SiteCollectionUrls));
+            Lazy<string?> uniqueAuthority = new(() => TryResolveUniqueAuditAuthority(scope.SiteCollectionUrls));
+            HashSet<string>? declaredSitePaths = null;
+            long skippedLocators = 0;
+            Dictionary<string, long> skippedByReason = new(StringComparer.Ordinal);
+            List<string> skippedFingerprints = new(3);
+
+            void RecordSkippedLocator(string? raw, string reasonCode, long recordCount = 1)
+            {
+                skippedLocators += recordCount;
+                skippedByReason[reasonCode] = skippedByReason.GetValueOrDefault(reasonCode) + recordCount;
+                if (skippedFingerprints.Count < 3)
+                {
+                    string hash = string.IsNullOrEmpty(raw)
+                        ? "empty"
+                        : Convert.ToHexString(
+                            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw)))[..12];
+                    skippedFingerprints.Add($"{reasonCode}:{hash}");
+                }
+            }
 
             await foreach (AnalysisReportRowEntry auditEntry in db.AnalysisReportRows.AsNoTracking()
                                .Where(x => x.AnalysisRunId == runId && x.Kind == ClassicCompatibility.AuditKind)
@@ -427,14 +482,28 @@ internal sealed partial class PipelineStore
                     new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
                 foreach (ClassicAuditPageStats stat in chunkStats)
                 {
-                    string locator = AuditCompatibilityLocator(stat.PageUrl, uniqueAuthority);
-                    string? ownerSite = ResolveOwnerSite(locator, siteLookup);
+                    long recordCount = (long)stat.Views + stat.Creates + stat.Edits;
+                    if (recordCount <= 0) continue;
+                    if (!TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? locator, out string? errorCode))
+                    {
+                        if (errorCode == "ambiguous_server_relative_authority")
+                        {
+                            declaredSitePaths ??= BuildSitePathPrefixSet(scope.SiteCollectionUrls);
+                            if (!CouldMatchAnyDeclaredSitePath(stat.PageUrl, declaredSitePaths))
+                                continue;
+                        }
+
+                        RecordSkippedLocator(stat.PageUrl, errorCode!, recordCount);
+                        continue;
+                    }
+
+                    string? ownerSite = ResolveOwnerSite(locator!, siteLookup);
                     if (ownerSite == null) continue;
-                    string locatorKey = ClassicPageAuditAnalysis.LocatorKey(locator);
+                    string locatorKey = ClassicPageAuditAnalysis.AuditUriKey(locator!);
 
                     pKey.Value = locatorKey;
                     pSite.Value = ownerSite;
-                    pDisp.Value = locator;
+                    pDisp.Value = locator!;
                     pViews.Value = stat.Views;
                     pCreates.Value = stat.Creates;
                     pEdits.Value = stat.Edits;
@@ -456,6 +525,7 @@ internal sealed partial class PipelineStore
             {
                 List<ClassicPageAuditUsage> batch = new(500);
                 string? lastKey = null;
+                int readCount = 0;
                 using (DbCommand readAgg = connection.CreateCommand())
                 {
                     readAgg.Transaction = tx;
@@ -480,16 +550,23 @@ internal sealed partial class PipelineStore
                     using DbDataReader reader = await readAgg.ExecuteReaderAsync(token);
                     while (await reader.ReadAsync(token))
                     {
+                        readCount++;
                         lastKey = reader.GetString(0);
                         string ownerSite = reader.GetString(1);
                         string displayLocator = reader.GetString(2);
+                        if (!TryAuditServerRelativeLocator(displayLocator, out string? pageRelativeUrl))
+                        {
+                            RecordSkippedLocator(displayLocator, "invalid_https_locator");
+                            continue;
+                        }
+
                         sitesWithStats.Add(ownerSite);
                         batch.Add(new ClassicPageAuditUsage
                         {
                             ScanId = assessment,
                             SiteUrl = ownerSite,
                             WebUrl = "/",
-                            PageUrl = AuditServerRelativeLocator(displayLocator),
+                            PageUrl = pageRelativeUrl!,
                             AuditWindowStart = scope.AuditWindowStart,
                             AuditWindowEnd = scope.AuditWindowEnd,
                             QueryStatus = status,
@@ -502,11 +579,14 @@ internal sealed partial class PipelineStore
                     }
                 }
 
-                if (batch.Count == 0) break;
-                db.ClassicPageAuditUsages.AddRange(batch);
-                await db.SaveChangesAsync(token);
-                db.ChangeTracker.Clear();
-                if (batch.Count < 500) break;
+                if (batch.Count > 0)
+                {
+                    db.ClassicPageAuditUsages.AddRange(batch);
+                    await db.SaveChangesAsync(token);
+                    db.ChangeTracker.Clear();
+                }
+
+                if (readCount < 500 || lastKey == null) break;
                 afterKey = lastKey;
             }
 
@@ -515,12 +595,18 @@ internal sealed partial class PipelineStore
             {
                 if (!sitesWithStats.Contains(site) || status == "partial")
                 {
+                    if (!TryAuditServerRelativeLocator(site, out string? siteRelativeUrl))
+                    {
+                        RecordSkippedLocator(site, "invalid_site_url");
+                        continue;
+                    }
+
                     db.ClassicPageAuditUsages.Add(new ClassicPageAuditUsage
                     {
                         ScanId = assessment,
                         SiteUrl = site,
                         WebUrl = "/",
-                        PageUrl = AuditServerRelativeLocator(site),
+                        PageUrl = siteRelativeUrl!,
                         AuditWindowStart = scope.AuditWindowStart,
                         AuditWindowEnd = scope.AuditWindowEnd,
                         QueryStatus = status,
@@ -539,6 +625,19 @@ internal sealed partial class PipelineStore
             {
                 await db.SaveChangesAsync(token);
                 db.ChangeTracker.Clear();
+            }
+
+            if (skippedLocators > 0)
+            {
+                string reasons = string.Join(
+                    ", ",
+                    skippedByReason.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"));
+                Serilog.Log.Warning(
+                    "[Audit] skipped {SkippedCount} malformed or unattributable audit locator(s) during usage materialization for assessment {ScanId} ({Reasons}; fingerprints={Fingerprints})",
+                    skippedLocators,
+                    assessment,
+                    reasons,
+                    string.Join(",", skippedFingerprints));
             }
         }
         finally
@@ -559,29 +658,127 @@ internal sealed partial class PipelineStore
         return parameter;
     }
 
+    /// <summary>
+    /// Normalizes a site URL or URL prefix (authority + path before query/fragment) for consistent ownership matching
+    /// across decoded and percent-encoded non-ASCII site paths (e.g. <c>/sites/café</c> vs <c>/sites/caf%C3%A9</c>)
+    /// while preserving literal <c>/</c> segment boundaries (<c>%2F</c> is never turned into a separator).
+    /// </summary>
+    internal static string NormalizeOwnerSiteKey(string url)
+    {
+        if (TryCanonicalizeAuditLocator(url, out string? canonical))
+            url = canonical!;
+        int end = url.IndexOfAny(['?', '#']);
+        string raw = (end < 0 ? url : url[..end]).TrimEnd('/');
+        int schemeIdx = raw.IndexOf("://", StringComparison.Ordinal);
+        if (schemeIdx < 0)
+            return raw.ToLowerInvariant();
+        int pathStart = raw.IndexOf('/', schemeIdx + 3);
+        if (pathStart < 0)
+            return raw.ToLowerInvariant();
+        string authority = raw[..pathStart].ToLowerInvariant();
+        string[] segments = raw[(pathStart + 1)..].Split('/');
+        for (int i = 0; i < segments.Length; i++)
+        {
+            if (segments[i].Contains('%'))
+            {
+                // Decode per segment except encoded slashes (%2F/%2f) so segment boundaries stay invariant.
+                segments[i] = DecodeSegmentPreservingEncodedSlashes(segments[i]);
+            }
+        }
+
+        return authority + "/" + string.Join('/', segments).ToLowerInvariant();
+    }
+
+    private static string DecodeSegmentPreservingEncodedSlashes(string segment)
+    {
+        // Replace %2f/%2F temporarily only when present so Uri.UnescapeDataString never turns an encoded slash
+        // inside one path segment into a segment delimiter.
+        if (!segment.Contains("%2f", StringComparison.OrdinalIgnoreCase))
+        {
+            try { return Uri.UnescapeDataString(segment); }
+            catch { return segment; }
+        }
+
+        string[] parts = System.Text.RegularExpressions.Regex.Split(segment, "%2[fF]");
+        for (int i = 0; i < parts.Length; i++)
+        {
+            try { parts[i] = Uri.UnescapeDataString(parts[i]); }
+            catch { }
+        }
+
+        return string.Join("%2f", parts);
+    }
+
     /// <summary>Builds a case-insensitive site-prefix lookup table for O(path-depth) owner-site resolution.</summary>
     internal static Dictionary<string, string> BuildSitePrefixLookup(IEnumerable<string> siteCollectionUrls)
     {
         Dictionary<string, string> lookup = new(StringComparer.OrdinalIgnoreCase);
         foreach (string site in siteCollectionUrls)
-            lookup[site.TrimEnd('/')] = site;
+        {
+            lookup[NormalizeOwnerSiteKey(site)] = site;
+        }
+
         return lookup;
+    }
+
+    /// <summary>
+    /// Builds a normalized path-prefix set across all declared sites so an ambiguous hostless locator can be checked
+    /// in O(path-depth) to exclude definite out-of-scope paths without guessing an authority.
+    /// </summary>
+    internal static HashSet<string> BuildSitePathPrefixSet(IEnumerable<string> siteCollectionUrls)
+    {
+        HashSet<string> paths = new(StringComparer.Ordinal);
+        foreach (string site in siteCollectionUrls)
+        {
+            if (!ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(site, out _, out string? suffix, out _) ||
+                suffix == null)
+                continue;
+            int delimiter = suffix.IndexOfAny(['?', '#']);
+            string rawPath = (delimiter < 0 ? suffix : suffix[..delimiter]).TrimEnd('/');
+            paths.Add(ClassicPageAuditAnalysis.NormalizePathForComparison(rawPath));
+        }
+
+        return paths;
+    }
+
+    /// <summary>
+    /// Returns true if a server-relative locator's path sits under at least one declared site path prefix.
+    /// </summary>
+    internal static bool CouldMatchAnyDeclaredSitePath(string? serverRelativeLocator, HashSet<string> declaredSitePaths)
+    {
+        if (string.IsNullOrEmpty(serverRelativeLocator) ||
+            !serverRelativeLocator.StartsWith('/') ||
+            declaredSitePaths.Count == 0)
+            return false;
+
+        int delimiter = serverRelativeLocator.IndexOfAny(['?', '#']);
+        string normalized = ClassicPageAuditAnalysis.NormalizePathForComparison(
+            delimiter < 0 ? serverRelativeLocator : serverRelativeLocator[..delimiter]);
+        int pos = normalized.LastIndexOf('/');
+        while (pos >= 0)
+        {
+            if (declaredSitePaths.Contains(normalized[..pos]))
+                return true;
+            if (pos == 0) break;
+            pos = normalized[..pos].LastIndexOf('/');
+        }
+
+        return false;
     }
 
     /// <summary>Resolves the longest matching site-collection prefix in O(path-depth) instead of scanning all sites.</summary>
     internal static string? ResolveOwnerSite(string locator, Dictionary<string, string> siteLookup)
     {
-        int end = locator.IndexOfAny(['?', '#']);
-        ReadOnlySpan<char> path = end < 0 ? locator.AsSpan() : locator.AsSpan(0, end);
-        int authorityEnd = path.IndexOf("://", StringComparison.Ordinal);
+        string normalized = NormalizeOwnerSiteKey(locator);
+        int authorityEnd = normalized.IndexOf("://", StringComparison.Ordinal);
         int minSlash = authorityEnd < 0 ? 0 : authorityEnd + 3;
-        int pos = path.LastIndexOf('/');
+        int pos = normalized.LastIndexOf('/');
         while (pos >= minSlash)
         {
-            string candidate = path[..pos].ToString();
+            string candidate = normalized[..pos];
             if (siteLookup.TryGetValue(candidate, out string? owner))
                 return owner;
-            pos = path[..pos].LastIndexOf('/');
+            pos = normalized[..pos].LastIndexOf('/');
         }
 
         return null;
@@ -622,10 +819,9 @@ internal sealed partial class PipelineStore
         string? authority = null;
         foreach (string site in sites)
         {
-            Uri uri = new(site);
-            if (uri.Scheme != "https" || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo))
+            if (!ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(site, out Uri? uri, out _, out _))
                 throw new SnapshotIntegrityException("Audit attribution requires a declared HTTPS authority.");
-            string current = uri.GetLeftPart(UriPartial.Authority);
+            string current = uri!.GetLeftPart(UriPartial.Authority);
             if (authority == null)
                 authority = current;
             else if (!string.Equals(authority, current, StringComparison.OrdinalIgnoreCase))
@@ -657,12 +853,109 @@ internal sealed partial class PipelineStore
     /// </summary>
     internal static string AuditServerRelativeLocator(string locator)
     {
-        if (!Uri.TryCreate(locator, UriKind.Absolute, out Uri? uri) || uri.Scheme != "https" || !uri.IsDefaultPort ||
-            !string.IsNullOrEmpty(uri.UserInfo))
+        if (!TryAuditServerRelativeLocator(locator, out string? relative))
             throw new SnapshotIntegrityException("Legacy audit presentation requires a verified HTTPS locator.");
-        int authorityStart = locator.IndexOf("://", StringComparison.Ordinal) + 3;
-        int suffix = locator.IndexOfAny(['/', '?', '#'], authorityStart);
-        if (suffix < 0) return "/";
-        return locator[suffix] == '/' ? locator[suffix..] : "/" + locator[suffix..];
+        return relative!;
     }
+
+    internal static string? TryResolveUniqueAuditAuthority(string[] sites)
+    {
+        string? authority = null;
+        foreach (string site in sites)
+        {
+            if (!ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(site, out Uri? uri, out _, out _))
+                return null;
+            string current = uri!.GetLeftPart(UriPartial.Authority);
+            if (authority == null)
+                authority = current;
+            else if (!string.Equals(authority, current, StringComparison.OrdinalIgnoreCase))
+                return null;
+        }
+
+        return authority;
+    }
+
+    /// <summary>
+    /// Resolves and canonicalizes an audit locator (attributing server-relative paths only when the assessment has a
+    /// unique declared HTTPS authority, stripping explicit default :443 ports, rejecting dot-segment path traversal,
+    /// and preserving original opaque query/fragment bytes). Shared by SQLite materialization and CSV export.
+    /// </summary>
+    internal static bool TryNormalizeAuditLocator(
+        string? locator,
+        string? uniqueAuthority,
+        out string? canonical,
+        out string? errorCode) =>
+        TryNormalizeAuditLocator(locator, new Lazy<string?>(() => uniqueAuthority), out canonical, out errorCode);
+
+    private static bool TryNormalizeAuditLocator(
+        string? locator,
+        Lazy<string?> uniqueAuthority,
+        out string? canonical,
+        out string? errorCode)
+    {
+        canonical = null;
+        errorCode = null;
+        if (string.IsNullOrWhiteSpace(locator))
+        {
+            errorCode = "empty_locator";
+            return false;
+        }
+
+        string candidate;
+        if (locator.StartsWith('/'))
+        {
+            if (locator.StartsWith("//", StringComparison.Ordinal))
+            {
+                errorCode = "scheme_relative_locator";
+                return false;
+            }
+
+            string? authority = uniqueAuthority.Value;
+            if (authority == null)
+            {
+                errorCode = "ambiguous_server_relative_authority";
+                return false;
+            }
+
+            candidate = authority + locator;
+        }
+        else
+        {
+            candidate = locator;
+        }
+
+        if (!ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(
+                candidate,
+                out Uri? uri,
+                out string? relative,
+                out bool hasExplicitPath) ||
+            !hasExplicitPath ||
+            !ClassicPageRules.IsAspxFile(null, uri!.AbsolutePath))
+        {
+            errorCode = "invalid_https_locator";
+            return false;
+        }
+
+        canonical = uri.GetLeftPart(UriPartial.Authority) + relative;
+        return true;
+    }
+
+    /// <summary>
+    /// Validates an absolute HTTPS locator (default port, no userinfo, no dot-segment traversal) and returns its
+    /// authority-canonicalized form (explicit :443 removed) while preserving exact path encoding, query and fragment.
+    /// </summary>
+    internal static bool TryCanonicalizeAuditLocator(string? locator, out string? canonical)
+    {
+        canonical = null;
+        if (!TryAuditServerRelativeLocator(locator, out string? relative, out Uri? uri))
+            return false;
+        canonical = uri!.GetLeftPart(UriPartial.Authority) + relative;
+        return true;
+    }
+
+    internal static bool TryAuditServerRelativeLocator(string? locator, out string? relative) =>
+        TryAuditServerRelativeLocator(locator, out relative, out _);
+
+    private static bool TryAuditServerRelativeLocator(string? locator, out string? relative, out Uri? uri) =>
+        ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(locator, out uri, out relative, out _);
 }
