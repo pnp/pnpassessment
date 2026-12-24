@@ -481,14 +481,19 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         string prefix = "AuditPage:0|";
         string upper = PipelineStore.NextPrefix(prefix);
 
-        IQueryable<int?> continuationQuery = PipelineStore
-            .BuildPrefixLengthQuery(db, snapshot, prefix, upper, afterIdentity: "AuditPage:0|0010", maxBatchRows: 32);
-
         await db.Database.OpenConnectionAsync();
-        using System.Data.Common.DbCommand template = continuationQuery.CreateDbCommand();
+        using System.Data.Common.DbCommand template = PipelineStore.BuildPrefixLengthCommand(
+            db.Database.GetDbConnection(),
+            snapshot,
+            prefix,
+            upper,
+            afterIdentity: "AuditPage:0|0010",
+            maxBatchRows: 32);
         output.WriteLine($"[SQL] {template.CommandText}");
-        // Verify SQLite header-only length(RawBytes) is projected instead of the trailing Length column or IS NOT NULL.
-        Assert.Contains("length(\"s\".\"RawBytes\")", template.CommandText, StringComparison.Ordinal);
+        // Verify SQLite header-only octet_length(...) is projected for RawBytes & AcquisitionError (never length(TEXT)
+        // which scans UTF-8 code points across overflow pages, never trailing Length, and never IS NOT NULL).
+        Assert.Contains("octet_length(\"RawBytes\")", template.CommandText, StringComparison.Ordinal);
+        Assert.Contains("octet_length(\"AcquisitionError\")", template.CommandText, StringComparison.Ordinal);
         Assert.DoesNotContain("\"Length\"", template.CommandText, StringComparison.Ordinal);
         Assert.DoesNotContain("IS NOT NULL", template.CommandText, StringComparison.OrdinalIgnoreCase);
 
@@ -549,11 +554,15 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         Directory.CreateDirectory(root);
         try
         {
+            DateTime fakeNow = new(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc);
             PipelineStore store = new(
                 root,
                 walCheckpointThresholdBytes: 256 * 1024,
                 walCheckpointIntervalWrites: 4,
-                walBusyBackoff: TimeSpan.FromSeconds(4));
+                walBusyBackoff: TimeSpan.FromSeconds(30))
+            {
+                UtcNowForTesting = () => fakeNow,
+            };
             Guid assessment = Guid.NewGuid();
             Guid snapshot = Guid.NewGuid();
             Guid run = Guid.NewGuid();
@@ -646,9 +655,9 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             long mappedWalSize = new FileInfo(walPath).Length;
             Assert.True(mappedWalSize >= 512 * 1024, $"Expected WAL >= 512 KiB before mapping (was {mappedWalSize:N0} B).");
 
-            // Wait for the 4s reader-contention backoff to expire, then memory-map -wal so Windows returns
+            // Advance deterministic clock past reader-contention backoff, then memory-map -wal so Windows returns
             // ERROR_USER_MAPPED_FILE on SetEndOfFile while SQLite reports busy=0 on PASSIVE and TRUNCATE.
-            await Task.Delay(TimeSpan.FromMilliseconds(4200));
+            fakeNow = fakeNow.AddSeconds(31);
             int attemptsBeforeMap = store.TruncateCheckpointAttemptsForTesting;
 
             using (FileStream walStream = new(
@@ -667,7 +676,7 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             using (System.IO.MemoryMappedFiles.MemoryMappedViewAccessor view =
                    mmf.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read))
             {
-                // Commit 8 observations (2 intervals) well within the 4s physical-truncation cooldown while WAL >= 2*threshold.
+                // Commit 8 observations (2 intervals) well within the 30s physical-truncation cooldown while WAL >= 2*threshold.
                 for (int i = 0; i < 8; i++)
                 {
                     CollectedObservation obs = new(
@@ -690,7 +699,7 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             }
 
             // Once unmapped and cooldown elapses, the next interval reclaims the WAL cleanly.
-            await Task.Delay(TimeSpan.FromMilliseconds(4200));
+            fakeNow = fakeNow.AddSeconds(31);
             for (int i = 0; i < 4; i++)
             {
                 CollectedObservation obs = new(
@@ -725,11 +734,15 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
         Directory.CreateDirectory(root);
         try
         {
+            DateTime fakeNow = new(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc);
             PipelineStore store = new(
                 root,
                 walCheckpointThresholdBytes: 256 * 1024,
                 walCheckpointIntervalWrites: 4,
-                walBusyBackoff: TimeSpan.FromSeconds(4));
+                walBusyBackoff: TimeSpan.FromSeconds(30))
+            {
+                UtcNowForTesting = () => fakeNow,
+            };
             Guid assessment = Guid.NewGuid();
             Guid snapshot = Guid.NewGuid();
             Guid run = Guid.NewGuid();
@@ -812,9 +825,9 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             Assert.Equal(1, store.PassiveCheckpointAttemptsForTesting);
             Assert.Equal(0, store.TruncateCheckpointAttemptsForTesting);
 
-            // Clear the injected failure and wait for the cooldown to expire; the next interval must recover.
+            // Clear the injected failure and advance deterministic clock past cooldown; the next interval must recover.
             store.BeforeWalCheckpointForTesting = null;
-            await Task.Delay(TimeSpan.FromMilliseconds(4200));
+            fakeNow = fakeNow.AddSeconds(31);
             for (int i = 0; i < 4; i++)
             {
                 CollectedObservation obs = new(

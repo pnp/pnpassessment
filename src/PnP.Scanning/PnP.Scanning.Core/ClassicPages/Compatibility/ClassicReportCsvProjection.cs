@@ -637,6 +637,70 @@ internal static class ClassicReportCsvProjection
     }
 
     /// <summary>
+    /// Strictly validates and reads the summary JSON written into a private staging directory before publication so a
+    /// missing, unreadable, malformed, or foreign-assessment staged summary fails export rather than silently dropping
+    /// omitted-page or usage warnings.
+    /// </summary>
+    internal static (long OmittedPages, string? UsageStatus, string? UsageReason) ReadStagedSummaryStrict(
+        string stagingDirectory,
+        Guid expectedAssessmentId)
+    {
+        string path = Path.Combine(stagingDirectory, SummaryJson);
+        if (!File.Exists(path))
+            throw new InvalidDataException($"Staged Classic report summary '{SummaryJson}' is missing.");
+        using JsonDocument summary = JsonDocument.Parse(File.ReadAllText(path));
+        JsonElement root = summary.RootElement;
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty(nameof(PageExportSummary.SchemaVersion), out JsonElement schema) ||
+            schema.ValueKind != JsonValueKind.String ||
+            !string.Equals(schema.GetString(), "classic-pages-csv/v1", StringComparison.Ordinal))
+        {
+            throw new InvalidDataException(
+                $"Staged Classic report summary '{SummaryJson}' does not declare expected schema 'classic-pages-csv/v1'.");
+        }
+
+        if (!root.TryGetProperty(nameof(PageExportSummary.ScanId), out JsonElement scan) ||
+            scan.ValueKind != JsonValueKind.String ||
+            !scan.TryGetGuid(out Guid id) ||
+            id != expectedAssessmentId)
+        {
+            throw new InvalidDataException(
+                $"Staged Classic report summary '{SummaryJson}' does not match assessment {expectedAssessmentId}.");
+        }
+
+        if (!root.TryGetProperty(nameof(PageExportSummary.OmittedPageCount), out JsonElement count) ||
+            count.ValueKind != JsonValueKind.Number ||
+            !count.TryGetInt64(out long omitted) ||
+            omitted < 0)
+        {
+            throw new InvalidDataException(
+                $"Staged Classic report summary '{SummaryJson}' is missing a valid non-negative {nameof(PageExportSummary.OmittedPageCount)}.");
+        }
+
+        string? usageStatus = ReadRequiredNullableString(root, nameof(PageExportSummary.UsageQueryStatus));
+        if (usageStatus != null &&
+            usageStatus is not ("succeeded" or "partial" or "failed" or "skipped" or "notcollected" or "unavailable" or "timed_out"))
+        {
+            throw new InvalidDataException(
+                $"Staged Classic report summary '{SummaryJson}' has unsupported {nameof(PageExportSummary.UsageQueryStatus)} '{usageStatus}'.");
+        }
+
+        string? usageReason = ReadRequiredNullableString(root, nameof(PageExportSummary.UsageSkipReason));
+        return (omitted, usageStatus, usageReason);
+
+        static string? ReadRequiredNullableString(JsonElement owner, string name)
+        {
+            if (!owner.TryGetProperty(name, out JsonElement value))
+                throw new InvalidDataException($"Staged Classic report summary '{SummaryJson}' is missing required property '{name}'.");
+            if (value.ValueKind == JsonValueKind.Null)
+                return null;
+            if (value.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException($"Staged Classic report summary '{SummaryJson}' has non-string property '{name}'.");
+            return value.GetString();
+        }
+    }
+
+    /// <summary>
     /// Reads how many Pages the export in this folder left out for this assessment. A missing summary, or one written
     /// for another assessment, counts as none.
     /// </summary>
@@ -796,14 +860,51 @@ internal static class ClassicReportCsvProjection
     }
 
     /// <summary>Puts a recorded reason on one line and keeps its first 200 characters.</summary>
-    private static string OneLine(string? text)
+    internal static string OneLine(string? text)
     {
-        string line = string.Join(
-            ' ',
-            (text ?? "").Split(
-                new[] { '\r', '\n', '\t' },
-                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-        return line.Length <= 200 ? line : line[..200] + "...";
+        if (string.IsNullOrEmpty(text)) return "";
+        // Scan incrementally without allocating a full-string Split array when a multi-MiB error body is passed.
+        StringBuilder sb = new(204);
+        bool inToken = false;
+        bool hasOutput = false;
+        foreach (char ch in text)
+        {
+            if (ch is '\r' or '\n' or '\t')
+            {
+                inToken = false;
+                continue;
+            }
+
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!inToken) continue;
+                inToken = false;
+                continue;
+            }
+
+            if (!inToken && hasOutput)
+            {
+                if (sb.Length >= 200)
+                {
+                    sb.Append("...");
+                    return sb.ToString();
+                }
+
+                sb.Append(' ');
+            }
+
+            if (sb.Length >= 200)
+            {
+                sb.Append("...");
+                return sb.ToString();
+            }
+
+            sb.Append(ch);
+            inToken = true;
+            hasOutput = true;
+        }
+
+        return sb.ToString();
     }
 
     /// <summary>Writes a fixed related CSV schema from its selected native projection, including the header for empty results.</summary>
@@ -1101,9 +1202,11 @@ internal static class ClassicReportCsvProjection
         row.AuditViewsCount = stats.Sum(stat => stat.Views);
         row.AuditCreatesCount = stats.Sum(stat => stat.Creates);
         row.AuditEditsCount = stats.Sum(stat => stat.Edits);
-        row.AuditUniqueUsers = stats.Count == 1
-            ? stats[0].UserHashes.Distinct(StringComparer.Ordinal).Count()
-            : stats.SelectMany(stat => stat.UserHashes).Distinct(StringComparer.Ordinal).Count();
+        row.AuditUniqueUsers = Math.Min(
+            ClassicPageAuditAnalysis.MaxUniqueUsers,
+            stats.Count == 1
+                ? stats[0].UserHashes.Distinct(StringComparer.Ordinal).Count()
+                : stats.SelectMany(stat => stat.UserHashes).Distinct(StringComparer.Ordinal).Count());
     }
 
     private static string? CanonicalPageAuditLocator(string siteUrl, string? pageUrl)
@@ -1191,12 +1294,8 @@ internal static class ClassicReportCsvProjection
 
         internal EphemeralWebPartCounter()
         {
-            path = Path.Combine(Path.GetTempPath(), $"pnp-wp-cnt-{Guid.NewGuid():N}.db");
-            connection = new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = path,
-                Pooling = false,
-            }.ToString());
+            path = "";
+            connection = new SqliteConnection("Data Source=;Pooling=False;");
             connection.Open();
             try
             {
@@ -1205,6 +1304,7 @@ internal static class ClassicReportCsvProjection
                     """
                     PRAGMA journal_mode = OFF;
                     PRAGMA synchronous = OFF;
+                    PRAGMA temp_store = FILE;
                     PRAGMA cache_size = -2000;
                     CREATE TABLE WebPartCounts (
                         WebPartType TEXT PRIMARY KEY,

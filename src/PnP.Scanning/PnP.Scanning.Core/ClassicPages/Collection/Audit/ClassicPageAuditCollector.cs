@@ -3,6 +3,7 @@ using PnP.Scanning.Core.ClassicPages.Collection.Module;
 #nullable enable
 using System.Text.Json;
 using System.Threading.Tasks.Dataflow;
+using Microsoft.Data.Sqlite;
 using PnP.Core.Services;
 using PnP.Scanning.Core.ClassicPages.Contracts.Audit;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
@@ -42,6 +43,7 @@ internal sealed class ClassicPageAuditCollector(
         string? skip = cloud is not (Microsoft365Environment.Production or Microsoft365Environment.PreProduction)
             ? "SovereignCloud"
             : null;
+        Exception? tokenFailure = null;
         if (skip == null)
         {
             try
@@ -55,6 +57,7 @@ internal sealed class ClassicPageAuditCollector(
             }
             catch (Exception ex)
             {
+                tokenFailure = ex;
                 skip = "TokenError: " + ex.Message;
             }
         }
@@ -63,6 +66,28 @@ internal sealed class ClassicPageAuditCollector(
             scope.AuditWindowStart,
             scope.AuditWindowEnd,
             2);
+
+        // Before committing any skipped AuditChunk receipts after a transient token failure on restart, check whether
+        // ANY uncommitted chunk already has durable AuditSubmit or AuditPage receipts from an earlier attempt.
+        // Recording a skipped chunk with QueryId = null would permanently contradict those immutable page receipts
+        // and prevent snapshot sealing even after authentication recovers; leave the run uncommitted & restartable!
+        if (tokenFailure != null)
+        {
+            for (int index = 0; index < windows.Count; index++)
+            {
+                if (await journal.ContainsAsync("AuditChunk", index.ToString(), token))
+                    continue;
+                if (await journal.ContainsAsync("AuditSubmit", index.ToString(), token) ||
+                    await journal.ContainsAsync("AuditPage", index + "|0", token))
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot skip partially acquired audit chunk {index} after authentication failure ({skip}); " +
+                        "restart the assessment once authentication is restored.",
+                        tokenFailure);
+                }
+            }
+        }
+
         ActionBlock<int>? workers = new ActionBlock<int>(
             async chunk =>
             {
@@ -70,9 +95,31 @@ internal sealed class ClassicPageAuditCollector(
                 await journal.ReadOrAcquireAsync(
                     "AuditChunk",
                     chunk.ToString(),
-                    async () => skip != null
-                        ? new ClassicPageAuditChunkSource(chunk, start, end, null, "skipped", skip)
-                        : await CollectChunkAsync(chunk, start, end, scope, journal, graph, provider, token),
+                    async () =>
+                    {
+                        if (skip != null)
+                        {
+                            string? existingQueryId = await TryReadCommittedQueryIdAsync(journal, chunk, token);
+                            if (existingQueryId != null ||
+                                await journal.ContainsAsync("AuditSubmit", chunk.ToString(), token) ||
+                                await journal.ContainsAsync("AuditPage", chunk + "|0", token))
+                            {
+                                if (tokenFailure != null || existingQueryId == null)
+                                {
+                                    throw new InvalidOperationException(
+                                        $"Cannot skip partially acquired audit chunk {chunk} ({skip}); " +
+                                        "restart the assessment once authentication is restored.",
+                                        tokenFailure);
+                                }
+
+                                return new ClassicPageAuditChunkSource(chunk, start, end, existingQueryId, "skipped", skip);
+                            }
+
+                            return new ClassicPageAuditChunkSource(chunk, start, end, null, "skipped", skip);
+                        }
+
+                        return await CollectChunkAsync(chunk, start, end, scope, journal, graph, provider, token);
+                    },
                     token,
                     x => x.Status == "succeeded"
                         ? AcquisitionStatus.Complete
@@ -100,6 +147,60 @@ internal sealed class ClassicPageAuditCollector(
         }
     }
 
+    private static async Task<string?> TryReadCommittedQueryIdAsync(
+        AcquisitionJournal journal,
+        int chunk,
+        CancellationToken token)
+    {
+        ClassicPageAuditPageSource? page0 = await journal.TryReadAsync<ClassicPageAuditPageSource>(
+            "AuditPage",
+            chunk + "|0",
+            token);
+        if (!string.IsNullOrEmpty(page0?.QueryId))
+            return page0.QueryId;
+
+        ClassicAuditHttpReceipt? submitted = await journal.TryReadAsync<ClassicAuditHttpReceipt>(
+            "AuditSubmit",
+            chunk.ToString(),
+            token);
+        if (submitted != null && submitted.Error == null && submitted.StatusCode is >= 200 and < 300)
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(submitted.Body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("id", out JsonElement idEl) &&
+                    TryGetJsonString(idEl, out string? idValue))
+                    return idValue;
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryGetJsonString(JsonElement element, out string? value)
+    {
+        if (element.ValueKind != JsonValueKind.String)
+        {
+            value = null;
+            return false;
+        }
+
+        try
+        {
+            value = element.GetString();
+            return value != null;
+        }
+        catch (InvalidOperationException)
+        {
+            value = null;
+            return false;
+        }
+    }
+
     /// <summary>
     /// Replays or acquires one audit query and its complete authority-checked pagination chain.
     /// </summary>
@@ -120,8 +221,8 @@ internal sealed class ClassicPageAuditCollector(
         ClassicPageAuditChunkSource Failed(string error) => new(chunk, start, end, queryId, "failed", error);
         Dictionary<string, object>? query = new Dictionary<string, object>
         {
-            ["filterStartDateTime"] = start.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"),
-            ["filterEndDateTime"] = end.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"),
+            ["filterStartDateTime"] = start.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture),
+            ["filterEndDateTime"] = end.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture),
             ["recordTypeFilters"] = new[] { "sharePoint" },
             ["operationFilters"] = new[] { "ClassicPageViewed", "ClassicPageCreated", "ClassicPageEdited" },
         };
@@ -140,7 +241,10 @@ internal sealed class ClassicPageAuditCollector(
         try
         {
             using JsonDocument? doc = JsonDocument.Parse(submitted.Body);
-            queryId = doc.RootElement.GetProperty("id").GetString();
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("id", out JsonElement idEl) ||
+                !TryGetJsonString(idEl, out queryId))
+                return Failed("ParseError: submit response contained no valid string query ID");
             if (string.IsNullOrEmpty(queryId)) return Failed("SubmitError: response contained no query ID");
         }
         catch (JsonException error)
@@ -164,9 +268,13 @@ internal sealed class ClassicPageAuditCollector(
             try
             {
                 using JsonDocument? doc = JsonDocument.Parse(receipt.Body);
-                status = doc.RootElement.GetProperty("status").GetString() ?? "";
+                if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                    !doc.RootElement.TryGetProperty("status", out JsonElement statusEl) ||
+                    !TryGetJsonString(statusEl, out string? statusValue))
+                    return Failed("ParseError: poll response contained no valid string status");
+                status = statusValue ?? "";
             }
-            catch (Exception error) when (error is JsonException or KeyNotFoundException)
+            catch (JsonException error)
             {
                 return Failed("ParseError: " + error.Message);
             }
@@ -180,7 +288,7 @@ internal sealed class ClassicPageAuditCollector(
 
         string? next = endpoint + "/" + Uri.EscapeDataString(queryId) + "/records?$top=5000";
         int pageIndex = 0;
-        HashSet<string>? seen = new HashSet<string>(StringComparer.Ordinal);
+        using BoundedSeenContinuationSet seen = new();
         while (next != null)
         {
             if (!seen.Add(next)) return Failed("RecordsError: repeated continuation");
@@ -200,8 +308,10 @@ internal sealed class ClassicPageAuditCollector(
                     try
                     {
                         using JsonDocument? parsed = JsonDocument.Parse(receipt.Body);
-                        continuation = parsed.RootElement.TryGetProperty("@odata.nextLink", out JsonElement link)
-                            ? link.GetString()
+                        continuation = parsed.RootElement.ValueKind == JsonValueKind.Object &&
+                                       parsed.RootElement.TryGetProperty("@odata.nextLink", out JsonElement link) &&
+                                       TryGetJsonString(link, out string? linkValue)
+                            ? linkValue
                             : null;
                     }
                     catch (JsonException)
@@ -224,12 +334,23 @@ internal sealed class ClassicPageAuditCollector(
             try
             {
                 using JsonDocument? doc = JsonDocument.Parse(response.Body);
-                if (!doc.RootElement.TryGetProperty("value", out JsonElement records) ||
+                if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                    !doc.RootElement.TryGetProperty("value", out JsonElement records) ||
                     records.ValueKind != JsonValueKind.Array)
                     return Failed("ParseError: records response has no value array");
-                next = doc.RootElement.TryGetProperty("@odata.nextLink", out JsonElement continuation)
-                    ? continuation.GetString()
-                    : null;
+                if (doc.RootElement.TryGetProperty("@odata.nextLink", out JsonElement continuation))
+                {
+                    if (continuation.ValueKind == JsonValueKind.Null)
+                        next = null;
+                    else if (TryGetJsonString(continuation, out string? nextLink))
+                        next = nextLink;
+                    else
+                        return Failed("ParseError: records response @odata.nextLink is not a valid string");
+                }
+                else
+                {
+                    next = null;
+                }
             }
             catch (JsonException error)
             {
@@ -290,6 +411,90 @@ internal sealed class ClassicPageAuditCollector(
         catch (Exception error)
         {
             return new(0, "", DateTime.UtcNow, error.GetType().Name + ": " + error.Message);
+        }
+    }
+
+    /// <summary>
+    /// Exact full-URL continuation-cycle detector that keeps small chunks in memory and spills automatically to an
+    /// OS-auto-deleted disk-backed SQLite index once a chunk exceeds 256 pages so large Purview chunks stay O(1) RAM.
+    /// </summary>
+    private sealed class BoundedSeenContinuationSet : IDisposable
+    {
+        private const int InMemoryLimit = 256;
+        private HashSet<string>? memory = new(StringComparer.Ordinal);
+        private SqliteConnection? connection;
+        private SqliteCommand? insertCmd;
+        private SqliteParameter? urlParam;
+
+        internal bool Add(string url)
+        {
+            if (memory != null)
+            {
+                if (!memory.Add(url))
+                    return false;
+                if (memory.Count > InMemoryLimit)
+                    SpillToDisk();
+                return true;
+            }
+
+            urlParam!.Value = url;
+            return insertCmd!.ExecuteNonQuery() > 0;
+        }
+
+        private void SpillToDisk()
+        {
+            SqliteConnection conn = new("Data Source=;Pooling=False;");
+            try
+            {
+                conn.Open();
+                using (SqliteCommand setup = conn.CreateCommand())
+                {
+                    setup.CommandText =
+                        """
+                        PRAGMA journal_mode = OFF;
+                        PRAGMA synchronous = OFF;
+                        PRAGMA temp_store = FILE;
+                        PRAGMA cache_size = -2000;
+                        CREATE TABLE _seen_urls (Url TEXT PRIMARY KEY) WITHOUT ROWID;
+                        """;
+                    setup.ExecuteNonQuery();
+                }
+
+                SqliteCommand cmd = conn.CreateCommand();
+                cmd.CommandText = "INSERT OR IGNORE INTO _seen_urls (Url) VALUES ($u);";
+                SqliteParameter p = cmd.Parameters.Add("$u", SqliteType.Text);
+                using (SqliteTransaction tx = conn.BeginTransaction())
+                {
+                    cmd.Transaction = tx;
+                    foreach (string existing in memory!)
+                    {
+                        p.Value = existing;
+                        cmd.ExecuteNonQuery();
+                    }
+
+                    tx.Commit();
+                    cmd.Transaction = null;
+                }
+
+                connection = conn;
+                insertCmd = cmd;
+                urlParam = p;
+                memory = null;
+            }
+            catch
+            {
+                conn.Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            insertCmd?.Dispose();
+            connection?.Dispose();
+            insertCmd = null;
+            connection = null;
+            memory = null;
         }
     }
 }

@@ -14,20 +14,29 @@ namespace PnP.Scanning.Core.ClassicPages.Compatibility;
 internal static class ClassicComponentStorage
 {
     /// <summary>
-    /// Atomically removes incomplete retained component writes for one Web before retry.
+    /// Atomically removes incomplete retained component writes for one Web before retry, serialized on the shared
+    /// assessment-path SQLite writer gate so mixed-mode Classic workers never collide with pipeline commits.
     /// </summary>
-    internal static async Task ResetAsync(Guid assessment, WebFacts web, CancellationToken token)
+    internal static Task ResetAsync(Guid assessment, WebFacts web, CancellationToken token)
     {
-        using ScanContext? db = new ScanContext(assessment);
-        await using Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? transaction =
-            await db.Database.BeginTransactionAsync(token);
-        await DeleteAsync<ClassicList>(db, assessment, web.SiteUrl, web.WebUrl, token);
-        await DeleteAsync<ClassicInfoPath>(db, assessment, web.SiteUrl, web.WebUrl, token);
-        await DeleteAsync<Workflow>(db, assessment, web.SiteUrl, web.WebUrl, token);
-        await DeleteAsync<ClassicExtensibility>(db, assessment, web.SiteUrl, web.WebUrl, token);
-        await DeleteAsync<ClassicUserCustomAction>(db, assessment, web.SiteUrl, web.WebUrl, token);
-        await DeleteAsync<ClassicWebSummary>(db, assessment, web.SiteUrl, web.WebUrl, token);
-        await transaction.CommitAsync(token);
+        string dbPath = Path.Join(StorageManager.GetScanDataFolder(assessment), StorageManager.DbName);
+        return SqliteDatabaseCoordinator.ExecuteWriteAsync(
+            dbPath,
+            async () =>
+            {
+                using ScanContext db = StorageManager.OpenExistingScanContext(assessment);
+                await using Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction transaction =
+                    await db.Database.BeginTransactionAsync(token);
+                await DeleteAsync<ClassicList>(db, assessment, web.SiteUrl, web.WebUrl, token);
+                await DeleteAsync<ClassicInfoPath>(db, assessment, web.SiteUrl, web.WebUrl, token);
+                await DeleteAsync<Workflow>(db, assessment, web.SiteUrl, web.WebUrl, token);
+                await DeleteAsync<ClassicExtensibility>(db, assessment, web.SiteUrl, web.WebUrl, token);
+                await DeleteAsync<ClassicUserCustomAction>(db, assessment, web.SiteUrl, web.WebUrl, token);
+                await DeleteAsync<ClassicWebSummary>(db, assessment, web.SiteUrl, web.WebUrl, token);
+                await transaction.CommitAsync(token);
+                await SqliteDatabaseCoordinator.TryCheckpointWalBestEffortAsync(db, dbPath, force: false);
+            },
+            token);
     }
 
     /// <summary>
@@ -45,7 +54,7 @@ internal static class ClassicComponentStorage
         WebFacts web,
         CancellationToken token)
     {
-        using ScanContext? db = new ScanContext(assessment);
+        using ScanContext db = StorageManager.OpenExistingScanContext(assessment, readOnly: true);
         Dictionary<string, JsonElement[]>? rows = new Dictionary<string, JsonElement[]>();
 
         async Task Read<T>() where T : BaseScanResult
