@@ -409,6 +409,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                     depQuery.Should()
                         .Contain("Table.IsEmpty")
                         .And.Contain("Uri.EscapeDataString")
+                        .And.Contain("Text.StartsWith(site, \"http://\", Comparer.OrdinalIgnoreCase)")
                         .And.Contain("dt = \"Web\" and webPath <> \"\"")
                         .And.Contain("reserved = List.Buffer(List.Distinct(pass3Key[_Cand4Key]))")
                         .And.Contain("Record.HasFields(reservedSet,")
