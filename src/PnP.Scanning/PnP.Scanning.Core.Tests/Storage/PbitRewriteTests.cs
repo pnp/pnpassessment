@@ -374,7 +374,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                         }
                     }
                 }
-                else if (file == DependencyTables.DependenciesFile)
+                else if (file == DependencyTables.DependenciesFile || file == DependencyTables.PagesFile)
                 {
                     csvLines.Should().HaveCount(2);
                     foreach (var aux in csvLines)
@@ -384,6 +384,13 @@ namespace PnP.Scanning.Core.Tests.Storage
                             .And.Contain("Delimiter=\",\"")
                             .And.Contain("Encoding=65001");
                         aux.Should().MatchRegex(@"QuoteStyle\s*=\s*QuoteStyle\.Csv");
+                        if (aux.Contains(DependencyTables.DependenciesFile + "\"", StringComparison.Ordinal))
+                        {
+                            var depColumnCount = typeof(DependencyRow)
+                                .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                                .Length;
+                            aux.Should().Contain($"Columns={depColumnCount},");
+                        }
                     }
                 }
                 else
@@ -409,7 +416,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                     : file == DependencyTables.PageDependenciesFile
                         ? columns.Concat(new[] { "AppliesThroughOrder", "TreeOrder", "TreeNode", "TreeParentKey", "TreeParentName", "TreePath" })
                         : file == DependencyTables.PagesFile
-                            ? columns.Concat(new[] { "PageDisplay", "PageReadStatusDisplay" })
+                            ? columns.Concat(new[] { "PageDisplay", "PageReadStatusDisplay", "PageWebUrl" })
                             : columns;
                 table.GetProperty("columns").EnumerateArray()
                     .Select(column => column.GetProperty("sourceColumn").GetString())
@@ -614,13 +621,13 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .GroupBy(type => type)
                 .ToDictionary(group => group.Key, group => group.Count())
                 .Should()
-                .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 5, ["slicer"] = 5, ["tableEx"] = 1 });
+                .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 5, ["slicer"] = 5, ["tableEx"] = 2 });
 
             var text1 = VisualsOfType(visuals1, "textbox").Single().GetRawText();
             text1.Should()
                 .Contain(PageDependenciesTab)
                 .And.Contain("SharePoint composition tree for one listed page")
-                .And.Contain("Excludes Container background & SharePoint platform by default");
+                .And.Contain("Hides Container background & 1P platform by default");
 
             VisualsOfType(visuals1, "card").SelectMany(card => Projections(card, "Values"))
                 .Should()
@@ -689,7 +696,15 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .Should()
                 .Equal("'Container background'");
 
-            var treeTable = VisualsOfType(visuals1, "tableEx").Single();
+            var tab1Tables = VisualsOfType(visuals1, "tableEx").ToArray();
+            tab1Tables.Should().HaveCount(2);
+
+            var openPageTable = tab1Tables.Single(table => Projections(table, "Values").SequenceEqual(new[] { "classicdependencypages.PageWebUrl" }));
+            Literal(openPageTable.GetProperty("objects").GetProperty("values")[0].GetProperty("properties").GetProperty("urlIcon"))
+                .Should()
+                .Be("true");
+
+            var treeTable = tab1Tables.Single(table => !Projections(table, "Values").SequenceEqual(new[] { "classicdependencypages.PageWebUrl" }));
             Title(treeTable).Should().Be("'Page composition'");
             Projections(treeTable, "Values")
                 .Should()
@@ -701,7 +716,11 @@ namespace PnP.Scanning.Core.Tests.Storage
                     "classicdependencies.FileCustomizationDisplay",
                     "classicdependencies.ReadStatusDisplay",
                     "classicpagedependencies.Used by",
+                    "classicdependencies.DependencyUrl",
                     "classicdependencies.DependencyKey");
+            Literal(treeTable.GetProperty("objects").GetProperty("values")[0].GetProperty("properties").GetProperty("urlIcon"))
+                .Should()
+                .Be("true");
             var treeOrder = treeTable.GetProperty("prototypeQuery").GetProperty("OrderBy")[0];
             treeOrder.GetProperty("Direction").GetInt32().Should().Be(1);
             treeOrder.GetProperty("Expression").GetProperty("Column").GetProperty("Property").GetString()
@@ -854,9 +873,18 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .GetProperty("expression")
                         .GetString();
 
-                    rowTables.Should().Contain(table =>
-                        expression.StartsWith("IF ( COUNTROWS ( " + table + " ) > 0, ", StringComparison.Ordinal) &&
-                        expression.EndsWith(" )", StringComparison.Ordinal));
+                    if (rowTables.Length == 0)
+                    {
+                        var ownerTable = SourceEntity(query, field);
+                        expression.Should().StartWith("IF ( COUNTROWS ( " + ownerTable + " ) > 0, ")
+                            .And.EndWith(" )");
+                    }
+                    else
+                    {
+                        rowTables.Should().Contain(table =>
+                            expression.StartsWith("IF ( COUNTROWS ( " + table + " ) > 0, ", StringComparison.Ordinal) &&
+                            expression.EndsWith(" )", StringComparison.Ordinal));
+                    }
                     measures.Add(name);
                 }
             }

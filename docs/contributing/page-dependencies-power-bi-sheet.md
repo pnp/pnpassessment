@@ -130,6 +130,7 @@ Top right | Card | Dependencies shown | `[Dependencies]`
 Top right | Card | Shared (2+ pages) | `[Shared dependencies]`
 Top right | Card | Incomplete reads | `[Incomplete reads]` (`Missing`, `Denied`, `Failed`, `TooLarge`; excludes `NotRequested`)
 Top | Slicer, searchable drop-down (single select) | Page URL | `classicdependencypages[PageDisplay]`, `singleSelect: true`, `strictSingleSelect: true`
+Top | Table (single-cell icon link) | Open | `classicdependencypages[PageWebUrl]` (`dataCategory: WebUrl`, `urlIcon: true`) — O(1) lookup of `[PageKey]` into `classicdependencies[Url]`; single-click jump to open the currently selected scanned page in the browser
 Top | Slicer, drop-down | Dependency group | `classicdependencygroups[DependencyGroup]`, ordered by `SortOrder`
 Top | Slicer, drop-down | Dependency location | `classicdependencies[DependencyLocation]`, ordered by `DependencyLocationOrder`; excludes `SharePoint platform` by default
 Top | Slicer, drop-down | Snapshot scope | `classicdependencies[SnapshotScope]`, ordered by `SnapshotScopeOrder`; excludes `Container background` (`Feature`, plus uncustomized OOB `Content type` and `List view` rows) by default — check `Container background` to inspect the full container snapshot
