@@ -45,6 +45,9 @@ internal sealed record SourceFacts
 
     /// <summary>A part inside the item: a web part zone, web part or control.</summary>
     public string? Part { get; init; }
+
+    /// <summary>An optional direct server-relative or absolute URL reported by the source (such as a list view's ServerRelativeUrl).</summary>
+    public string? Url { get; init; }
 }
 
 /// <summary>

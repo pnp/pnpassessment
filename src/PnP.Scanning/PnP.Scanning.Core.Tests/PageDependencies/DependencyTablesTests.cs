@@ -42,7 +42,7 @@ public sealed class DependencyTablesTests
             [
                 "ScanId", "DependencyKey", "DependencyGroup", "DependencyType", "TypeDetail", "Origin", "ContainerKey",
                 "Name", "DisplayName", "ReadState", "CustomizedPageStatus", "Length", "SourceSha256", "SiteUrl", "WebUrl",
-                "Location", "Item", "Part"
+                "Location", "Item", "Part", "Url"
             ],
             [DependencyTables.ReferencesFile] =
             [
@@ -167,6 +167,27 @@ public sealed class DependencyTablesTests
                 new[] { row["SiteUrl"], row["WebUrl"], row["Location"], row["Item"], row["Part"] },
                 level => Assert.False(string.IsNullOrWhiteSpace(level), row["DependencyKey"]));
             Assert.True(row["ContainerKey"].Length == 0 || keys.Contains(row["ContainerKey"]), row["ContainerKey"]);
+            DependencyRow parsed = new(
+                Guid.Parse(row["ScanId"]),
+                row["DependencyKey"],
+                row["DependencyGroup"],
+                row["DependencyType"],
+                row["TypeDetail"],
+                Enum.Parse<Origin>(row["Origin"]),
+                row["ContainerKey"],
+                row["Name"],
+                row["DisplayName"],
+                Enum.Parse<ReadState>(row["ReadState"]),
+                string.IsNullOrEmpty(row["CustomizedPageStatus"]) ? null : row["CustomizedPageStatus"],
+                string.IsNullOrEmpty(row["Length"]) ? null : long.Parse(row["Length"], CultureInfo.InvariantCulture),
+                string.IsNullOrEmpty(row["SourceSha256"]) ? null : row["SourceSha256"],
+                row["SiteUrl"],
+                row["WebUrl"],
+                row["Location"],
+                row["Item"],
+                row["Part"],
+                row["Url"]);
+            Assert.Equal(Dependency.ResolveUrlForRow(parsed), row["Url"]);
         });
         Assert.Equal(
             DependencyGroups.All.Order(StringComparer.Ordinal),

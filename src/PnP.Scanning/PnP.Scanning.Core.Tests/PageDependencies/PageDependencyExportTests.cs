@@ -804,6 +804,77 @@ public sealed class PageDependencyExportTests(ScanContextFixture fixture) : ICla
     }
 
     /// <summary>
+    /// Legacy v1 databases whose stored classicdependencies JSON has only 18 columns (no Url property) deserialize
+    /// cleanly and backfill exact C#-computed URLs in both single-assessment and compounded CSV exports.
+    /// </summary>
+    [Fact]
+    public async Task Legacy_v1_dependency_rows_without_url_are_backfilled_during_single_and_compounded_export()
+    {
+        using StoreCase data = new("page-export-legacy-url-backfill");
+        (Guid assessmentId, PhaseReply ticket) = await PageDependencyAnalysisTests.StartAsync(data, Site(), Home, NewsHome);
+        Guid analysisRunId = Guid.Parse(ticket.AnalysisRunId);
+
+        Dictionary<string, string> expectedUrls = new(StringComparer.Ordinal);
+        using (ScanContext db = data.Store.CreateContext(assessmentId))
+        {
+            List<AnalysisReportRowEntry> depRows = await db.AnalysisReportRows
+                .Where(r => r.AnalysisRunId == analysisRunId && r.Kind == DependencyReportRows.TableOf(DependencyTables.DependenciesFile))
+                .ToListAsync();
+            Assert.NotEmpty(depRows);
+            foreach (AnalysisReportRowEntry entry in depRows)
+            {
+                DependencyRow orig = new VersionedJson(entry.PayloadJson).DeserializeValue<DependencyRow>()!;
+                expectedUrls[orig.DependencyKey] = Dependency.ResolveUrlForRow(orig);
+                var legacy18Col = new
+                {
+                    orig.ScanId,
+                    orig.DependencyKey,
+                    orig.DependencyGroup,
+                    orig.DependencyType,
+                    orig.TypeDetail,
+                    orig.Origin,
+                    orig.ContainerKey,
+                    orig.Name,
+                    orig.DisplayName,
+                    orig.ReadState,
+                    orig.CustomizedPageStatus,
+                    orig.Length,
+                    orig.SourceSha256,
+                    orig.SiteUrl,
+                    orig.WebUrl,
+                    orig.Location,
+                    orig.Item,
+                    orig.Part
+                };
+                entry.PayloadJson = VersionedJson.From(legacy18Col).Json;
+            }
+
+            await db.SaveChangesAsync();
+            await PipelineStore.ResealReportsDigestForTestAsync(db, analysisRunId, default);
+        }
+
+        string singleDir = await ExportAsync(data, assessmentId, "legacy-single");
+        string compoundedDir = Path.Combine(data.DirectoryPath, "legacy-compounded");
+        await ReportManager.ExportPageAnalysisReportAsync(null, data.Store, compoundedDir, ",", default);
+
+        foreach (string dir in new[] { singleDir, compoundedDir })
+        {
+            List<string> keys = Values(dir, DependencyTables.DependenciesFile, "DependencyKey");
+            List<string> urls = Values(dir, DependencyTables.DependenciesFile, "Url");
+            Assert.Equal(expectedUrls.Count, keys.Count);
+            int nonEmptyCount = 0;
+            for (int i = 0; i < keys.Count; i++)
+            {
+                Assert.Equal(expectedUrls[keys[i]], urls[i]);
+                if (urls[i].Length > 0)
+                    nonEmptyCount++;
+            }
+
+            Assert.True(nonEmptyCount > 0);
+        }
+    }
+
+    /// <summary>
     /// Corrupting a captured page SourceObservation must propagate SnapshotIntegrityException during scope validation
     /// rather than silently falling back to synthetic/web settings.
     /// </summary>

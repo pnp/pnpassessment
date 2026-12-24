@@ -365,6 +365,13 @@ namespace PnP.Scanning.Core.Tests.Storage
                             .And.Contain("Delimiter=\",\"")
                             .And.Contain("Encoding=65001");
                         aux.Should().MatchRegex(@"QuoteStyle\s*=\s*QuoteStyle\.Csv");
+                        if (aux.Contains(DependencyTables.DependenciesFile + "\"", StringComparison.Ordinal))
+                        {
+                            var depColumnCount = typeof(DependencyRow)
+                                .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                                .Length;
+                            aux.Should().Contain($"Columns={depColumnCount},");
+                        }
                     }
                 }
                 else
@@ -397,6 +404,8 @@ namespace PnP.Scanning.Core.Tests.Storage
                 if (file == DependencyTables.DependenciesFile)
                 {
                     var depCols = table.GetProperty("columns").EnumerateArray().ToArray();
+                    depCols.Single(column => column.GetProperty("name").GetString() == "Url")
+                        .GetProperty("isHidden").GetBoolean().Should().BeTrue();
                     depCols.Single(column => column.GetProperty("name").GetString() == "TreeItem")
                         .GetProperty("isHidden").GetBoolean().Should().BeTrue();
                     depCols.Single(column => column.GetProperty("name").GetString() == "DependencyLocationOrder")
@@ -408,7 +417,9 @@ namespace PnP.Scanning.Core.Tests.Storage
                     var depQuery = string.Join("\n", GetQueryLines(table));
                     depQuery.Should()
                         .Contain("Table.IsEmpty")
-                        .And.Contain("Uri.EscapeDataString")
+                        .And.Contain("{\"Url\", type text}")
+                        .And.Contain("if [Url] <> null and Text.Trim([Url]) <> \"\" then Text.Trim([Url]) else Character.FromNumber(8211)")
+                        .And.NotContain("Uri.EscapeDataString")
                         .And.Contain("Text.StartsWith(site, \"http://\", Comparer.OrdinalIgnoreCase)")
                         .And.Contain("dt = \"Web\" and webPath <> \"\"")
                         .And.Contain("reserved = List.Buffer(List.Distinct(pass3Key[_Cand4Key]))")

@@ -129,7 +129,8 @@ internal sealed class DependencyWalk
         {
             Where = new WhereItLives(scope?.SiteUrl ?? "", scope?.WebUrl ?? "", "", page.Path, ""),
             ContainerKey = scope?.LibraryKey,
-            Listed = true
+            Listed = true,
+            ListedUrl = page.Url
         };
     }
 
@@ -530,11 +531,28 @@ internal sealed class DependencyWalk
         }
 
         Entry web = await ReachAsync(WebOf(scope), cancellationToken);
-        string underWeb = scope.WebPath.TrimEnd('/') + "/" + value.TrimStart('/');
+        bool isServerRelative = value.StartsWith('/');
+        string decoded = value.Contains('%') ? Uri.UnescapeDataString(value) : value;
+        string decodedTarget = isServerRelative
+            ? decoded.TrimEnd('/')
+            : (scope.WebPath.TrimEnd('/') + "/" + decoded).TrimEnd('/');
+        string rawTarget = isServerRelative
+            ? value.TrimEnd('/')
+            : (scope.WebPath.TrimEnd('/') + "/" + value).TrimEnd('/');
+
+        // 1. Exact literal title match (never percent-decoded).
         ListEntry? match = web.Content.Lists.FirstOrDefault(list =>
-            string.Equals(list.Title, value, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(list.Url.TrimEnd('/'), value.TrimEnd('/'), StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(list.Url.TrimEnd('/'), underWeb.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
+            string.Equals(list.Title, value, StringComparison.OrdinalIgnoreCase));
+        // 2. Single-decoded URL match so "%20" resolves to " " and "%2520" resolves to literal "%20".
+        match ??= web.Content.Lists.FirstOrDefault(list =>
+            string.Equals(list.Url.TrimEnd('/'), decodedTarget, StringComparison.OrdinalIgnoreCase));
+        // 3. Raw URL fallback when markup wrote an unencoded literal '%' (only if no decoded library matched).
+        if (match is null && !string.Equals(rawTarget, decodedTarget, StringComparison.Ordinal))
+        {
+            match = web.Content.Lists.FirstOrDefault(list =>
+                string.Equals(list.Url.TrimEnd('/'), rawTarget, StringComparison.OrdinalIgnoreCase));
+        }
+
         if (match is not null)
         {
             return new Target(
@@ -899,9 +917,8 @@ internal sealed class DependencyWalk
         ReadState state = entry.PendingRead && entry.Content.State == ReadState.Complete
             ? ReadState.NotRequested
             : entry.Content.State;
-        return new Dependency(
+        return Dependency.Create(
             entry.Key,
-            DependencyTypeTable.Get(entry.Type).Group,
             entry.Type,
             facts.TypeDetail ?? Detail(entry.Type, name, entry.TypeDetail),
             entry.Origin,
@@ -912,7 +929,9 @@ internal sealed class DependencyWalk
             facts.CustomizedPageStatus,
             facts.Length,
             facts.Sha256,
-            WhereOf(entry, shown).Filled());
+            WhereOf(entry, shown).Filled(),
+            viewUrl: facts.Url,
+            listedUrl: entry.ListedUrl);
     }
 
     // The type detail the walk can tell by itself: the file type by its extension, the class name of a handler.
@@ -1008,6 +1027,8 @@ internal sealed class DependencyWalk
         public string? TypeDetail { get; init; }
 
         public bool Listed { get; init; }
+
+        public string? ListedUrl { get; init; }
 
         public bool Upgradable { get; init; }
 

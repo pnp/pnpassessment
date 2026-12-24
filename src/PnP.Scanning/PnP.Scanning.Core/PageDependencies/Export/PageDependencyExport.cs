@@ -705,7 +705,8 @@ internal static class PageDependencyExport
                 Path.Join(folder, DependencyTables.PagesFile), config, token);
             int depCount = await StreamSqliteToCsvAsync<DependencyRow>(
                 merge, "SELECT PayloadJson FROM Deps ORDER BY DependencyKey ASC;",
-                Path.Join(folder, DependencyTables.DependenciesFile), config, token);
+                Path.Join(folder, DependencyTables.DependenciesFile), config, token,
+                transform: BackfillDependencyRowUrl);
             int refCount = await StreamSqliteToCsvAsync<DependencyReferenceRow>(
                 merge, "SELECT PayloadJson FROM Refs ORDER BY ReferenceKey ASC;",
                 Path.Join(folder, DependencyTables.ReferencesFile), config, token);
@@ -1188,12 +1189,22 @@ internal static class PageDependencyExport
         await cmd.ExecuteNonQueryAsync(token);
     }
 
+    private static DependencyRow BackfillDependencyRowUrl(DependencyRow dep)
+    {
+        if (!string.IsNullOrEmpty(dep.Url))
+            return dep;
+
+        string resolved = Dependency.ResolveUrlForRow(dep);
+        return resolved.Length > 0 ? dep with { Url = resolved } : dep;
+    }
+
     private static async Task<int> StreamSqliteToCsvAsync<T>(
         SqliteConnection connection,
         string query,
         string path,
         CsvConfiguration config,
-        CancellationToken token)
+        CancellationToken token,
+        Func<T, T>? transform = null)
         where T : class
     {
         string file = Path.GetFileName(path);
@@ -1208,6 +1219,8 @@ internal static class PageDependencyExport
         while (await reader.ReadAsync(token))
         {
             T row = Deserialize<T>(reader.GetString(0), file);
+            if (transform is not null)
+                row = transform(row);
             csv.WriteRecord(row);
             await csv.NextRecordAsync();
             count++;
@@ -1249,6 +1262,8 @@ internal static class PageDependencyExport
                                token))
             {
                 T row = Deserialize<T>(json, file);
+                if (row is DependencyRow dep)
+                    row = (T)(object)BackfillDependencyRowUrl(dep);
                 csv.WriteRecord(row);
                 await csv.NextRecordAsync();
             }

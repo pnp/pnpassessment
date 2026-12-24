@@ -84,7 +84,8 @@ internal static class DependencyReportRows
                 dependency.WhereItLives.WebUrl,
                 dependency.WhereItLives.Location,
                 dependency.WhereItLives.Item,
-                dependency.WhereItLives.Part);
+                dependency.WhereItLives.Part,
+                dependency.Url ?? "");
             yield return new AnalysisReportRow(depsTable, row.DependencyKey, i, VersionedJson.From(row));
         }
 

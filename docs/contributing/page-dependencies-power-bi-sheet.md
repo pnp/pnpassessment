@@ -16,7 +16,7 @@ Each query follows this pattern; only the file name, the number of columns and t
 
 ```text
 let
-    Source = Csv.Document(File.Contents("q:\github\pnpassessment\src\PnP.Scanning\Reports\Classic\classicdependencies.csv"),[Delimiter=",", Columns=18, Encoding=65001, QuoteStyle=QuoteStyle.Csv]),
+    Source = Csv.Document(File.Contents("q:\github\pnpassessment\src\PnP.Scanning\Reports\Classic\classicdependencies.csv"),[Delimiter=",", Columns=19, Encoding=65001, QuoteStyle=QuoteStyle.Csv]),
     #"Promoted Headers" = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),
     #"Replaced Value" = Table.ReplaceValue(#"Promoted Headers","",null,Replacer.ReplaceValue,{"Length"}),
     #"Changed Type" = Table.TransformColumnTypes(#"Replaced Value",{{"Length", Int64.Type}}, "en-US")
@@ -31,7 +31,7 @@ in
 - `classicdependencies` adds nine computed columns in its query:
   - `WhereItLives`: the levels `SiteUrl`, `WebUrl`, `Location`, `Item` and `Part` that apply, joined with ` > `.
   - `TypeDisplay`: combines `DependencyType` and distinct non-empty `TypeDetail` as `<DependencyType> (<TypeDetail>)` (for example `Web part (SiteFeedWebPart)` or `File (Script)`), falling back to `DependencyType`.
-  - `DependencyUrl` (`dataCategory: WebUrl`): clickable `http://` or `https://` URL with decoded path segments escaped via `Uri.EscapeDataString` for site, web, list, page, file, link, and page-hosted web part/zone/content items, or `–` for non-URL SharePoint objects.
+  - `DependencyUrl` (`dataCategory: WebUrl`): displays the C#-computed `Url` column from `classicdependencies.csv` (hidden `Url` source column) directly when non-empty, or `–` when the dependency has no navigable URL.
   - `LocationPathDisplay`: server-relative SharePoint path (or full URL for `External` items, and exact site-relative-resolved `webPath` for `Web` dependencies) so distinguishing paths appear without repeating the tenant hostname.
   - `DependencyLocation` (sorted by hidden `DependencyLocationOrder` `1..4`): friendly display labels for `Origin` (`On a listed page`, `SharePoint site`, `External host`, `SharePoint platform`).
   - `ReadStatusDisplay`: friendly display labels for `ReadState` (`NotRequested` → `Not requested`, `TooLarge` → `Size limit exceeded`; others unchanged).
@@ -43,7 +43,7 @@ in
 Table | Columns | Typed columns (empty to null first)
 ------|---------|------------------------------------
 `classicdependencypages` | 8 | `DependencyCount` whole number
-`classicdependencies` | 18 | `Length` whole number (empty to null)
+`classicdependencies` | 19 | `Length` whole number (empty to null); `Url` hidden text source column
 `classicdependencyreferences` | 10 | `Line` whole number (empty to null)
 `classicpagedependencies` | 5 | `Depth` whole number
 `classicdependencygroups` | 3 | `SortOrder` whole number

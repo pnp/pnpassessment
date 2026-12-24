@@ -34,7 +34,8 @@ internal sealed record DependencyRow(
     string WebUrl,
     string Location,
     string Item,
-    string Part);
+    string Part,
+    string Url = "");
 
 /// <summary>One row of classicdependencyreferences.csv: a reference as written.</summary>
 internal sealed record DependencyReferenceRow(
@@ -211,7 +212,8 @@ internal static class DependencyTables
                 dependency.WhereItLives.WebUrl,
                 dependency.WhereItLives.Location,
                 dependency.WhereItLives.Item,
-                dependency.WhereItLives.Part))
+                dependency.WhereItLives.Part,
+                dependency.Url ?? ""))
             .ToList();
         List<DependencyReferenceRow> references = graph.References.Select(reference => new DependencyReferenceRow(
                 scanId,

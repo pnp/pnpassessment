@@ -30,6 +30,7 @@ WebUrl | Where it lives, level 2: the relative URL of the web
 Location | Where it lives, level 3: the list or library, or a fixed entry
 Item | Where it lives, level 4: the file with its folder path, or the column, view, feature, custom action or setting
 Part | Where it lives, level 5: a part inside an item, such as a web part zone, web part or control
+Url | Canonical clickable HTTP(S) URL for the dependency (direct file, page, site, web, list, view, or SharePoint settings URL with RFC-3986 path escaping), or empty when the dependency has no navigable URL (such as SharePoint platform files, page handlers or assemblies)
 
 ## Types
 

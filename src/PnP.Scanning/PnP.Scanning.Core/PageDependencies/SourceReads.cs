@@ -100,11 +100,13 @@ internal sealed record SiteCollectionRead(
 /// <param name="Title">The view title.</param>
 /// <param name="Properties">Its properties by name, such as JSLink.</param>
 /// <param name="Hidden">Whether SharePoint marks the view hidden (for example, internal web-part backing views).</param>
+/// <param name="ServerRelativeUrl">The server-relative URL of the view page (.aspx), when SharePoint gives one.</param>
 internal sealed record ListViewRead(
     Guid Id,
     string Title,
     IReadOnlyDictionary<string, string> Properties,
-    bool Hidden = false);
+    bool Hidden = false,
+    string? ServerRelativeUrl = null);
 
 /// <summary>A content type of a list.</summary>
 /// <param name="Id">The content type id, such as 0x0101....</param>
@@ -276,12 +278,18 @@ internal static class DependencyContents
             if (view.Hidden || string.IsNullOrWhiteSpace(view.Title))
                 continue;
 
+            IReadOnlyDictionary<string, string> viewProperties = IgnoringCase(view.Properties);
+            string? viewUrl = !string.IsNullOrWhiteSpace(view.ServerRelativeUrl)
+                ? view.ServerRelativeUrl.Trim()
+                : viewProperties.TryGetValue("ServerRelativeUrl", out string? propUrl) && !string.IsNullOrWhiteSpace(propUrl)
+                    ? propUrl.Trim()
+                    : null;
             structure.Add(new FoundReference(FoundInValues.ListSchema, DependencyTypes.ListView, view.Id.ToString("D"))
             {
                 InHand = new DependencyContent
                 {
-                    Facts = new SourceFacts { DisplayName = view.Title },
-                    Properties = new PropertyBag(FoundInValues.ListSchema, "View", IgnoringCase(view.Properties))
+                    Facts = new SourceFacts { DisplayName = view.Title, Url = viewUrl },
+                    Properties = new PropertyBag(FoundInValues.ListSchema, "View", viewProperties)
                 }
             });
         }

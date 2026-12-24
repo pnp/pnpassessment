@@ -388,7 +388,8 @@ internal sealed class SharePointReader : ISharePointReads
                     ("JSLink", view.JSLink),
                     ("XslLink", SharePointAnswers.XslLinkOf(view.ListViewXml)),
                     ("ServerRelativeUrl", view.ServerRelativeUrl)),
-                view.Hidden)).ToList(),
+                view.Hidden,
+                string.IsNullOrWhiteSpace(view.ServerRelativeUrl) ? null : SharePointAnswers.PathOf(view.ServerRelativeUrl))).ToList(),
             CustomActions(list.UserCustomActions)));
     }
 
