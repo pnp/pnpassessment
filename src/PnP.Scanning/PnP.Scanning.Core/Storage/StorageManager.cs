@@ -180,7 +180,7 @@ namespace PnP.Scanning.Core.Storage
             }
         }
 
-        internal async Task EndScanAsync(Guid scanId)
+        internal async Task<ScanStatus> EndScanAsync(Guid scanId)
         {
             string dbPath = Path.Join(GetScanDataFolder(scanId), DbName);
             bool incompleteMarkerDetected = false;
@@ -196,7 +196,7 @@ namespace PnP.Scanning.Core.Storage
                             .AnyAsync(p => p.ScanId == scanId && p.Name == ClassicPostScanInProgressProperty);
                         bool hasFailedClassicPostScan =
                             string.Equals(scan.CLIMode, Mode.Classic.ToString(), StringComparison.OrdinalIgnoreCase) &&
-                            (scan.PostScanStatus == SiteWebStatus.Failed ||
+                            (scan.PostScanStatus is SiteWebStatus.Failed or SiteWebStatus.Running ||
                              await dbContext.SiteCollections.AsNoTracking().AnyAsync(
                                  s => s.ScanId == scanId &&
                                       (s.Status == SiteWebStatus.Queued || s.Status == SiteWebStatus.Running)) ||
@@ -253,15 +253,17 @@ namespace PnP.Scanning.Core.Storage
                 Log.Error(
                     "Refused to mark assessment {ScanId} Finished in EndScanAsync because Classic post-scan summary rebuild is incomplete or failed; persisted Terminated so it remains restartable without stalling subsequent assessments",
                     scanId);
+                return ScanStatus.Terminated;
             }
+
+            return ScanStatus.Finished;
         }
 
-        internal async Task SetScanStatusAsync(Guid scanId, ScanStatus scanStatus)
+        internal async Task<ScanStatus> SetScanStatusAsync(Guid scanId, ScanStatus scanStatus)
         {
             string dbPath = Path.Join(GetScanDataFolder(scanId), DbName);
-            if (scanStatus is ScanStatus.Queued or ScanStatus.Running or ScanStatus.Pausing)
-                SqliteDatabaseCoordinator.MarkLegacyDatabaseActive(dbPath);
             bool incompleteMarkerDetected = false;
+            ScanStatus persistedStatus = scanStatus;
             await SqliteDatabaseCoordinator.ExecuteWriteAsync(
                 dbPath,
                 async () =>
@@ -270,9 +272,22 @@ namespace PnP.Scanning.Core.Storage
                     var scan = await dbContext.Scans.FirstOrDefaultAsync(p => p.ScanId == scanId);
                     if (scan != null)
                     {
+                        if (scanStatus == ScanStatus.Running &&
+                            scan.Status is ScanStatus.Pausing or ScanStatus.Paused or ScanStatus.Terminated or ScanStatus.Finished)
+                        {
+                            persistedStatus = scan.Status;
+                            return;
+                        }
+
+                        if (scanStatus == ScanStatus.Terminated && scan.Status == ScanStatus.Finished)
+                        {
+                            persistedStatus = scan.Status;
+                            return;
+                        }
+
                         bool hasFailedClassicPostScan =
                             string.Equals(scan.CLIMode, Mode.Classic.ToString(), StringComparison.OrdinalIgnoreCase) &&
-                            (scan.PostScanStatus == SiteWebStatus.Failed ||
+                            (scan.PostScanStatus is SiteWebStatus.Failed or SiteWebStatus.Running ||
                              (scanStatus == ScanStatus.Finished &&
                               (await dbContext.SiteCollections.AsNoTracking().AnyAsync(
                                    s => s.ScanId == scanId &&
@@ -286,6 +301,7 @@ namespace PnP.Scanning.Core.Storage
                                 .AnyAsync(p => p.ScanId == scanId && p.Name == ClassicPostScanInProgressProperty)))
                         {
                             incompleteMarkerDetected = true;
+                            persistedStatus = ScanStatus.Terminated;
                             if (scan.Status != ScanStatus.Terminated)
                             {
                                 await AddHistoryRecordAsync(
@@ -302,6 +318,9 @@ namespace PnP.Scanning.Core.Storage
                             await SqliteDatabaseCoordinator.TryCheckpointWalBestEffortAsync(dbContext, dbPath, force: true);
                             return;
                         }
+
+                        if (scanStatus is ScanStatus.Queued or ScanStatus.Running or ScanStatus.Pausing)
+                            SqliteDatabaseCoordinator.MarkLegacyDatabaseActive(dbPath);
 
                         Log.Information(
                             "Setting Scan table to status {Status} for assessment {ScanId}",
@@ -326,6 +345,7 @@ namespace PnP.Scanning.Core.Storage
                         }
 
                         await dbContext.SaveChangesAsync();
+                        persistedStatus = scan.Status;
                         Log.Information("Database updates pushed in SetScanStatusAsync for assessment {ScanId}", scanId);
 
                         // Best-effort WAL checkpoint so maintenance faults after durable status commit never kill
@@ -338,7 +358,7 @@ namespace PnP.Scanning.Core.Storage
                         throw new Exception($"No assessment row for assessment {scanId} found to update");
                     }
                 });
-            if (incompleteMarkerDetected || scanStatus is ScanStatus.Finished or ScanStatus.Paused or ScanStatus.Terminated)
+            if (persistedStatus is ScanStatus.Finished or ScanStatus.Paused or ScanStatus.Terminated)
                 SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(dbPath);
             if (incompleteMarkerDetected)
             {
@@ -346,6 +366,8 @@ namespace PnP.Scanning.Core.Storage
                     "Refused to set assessment {ScanId} status to Finished because Classic post-scan summary rebuild is incomplete or failed; persisted Terminated so it remains restartable without stalling subsequent assessments",
                     scanId);
             }
+
+            return persistedStatus;
         }
 
         internal async Task SetPreScanStatusAsync(Guid scanId, SiteWebStatus preScanStatus)
@@ -444,101 +466,140 @@ namespace PnP.Scanning.Core.Storage
             }
         }
 
-        internal async Task StartSiteCollectionScanAsync(Guid scanId, string siteCollectionUrl)
+        internal async Task<bool> StartSiteCollectionScanAsync(Guid scanId, string siteCollectionUrl)
         {
-            using (var dbContext = new ScanContext(scanId))
-            {
-                var siteToUpdate =
-                    await dbContext.SiteCollections.FirstOrDefaultAsync(p =>
-                        p.ScanId == scanId && p.SiteUrl == siteCollectionUrl);
-                if (siteToUpdate != null)
+            string dbPath = Path.Join(GetScanDataFolder(scanId), DbName);
+            return await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                dbPath,
+                async () =>
                 {
-                    Log.Information(
-                        "Setting SiteCollection table to status Running for assessment {ScanId}, site collection {SiteCollectionUrl}",
-                        scanId,
-                        siteCollectionUrl);
-                    siteToUpdate.Status = SiteWebStatus.Running;
-                    siteToUpdate.StartDate = DateTime.Now;
+                    using var dbContext = OpenExistingScanContext(scanId);
+                    var scan = await dbContext.Scans.AsNoTracking().FirstOrDefaultAsync(p => p.ScanId == scanId);
+                    if (scan == null || scan.Status is not (ScanStatus.Queued or ScanStatus.Running))
+                    {
+                        Log.Information(
+                            "Skipped starting site collection {SiteCollectionUrl} for assessment {ScanId} because persisted status is {Status}",
+                            siteCollectionUrl,
+                            scanId,
+                            scan?.Status.ToString() ?? "Missing");
+                        return false;
+                    }
 
-                    await dbContext.SaveChangesAsync();
-                    Log.Information(
-                        "Database updates pushed in StartSiteCollectionScanAsync for assessment {ScanId}",
-                        scanId);
-                }
-                else
-                {
-                    Log.Error("No site collection row for {SiteCollectionUrl} found to update", siteCollectionUrl);
-                    throw new Exception($"No site collection row for {siteCollectionUrl} found to update");
-                }
-            }
+                    var siteToUpdate =
+                        await dbContext.SiteCollections.FirstOrDefaultAsync(p =>
+                            p.ScanId == scanId && p.SiteUrl == siteCollectionUrl);
+                    if (siteToUpdate != null)
+                    {
+                        Log.Information(
+                            "Setting SiteCollection table to status Running for assessment {ScanId}, site collection {SiteCollectionUrl}",
+                            scanId,
+                            siteCollectionUrl);
+                        siteToUpdate.Status = SiteWebStatus.Running;
+                        siteToUpdate.StartDate = DateTime.Now;
+
+                        await dbContext.SaveChangesAsync();
+                        Log.Information(
+                            "Database updates pushed in StartSiteCollectionScanAsync for assessment {ScanId}",
+                            scanId);
+                        return true;
+                    }
+                    else
+                    {
+                        Log.Error("No site collection row for {SiteCollectionUrl} found to update", siteCollectionUrl);
+                        throw new Exception($"No site collection row for {siteCollectionUrl} found to update");
+                    }
+                });
         }
 
-        internal async Task StoreWebsToScanAsync(
+        internal async Task<bool> StoreWebsToScanAsync(
             Guid scanId,
             string siteCollectionUrl,
             List<EnumeratedWeb> webs,
             bool isRestart)
         {
-            using (var dbContext = new ScanContext(scanId))
-            {
-                // Not using BulkInsert here as it resulted in a dead lock, the amount of webs typically will
-                // be one or just a few, so there's not much added benefit
-
-                if (isRestart)
+            string dbPath = Path.Join(GetScanDataFolder(scanId), DbName);
+            return await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                dbPath,
+                async () =>
                 {
-                    // When restarting a scan the needed webs might already be present, so only store them when needed
-
-                    bool added = false;
-                    foreach (var web in webs)
+                    using var dbContext = OpenExistingScanContext(scanId);
+                    var scan = await dbContext.Scans.AsNoTracking().FirstOrDefaultAsync(p => p.ScanId == scanId);
+                    var site = await dbContext.SiteCollections.AsNoTracking()
+                        .FirstOrDefaultAsync(p => p.ScanId == scanId && p.SiteUrl == siteCollectionUrl);
+                    if (scan == null ||
+                        scan.Status is not (ScanStatus.Queued or ScanStatus.Running) ||
+                        site == null ||
+                        site.Status != SiteWebStatus.Running)
                     {
-                        var webRecord = await dbContext.Webs.FirstOrDefaultAsync(p =>
-                            p.ScanId == scanId && p.SiteUrl == siteCollectionUrl && p.WebUrl == web.WebUrl);
-                        if (webRecord == null)
+                        Log.Information(
+                            "Skipped storing webs for site collection {SiteCollectionUrl} in assessment {ScanId} because scan status is {ScanStatus} and site status is {SiteStatus}",
+                            siteCollectionUrl,
+                            scanId,
+                            scan?.Status.ToString() ?? "Missing",
+                            site?.Status.ToString() ?? "Missing");
+                        return false;
+                    }
+
+                    // Not using BulkInsert here as it resulted in a dead lock, the amount of webs typically will
+                    // be one or just a few, so there's not much added benefit
+
+                    if (isRestart)
+                    {
+                        // When restarting a scan the needed webs might already be present, so only store them when needed
+
+                        bool added = false;
+                        foreach (var web in webs)
                         {
-                            added = true;
+                            var webRecord = await dbContext.Webs.FirstOrDefaultAsync(p =>
+                                p.ScanId == scanId && p.SiteUrl == siteCollectionUrl && p.WebUrl == web.WebUrl);
+                            if (webRecord == null)
+                            {
+                                added = true;
+                                dbContext.Webs.Add(
+                                    new Web
+                                    {
+                                        ScanId = scanId,
+                                        SiteUrl = siteCollectionUrl,
+                                        WebUrl = web.WebUrl,
+                                        WebUrlAbsolute =
+                                            web.WebUrl != "/" ? $"{siteCollectionUrl}{web.WebUrl}" : siteCollectionUrl,
+                                        Template = web.WebTemplate,
+                                        Status = SiteWebStatus.Queued
+                                    });
+                            }
+                        }
+
+                        if (added)
+                        {
+                            await dbContext.SaveChangesAsync();
+                            Log.Information(
+                                "Database updates pushed in StoreWebsToScanAsync for assessment {ScanId}",
+                                scanId);
+                        }
+                    }
+                    else
+                    {
+                        foreach (var web in webs)
+                        {
                             dbContext.Webs.Add(
                                 new Web
                                 {
                                     ScanId = scanId,
                                     SiteUrl = siteCollectionUrl,
-                                    WebUrl = web.WebUrl,
                                     WebUrlAbsolute =
                                         web.WebUrl != "/" ? $"{siteCollectionUrl}{web.WebUrl}" : siteCollectionUrl,
+                                    WebUrl = web.WebUrl,
                                     Template = web.WebTemplate,
                                     Status = SiteWebStatus.Queued
                                 });
                         }
-                    }
 
-                    if (added)
-                    {
                         await dbContext.SaveChangesAsync();
-                        Log.Information(
-                            "Database updates pushed in StoreWebsToScanAsync for assessment {ScanId}",
-                            scanId);
-                    }
-                }
-                else
-                {
-                    foreach (var web in webs)
-                    {
-                        dbContext.Webs.Add(
-                            new Web
-                            {
-                                ScanId = scanId,
-                                SiteUrl = siteCollectionUrl,
-                                WebUrlAbsolute =
-                                    web.WebUrl != "/" ? $"{siteCollectionUrl}{web.WebUrl}" : siteCollectionUrl,
-                                WebUrl = web.WebUrl,
-                                Template = web.WebTemplate,
-                                Status = SiteWebStatus.Queued
-                            });
+                        Log.Information("Database updates pushed in StoreWebsToScanAsync for assessment {ScanId}", scanId);
                     }
 
-                    await dbContext.SaveChangesAsync();
-                    Log.Information("Database updates pushed in StoreWebsToScanAsync for assessment {ScanId}", scanId);
-                }
-            }
+                    return true;
+                });
         }
 
         internal async Task StartWebScanAsync(Guid scanId, string siteCollectionUrl, string webUrl)
@@ -568,78 +629,120 @@ namespace PnP.Scanning.Core.Storage
             }
         }
 
-        internal async Task EndSiteCollectionScanAsync(Guid scanId, string siteCollectionUrl)
+        internal async Task<bool> EndSiteCollectionScanAsync(Guid scanId, string siteCollectionUrl)
         {
-            using (var dbContext = new ScanContext(scanId))
-            {
-                var siteToUpdate =
-                    await dbContext.SiteCollections.FirstOrDefaultAsync(p =>
-                        p.ScanId == scanId && p.SiteUrl == siteCollectionUrl);
-                if (siteToUpdate != null)
+            string dbPath = Path.Join(GetScanDataFolder(scanId), DbName);
+            return await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                dbPath,
+                async () =>
                 {
-                    var failedWeb = await dbContext.Webs.FirstOrDefaultAsync(p =>
-                        p.ScanId == scanId && p.SiteUrl == siteCollectionUrl && p.Status == SiteWebStatus.Failed);
+                    using var dbContext = OpenExistingScanContext(scanId);
+                    var scan = await dbContext.Scans.AsNoTracking().FirstOrDefaultAsync(p => p.ScanId == scanId);
+                    if (scan == null || scan.Status is not (ScanStatus.Queued or ScanStatus.Running or ScanStatus.Pausing))
+                    {
+                        Log.Information(
+                            "Skipped ending site collection {SiteCollectionUrl} for assessment {ScanId} because persisted scan status is {Status}",
+                            siteCollectionUrl,
+                            scanId,
+                            scan?.Status.ToString() ?? "Missing");
+                        return false;
+                    }
 
-                    Log.Information(
-                        "Setting SiteCollection table to status {Status} for assessment {ScanId}, site collection {SiteCollectionUrl}",
-                        failedWeb != null ? SiteWebStatus.Failed : SiteWebStatus.Finished,
-                        scanId,
-                        siteCollectionUrl);
+                    var siteToUpdate =
+                        await dbContext.SiteCollections.FirstOrDefaultAsync(p =>
+                            p.ScanId == scanId && p.SiteUrl == siteCollectionUrl);
+                    if (siteToUpdate != null)
+                    {
+                        if (siteToUpdate.Status != SiteWebStatus.Running)
+                        {
+                            return false;
+                        }
 
-                    siteToUpdate.Status = failedWeb != null ? SiteWebStatus.Failed : SiteWebStatus.Finished;
-                    siteToUpdate.EndDate = DateTime.Now;
-                    siteToUpdate.ScanDuration = (siteToUpdate.EndDate - siteToUpdate.StartDate).Seconds;
+                        var failedWeb = await dbContext.Webs.FirstOrDefaultAsync(p =>
+                            p.ScanId == scanId && p.SiteUrl == siteCollectionUrl && p.Status == SiteWebStatus.Failed);
 
-                    await dbContext.SaveChangesAsync();
-                    Log.Information(
-                        "Database updates pushed in EndSiteCollectionScanAsync for assessment {ScanId}",
-                        scanId);
-                }
-                else
-                {
-                    Log.Error(
-                        "No site collection row for {SiteCollectionUrl} found to update in assessment {ScanId}",
-                        siteCollectionUrl,
-                        scanId);
-                    throw new Exception($"No site collection row for {siteCollectionUrl} found to update");
-                }
-            }
+                        Log.Information(
+                            "Setting SiteCollection table to status {Status} for assessment {ScanId}, site collection {SiteCollectionUrl}",
+                            failedWeb != null ? SiteWebStatus.Failed : SiteWebStatus.Finished,
+                            scanId,
+                            siteCollectionUrl);
+
+                        siteToUpdate.Status = failedWeb != null ? SiteWebStatus.Failed : SiteWebStatus.Finished;
+                        siteToUpdate.EndDate = DateTime.Now;
+                        siteToUpdate.ScanDuration = (siteToUpdate.EndDate - siteToUpdate.StartDate).Seconds;
+
+                        await dbContext.SaveChangesAsync();
+                        Log.Information(
+                            "Database updates pushed in EndSiteCollectionScanAsync for assessment {ScanId}",
+                            scanId);
+                        return true;
+                    }
+                    else
+                    {
+                        Log.Error(
+                            "No site collection row for {SiteCollectionUrl} found to update in assessment {ScanId}",
+                            siteCollectionUrl,
+                            scanId);
+                        throw new Exception($"No site collection row for {siteCollectionUrl} found to update");
+                    }
+                });
         }
 
-        internal async Task EndSiteCollectionScanWithErrorAsync(Guid scanId, string siteCollectionUrl, Exception ex)
+        internal async Task<bool> EndSiteCollectionScanWithErrorAsync(Guid scanId, string siteCollectionUrl, Exception ex)
         {
-            using (var dbContext = new ScanContext(scanId))
-            {
-                var siteToUpdate =
-                    await dbContext.SiteCollections.FirstOrDefaultAsync(p =>
-                        p.ScanId == scanId && p.SiteUrl == siteCollectionUrl);
-                if (siteToUpdate != null)
+            string dbPath = Path.Join(GetScanDataFolder(scanId), DbName);
+            return await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                dbPath,
+                async () =>
                 {
-                    siteToUpdate.Status = SiteWebStatus.Failed;
-                    siteToUpdate.EndDate = DateTime.Now;
-                    siteToUpdate.ScanDuration = (siteToUpdate.EndDate - siteToUpdate.StartDate).Seconds;
-                    siteToUpdate.Error = GetMessageFromException(ex);
-                    siteToUpdate.StackTrace = (ex != null && ex.StackTrace != null) ? ex.StackTrace : null;
+                    using var dbContext = OpenExistingScanContext(scanId);
+                    var scan = await dbContext.Scans.AsNoTracking().FirstOrDefaultAsync(p => p.ScanId == scanId);
+                    if (scan == null || scan.Status is not (ScanStatus.Queued or ScanStatus.Running or ScanStatus.Pausing))
+                    {
+                        Log.Information(
+                            "Skipped marking site collection {SiteCollectionUrl} Failed for assessment {ScanId} because persisted scan status is {Status}",
+                            siteCollectionUrl,
+                            scanId,
+                            scan?.Status.ToString() ?? "Missing");
+                        return false;
+                    }
 
-                    Log.Information(
-                        "Setting SiteCollections table to status Failed for assessment {ScanId}, web {SiteCollectionUrl}",
-                        scanId,
-                        siteCollectionUrl);
+                    var siteToUpdate =
+                        await dbContext.SiteCollections.FirstOrDefaultAsync(p =>
+                            p.ScanId == scanId && p.SiteUrl == siteCollectionUrl);
+                    if (siteToUpdate != null)
+                    {
+                        if (siteToUpdate.Status is not (SiteWebStatus.Running or SiteWebStatus.Queued))
+                        {
+                            return false;
+                        }
 
-                    await dbContext.SaveChangesAsync();
-                    Log.Information(
-                        "Database updates pushed in EndSiteCollectionScanWithErrorAsync for assessment {ScanId}",
-                        scanId);
-                }
-                else
-                {
-                    Log.Error(
-                        "No site collection row for {SiteCollectionUrl} found to update in assessment {ScanId}",
-                        siteCollectionUrl,
-                        scanId);
-                    throw new Exception($"No site collection row for {siteCollectionUrl} found to update");
-                }
-            }
+                        siteToUpdate.Status = SiteWebStatus.Failed;
+                        siteToUpdate.EndDate = DateTime.Now;
+                        siteToUpdate.ScanDuration = (siteToUpdate.EndDate - siteToUpdate.StartDate).Seconds;
+                        siteToUpdate.Error = GetMessageFromException(ex);
+                        siteToUpdate.StackTrace = (ex != null && ex.StackTrace != null) ? ex.StackTrace : null;
+
+                        Log.Information(
+                            "Setting SiteCollections table to status Failed for assessment {ScanId}, web {SiteCollectionUrl}",
+                            scanId,
+                            siteCollectionUrl);
+
+                        await dbContext.SaveChangesAsync();
+                        Log.Information(
+                            "Database updates pushed in EndSiteCollectionScanWithErrorAsync for assessment {ScanId}",
+                            scanId);
+                        return true;
+                    }
+                    else
+                    {
+                        Log.Error(
+                            "No site collection row for {SiteCollectionUrl} found to update in assessment {ScanId}",
+                            siteCollectionUrl,
+                            scanId);
+                        throw new Exception($"No site collection row for {siteCollectionUrl} found to update");
+                    }
+                });
         }
 
         internal async Task EndWebScanAsync(Guid scanId, string siteCollectionUrl, string webUrl)

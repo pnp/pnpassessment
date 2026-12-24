@@ -1247,20 +1247,17 @@ internal sealed partial class PipelineStore
             while (true)
             {
                 List<CollectedObservation> batch = new();
-                int candidateCount;
-                bool stoppedEarlyByBytes;
+                bool hasMoreRows;
                 using (await store.EnterReadAsync(assessmentId, cancellationToken))
                 using (ScanContext db = store.CreateContext(assessmentId, readOnly: true))
                 await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
                 {
                     IQueryable<SourceObservationRow> rangeQuery = BuildPrefixBatchQuery(
                         db, snapshotId, identityPrefix, upper, afterIdentity);
-                    // Step 1: Project SQLite record-header octet_length(...) (RawBytes + MetadataJson +
-                    // AcquisitionError + SourceIdentity) without traversing overflow pages or UTF-8 code points.
-                    List<PrefixRowSize> lengths = await ReadPrefixRowSizesAsync(
-                        db, snapshotId, identityPrefix, upper, afterIdentity, maxBatchRows, cancellationToken);
-                    candidateCount = lengths.Count;
-                    (int selectedCount, stoppedEarlyByBytes) = SelectPrefixBatchCount(lengths, maxBatchBytes);
+                    // Step 1: Stream candidate byte sizes (header-only octet_length on SQLite >= 3.43, or early-stopping
+                    // BLOB-cast length fallback on older SQLite builds) and stop reading once maxBatchBytes is reached.
+                    (int selectedCount, hasMoreRows) = await SelectPrefixBatchFromDatabaseAsync(
+                        db, snapshotId, identityPrefix, upper, afterIdentity, maxBatchRows, maxBatchBytes, cancellationToken);
 
                     if (selectedCount > 0)
                     {
@@ -1282,7 +1279,7 @@ internal sealed partial class PipelineStore
 
                 if (batch.Count > 0) store.PrefixBatchSizesForTesting?.Enqueue(batch.Count);
                 foreach (CollectedObservation item in batch) yield return item;
-                if (batch.Count == 0 || (!stoppedEarlyByBytes && candidateCount < maxBatchRows)) break;
+                if (batch.Count == 0 || !hasMoreRows) break;
                 afterIdentity = batch[^1].SourceIdentity;
             }
         }

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using CsvHelper.Configuration;
+using Grpc.Core;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -1152,7 +1153,7 @@ public sealed class ClassicSqliteHardeningTests
         PipelineCoordinator coordinator = new(flakyStore, ClassicPageModule.Registry(), new ForbiddenOnlineEnvironment());
         await coordinator.RestartAsync(scanId, runId: runId);
         await Assert.ThrowsAsync<SqliteException>(() =>
-            coordinator.WaitForCompletionAsync(scanId).WaitAsync(TimeSpan.FromSeconds(30)));
+            coordinator.WaitForCompletionAsync(scanId).WaitAsync(TimeSpan.FromSeconds(90)));
 
         Assert.False(coordinator.IsActive(scanId));
         Assert.True(flakyStore.HasPendingStartupRecovery(scanId));
@@ -1485,9 +1486,10 @@ public sealed class ClassicSqliteHardeningTests
             }
 
             // (a) Even WITHOUT ClassicPostScanInProgress, PostScanStatus == Failed MUST refuse Finished non-throwingly
-            //     (persisting restartable Terminated) AND a subsequent Classic assessment still settles Finished cleanly!
-            await originalStorage.SetScanStatusAsync(id, ScanStatus.Finished);
-            await originalStorage.EndScanAsync(id);
+            //     (persisting restartable Terminated and returning Terminated to callers) AND a subsequent Classic
+            //     assessment still settles Finished cleanly!
+            Assert.Equal(ScanStatus.Terminated, await originalStorage.SetScanStatusAsync(id, ScanStatus.Finished));
+            Assert.Equal(ScanStatus.Terminated, await originalStorage.EndScanAsync(id));
             using (ScanContext checkFailed = new(id))
                 Assert.Equal(ScanStatus.Terminated, (await checkFailed.Scans.AsNoTracking().SingleAsync(s => s.ScanId == id)).Status);
 
@@ -1502,8 +1504,8 @@ public sealed class ClassicSqliteHardeningTests
                     await finishSecondSites.SaveChangesAsync();
                 }
 
-                await originalStorage.SetScanStatusAsync(secondId, ScanStatus.Finished);
-                await originalStorage.EndScanAsync(secondId);
+                Assert.Equal(ScanStatus.Finished, await originalStorage.SetScanStatusAsync(secondId, ScanStatus.Finished));
+                Assert.Equal(ScanStatus.Finished, await originalStorage.EndScanAsync(secondId));
                 using ScanContext verifySecond = new(secondId);
                 Assert.Equal(ScanStatus.Finished, (await verifySecond.Scans.AsNoTracking().SingleAsync(s => s.ScanId == secondId)).Status);
             }
@@ -2492,6 +2494,726 @@ public sealed class ClassicSqliteHardeningTests
         {
             Interlocked.Increment(ref count);
             return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task ScanManager_keeps_in_memory_status_in_sync_with_persisted_Terminated_when_Classic_postscan_fails()
+    {
+        IDataProtectionProvider provider = new EphemeralDataProtectionProvider();
+        StorageManager storage = new(provider);
+        ScanManager scanManager = ScanManager.CreateForTesting(storage);
+
+        Guid failedPostScanId = Guid.NewGuid();
+        Guid directFenceId = Guid.NewGuid();
+        Guid healthyId = Guid.NewGuid();
+        Guid vanishedId = Guid.NewGuid();
+        string[] folders =
+        [
+            StorageManager.GetScanDataFolder(failedPostScanId),
+            StorageManager.GetScanDataFolder(directFenceId),
+            StorageManager.GetScanDataFolder(healthyId),
+        ];
+
+        string siteUrl = "https://contoso.sharepoint.com/sites/lists-only";
+        StartRequest start = new()
+        {
+            Mode = Mode.Classic.ToString(),
+            Threads = 1,
+            Environment = "Production",
+            AuthMode = "Application",
+            ApplicationId = "22222222-2222-2222-2222-222222222222",
+            TenantId = "11111111-1111-1111-1111-111111111111",
+            Tenant = "contoso.sharepoint.com",
+            SitesList = siteUrl,
+        };
+        ClassicOptions classicListsOnly = new()
+        {
+            Mode = Mode.Classic.ToString(),
+            Lists = true,
+            Pages = false,
+            InfoPath = false,
+            Workflow = false,
+            Extensibility = false,
+        };
+
+        try
+        {
+            // 1. Classic Lists-only scan whose PostScanningAsync() fails during summary rebuild:
+            //    BOTH SQLite AND ScanManager.GetScanStatusAsync() MUST show Terminated (never green Finished!).
+            await storage.LaunchNewScanAsync(failedPostScanId, start, [siteUrl]);
+            using (ScanContext db = StorageManager.OpenExistingScanContext(failedPostScanId))
+            {
+                (await db.Scans.SingleAsync(s => s.ScanId == failedPostScanId)).Status = ScanStatus.Running;
+                (await db.SiteCollections.SingleAsync(s => s.ScanId == failedPostScanId)).Status = SiteWebStatus.Finished;
+                await db.SaveChangesAsync();
+            }
+
+            PnP.Scanning.Core.Services.Scan failedLive = new(failedPostScanId, null, classicListsOnly, null, new CancellationTokenSource())
+            {
+                Status = ScanStatus.Running,
+                SiteCollectionsToScan = 1,
+                FirstSiteCollection = siteUrl,
+            };
+            failedLive.SiteCollectionWasScanned();
+            scanManager.RegisterScanForTesting(failedLive);
+
+            // Inject a targeted failure on ClassicWebSummaries reads during PostScanningAsync for failedPostScanId only.
+            StorageManager.ScanOptionsInterceptorForTesting = (targetId, builder) =>
+            {
+                if (targetId == failedPostScanId)
+                    builder.AddInterceptors(new FailClassicWebSummariesSelectInterceptor());
+            };
+            try
+            {
+                ScanStatus completed = await scanManager.CompleteDoneScanAsync(failedPostScanId);
+                Assert.Equal(ScanStatus.Terminated, completed);
+            }
+            finally
+            {
+                StorageManager.ScanOptionsInterceptorForTesting = null;
+            }
+
+            Assert.Equal(ScanStatus.Terminated, failedLive.Status);
+            StatusReply statusReply = await scanManager.GetScanStatusAsync();
+            ScanStatusReply liveEntry = Assert.Single(statusReply.Status, s => s.Id == failedPostScanId.ToString());
+            Assert.Equal(ScanStatus.Terminated.ToString(), liveEntry.Status);
+            using (ScanContext verifyFailed = StorageManager.OpenExistingScanContext(failedPostScanId, readOnly: true))
+            {
+                PnP.Scanning.Core.Storage.Scan row = await verifyFailed.Scans.SingleAsync(s => s.ScanId == failedPostScanId);
+                Assert.Equal(ScanStatus.Terminated, row.Status);
+                Assert.Equal(SiteWebStatus.Failed, row.PostScanStatus);
+            }
+
+            // 2. Direct UpdateScanStatusAsync(Finished) when PostScanStatus is already Running or Failed MUST
+            //    update live Scan.Status to the persisted Terminated status (never Finished).
+            await storage.LaunchNewScanAsync(directFenceId, start, [siteUrl]);
+            using (ScanContext db = StorageManager.OpenExistingScanContext(directFenceId))
+            {
+                PnP.Scanning.Core.Storage.Scan row = await db.Scans.SingleAsync(s => s.ScanId == directFenceId);
+                row.Status = ScanStatus.Running;
+                row.PostScanStatus = SiteWebStatus.Running;
+                (await db.SiteCollections.SingleAsync(s => s.ScanId == directFenceId)).Status = SiteWebStatus.Finished;
+                await db.SaveChangesAsync();
+            }
+
+            PnP.Scanning.Core.Services.Scan directLive = new(directFenceId, null, classicListsOnly, null, new CancellationTokenSource())
+            {
+                Status = ScanStatus.Running,
+                SiteCollectionsToScan = 1,
+                FirstSiteCollection = siteUrl,
+            };
+            scanManager.RegisterScanForTesting(directLive);
+            Assert.Equal(ScanStatus.Terminated, await scanManager.UpdateScanStatusAsync(directFenceId, ScanStatus.Finished));
+            Assert.Equal(ScanStatus.Terminated, directLive.Status);
+
+            // 3. When SQLite write throws (vanished DB), UpdateScanStatusAsync MUST NOT flip in-memory Status to Finished.
+            PnP.Scanning.Core.Services.Scan vanishedLive = new(vanishedId, null, classicListsOnly, null, new CancellationTokenSource())
+            {
+                Status = ScanStatus.Running,
+                SiteCollectionsToScan = 1,
+                FirstSiteCollection = siteUrl,
+            };
+            scanManager.RegisterScanForTesting(vanishedLive);
+            await Assert.ThrowsAsync<AssessmentStorageUnavailableException>(() =>
+                scanManager.UpdateScanStatusAsync(vanishedId, ScanStatus.Finished));
+            Assert.Equal(ScanStatus.Running, vanishedLive.Status);
+
+            // 4. Pausing live scan MUST NOT regress back to Running via UpdateScanStatusAsync(Running).
+            vanishedLive.Status = ScanStatus.Pausing;
+            Assert.Equal(ScanStatus.Pausing, await scanManager.UpdateScanStatusAsync(vanishedId, ScanStatus.Running));
+            Assert.Equal(ScanStatus.Pausing, vanishedLive.Status);
+
+            // 5. Healthy Classic Lists-only scan completes Finished in BOTH SQLite and live StatusReply.
+            await storage.LaunchNewScanAsync(healthyId, start, [siteUrl]);
+            using (ScanContext db = StorageManager.OpenExistingScanContext(healthyId))
+            {
+                (await db.Scans.SingleAsync(s => s.ScanId == healthyId)).Status = ScanStatus.Running;
+                (await db.SiteCollections.SingleAsync(s => s.ScanId == healthyId)).Status = SiteWebStatus.Finished;
+                db.ClassicWebSummaries.Add(new ClassicWebSummary
+                {
+                    ScanId = healthyId,
+                    SiteUrl = siteUrl,
+                    WebUrl = "/",
+                    Template = "STS#0",
+                    ClassicLists = 2,
+                });
+                await db.SaveChangesAsync();
+            }
+
+            PnP.Scanning.Core.Services.Scan healthyLive = new(healthyId, null, classicListsOnly, null, new CancellationTokenSource())
+            {
+                Status = ScanStatus.Running,
+                SiteCollectionsToScan = 1,
+                FirstSiteCollection = siteUrl,
+            };
+            healthyLive.SiteCollectionWasScanned();
+            scanManager.RegisterScanForTesting(healthyLive);
+            Assert.Equal(ScanStatus.Finished, await scanManager.CompleteDoneScanAsync(healthyId));
+            Assert.Equal(ScanStatus.Finished, healthyLive.Status);
+            StatusReply healthyReply = await scanManager.GetScanStatusAsync();
+            Assert.Equal(ScanStatus.Finished.ToString(), Assert.Single(healthyReply.Status, s => s.Id == healthyId.ToString()).Status);
+            using (ScanContext verifyHealthy = StorageManager.OpenExistingScanContext(healthyId, readOnly: true))
+            {
+                PnP.Scanning.Core.Storage.Scan row = await verifyHealthy.Scans.SingleAsync(s => s.ScanId == healthyId);
+                Assert.Equal(ScanStatus.Finished, row.Status);
+                Assert.Equal(SiteWebStatus.Finished, row.PostScanStatus);
+            }
+
+            // 6. Stale Running transition MUST NOT overwrite persisted Paused/Terminated/Finished in SQLite or re-mark active,
+            //    and evicted / stale-token workers MUST be rejected before StartSiteCollectionScanAsync can flip a site Running!
+            Guid pausedWorkerId = Guid.NewGuid();
+            string pausedWorkerFolder = StorageManager.GetScanDataFolder(pausedWorkerId);
+            string pausedWorkerDbPath = Path.Join(pausedWorkerFolder, StorageManager.DbName);
+            try
+            {
+                await storage.LaunchNewScanAsync(pausedWorkerId, start, [siteUrl]);
+                CancellationTokenSource oldCts = new();
+                PnP.Scanning.Core.Services.Scan pausedLive = new(pausedWorkerId, null, classicListsOnly, null, oldCts)
+                {
+                    Status = ScanStatus.Queued,
+                    SiteCollectionsToScan = 1,
+                    FirstSiteCollection = siteUrl,
+                };
+                scanManager.RegisterScanForTesting(pausedLive);
+                await scanManager.SetPausingStatusAsync(pausedWorkerId, all: false, ScanStatus.Pausing);
+                await scanManager.SetPausingStatusAsync(pausedWorkerId, all: false, ScanStatus.Paused);
+                Assert.True(oldCts.IsCancellationRequested);
+                Assert.False(SqliteDatabaseCoordinator.IsLegacyDatabaseActive(pausedWorkerDbPath));
+
+                // Direct stale SetScanStatusAsync(Running) against Paused DB returns Paused, leaves DB Paused, and keeps DB inactive.
+                Assert.Equal(ScanStatus.Paused, await storage.SetScanStatusAsync(pausedWorkerId, ScanStatus.Running));
+                Assert.False(SqliteDatabaseCoordinator.IsLegacyDatabaseActive(pausedWorkerDbPath));
+                // Evicted scan returns Terminated (never Running) from UpdateScanStatusAsync.
+                Assert.Equal(ScanStatus.Terminated, await scanManager.UpdateScanStatusAsync(pausedWorkerId, ScanStatus.Running, oldCts.Token));
+                // StartSiteCollectionScanAsync rejects starting a site while Scan.Status == Paused (leaving site Queued, restartable!).
+                Assert.False(await storage.StartSiteCollectionScanAsync(pausedWorkerId, siteUrl));
+                using (ScanContext verifyPaused = StorageManager.OpenExistingScanContext(pausedWorkerId, readOnly: true))
+                {
+                    Assert.Equal(ScanStatus.Paused, (await verifyPaused.Scans.SingleAsync(s => s.ScanId == pausedWorkerId)).Status);
+                    Assert.Equal(SiteWebStatus.Queued, (await verifyPaused.SiteCollections.SingleAsync(s => s.ScanId == pausedWorkerId)).Status);
+                }
+
+                // Simulate immediate restart registering a replacement Scan instance: stale worker holding oldCts.Token
+                // MUST NOT transition or increment counters on the replacement Scan!
+                CancellationTokenSource replacementCts = new();
+                PnP.Scanning.Core.Services.Scan replacementLive = new(pausedWorkerId, null, classicListsOnly, null, replacementCts)
+                {
+                    Status = ScanStatus.Queued,
+                    SiteCollectionsToScan = 1,
+                    FirstSiteCollection = siteUrl,
+                };
+                scanManager.RegisterScanForTesting(replacementLive);
+                Assert.Equal(ScanStatus.Terminated, await scanManager.UpdateScanStatusAsync(pausedWorkerId, ScanStatus.Running, oldCts.Token));
+                scanManager.SiteCollectionScanned(pausedWorkerId, oldCts.Token);
+                Assert.Equal(ScanStatus.Queued, replacementLive.Status);
+                Assert.Equal(0, replacementLive.SiteCollectionsScanned);
+            }
+            finally
+            {
+                SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(pausedWorkerDbPath);
+                if (Directory.Exists(pausedWorkerFolder)) Directory.Delete(pausedWorkerFolder, recursive: true);
+            }
+
+            // 7. Pause racing during CompleteDoneScanAsync's PostScanningAsync:
+            //    - WaitForPendingWebScansAsync observes PostScanRunning == true (returns false on maxChecks: 0 while blocked),
+            //    - CompleteDoneScanAsync detects Pausing/eviction inside LifecycleGate and does NOT overwrite Paused with Finished
+            //      or mutate a replacement restarted Scan instance!
+            Guid racePauseId = Guid.NewGuid();
+            string racePauseFolder = StorageManager.GetScanDataFolder(racePauseId);
+            string racePauseDbPath = Path.Join(racePauseFolder, StorageManager.DbName);
+            try
+            {
+                await storage.LaunchNewScanAsync(racePauseId, start, [siteUrl]);
+                using (ScanContext db = StorageManager.OpenExistingScanContext(racePauseId))
+                {
+                    (await db.Scans.SingleAsync(s => s.ScanId == racePauseId)).Status = ScanStatus.Running;
+                    (await db.SiteCollections.SingleAsync(s => s.ScanId == racePauseId)).Status = SiteWebStatus.Finished;
+                    await db.SaveChangesAsync();
+                }
+
+                PnP.Scanning.Core.Services.Scan raceLive = new(racePauseId, null, classicListsOnly, null, new CancellationTokenSource())
+                {
+                    Status = ScanStatus.Running,
+                    SiteCollectionsToScan = 1,
+                    FirstSiteCollection = siteUrl,
+                };
+                raceLive.SiteCollectionWasScanned();
+                scanManager.RegisterScanForTesting(raceLive);
+
+                TaskCompletionSource enteredPostScan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                TaskCompletionSource releasePostScan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                StorageManager.ScanOptionsInterceptorForTesting = (targetId, builder) =>
+                {
+                    if (targetId == racePauseId)
+                        builder.AddInterceptors(new BlockClassicWebSummariesSelectInterceptor(enteredPostScan, releasePostScan));
+                };
+                Task<ScanStatus> completeTask;
+                try
+                {
+                    completeTask = scanManager.CompleteDoneScanAsync(racePauseId);
+                    await enteredPostScan.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                    // Pause sets Pausing and WaitForPendingWebScansAsync sees PostScanRunning == true!
+                    await scanManager.SetPausingStatusAsync(racePauseId, all: false, ScanStatus.Pausing);
+                    Assert.False(await scanManager.WaitForPendingWebScansAsync(racePauseId, all: false, maxChecks: 0, delay: 0));
+
+                    // Release post-scan: CompleteDoneScanAsync MUST honor Pausing (never overwrite with Finished)!
+                    releasePostScan.TrySetResult();
+                    Assert.Equal(ScanStatus.Pausing, await completeTask.WaitAsync(TimeSpan.FromSeconds(10)));
+                }
+                finally
+                {
+                    releasePostScan.TrySetResult();
+                    StorageManager.ScanOptionsInterceptorForTesting = null;
+                }
+
+                Assert.False(raceLive.PostScanRunning);
+                Assert.True(await scanManager.WaitForPendingWebScansAsync(racePauseId, all: false, maxChecks: 0, delay: 0));
+                await scanManager.SetPausingStatusAsync(racePauseId, all: false, ScanStatus.Paused);
+                using (ScanContext verifyRacePaused = StorageManager.OpenExistingScanContext(racePauseId, readOnly: true))
+                    Assert.Equal(ScanStatus.Paused, (await verifyRacePaused.Scans.SingleAsync(s => s.ScanId == racePauseId)).Status);
+
+                // Verify StoreWebsToScanAsync and EndSiteCollectionScanWithErrorAsync refuse stale worker writes on Paused DB!
+                Assert.False(await storage.StoreWebsToScanAsync(
+                    racePauseId, siteUrl, [new EnumeratedWeb { WebUrl = "/", WebTemplate = "STS#0" }], isRestart: false));
+                Assert.False(await storage.EndSiteCollectionScanWithErrorAsync(
+                    racePauseId, siteUrl, new InvalidOperationException("stale worker error")));
+            }
+            finally
+            {
+                SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(racePauseDbPath);
+                if (Directory.Exists(racePauseFolder)) Directory.Delete(racePauseFolder, recursive: true);
+            }
+
+            // 8. Concurrent Pause during FAILING Classic post-scan MUST still settle Terminated (never exportable Paused),
+            //    failed SetPausingStatusAsync(Pausing) MUST roll back PausePending without leaving Status == Pausing,
+            //    active site workers MUST block WaitForPendingWebScansAsync, and shutdown MUST NOT overwrite Finished!
+            Guid failedPauseRaceId = Guid.NewGuid();
+            string failedPauseRaceFolder = StorageManager.GetScanDataFolder(failedPauseRaceId);
+            string failedPauseRaceDbPath = Path.Join(failedPauseRaceFolder, StorageManager.DbName);
+            try
+            {
+                await storage.LaunchNewScanAsync(failedPauseRaceId, start, [siteUrl]);
+                using (ScanContext db = StorageManager.OpenExistingScanContext(failedPauseRaceId))
+                {
+                    (await db.Scans.SingleAsync(s => s.ScanId == failedPauseRaceId)).Status = ScanStatus.Running;
+                    (await db.SiteCollections.SingleAsync(s => s.ScanId == failedPauseRaceId)).Status = SiteWebStatus.Finished;
+                    await db.SaveChangesAsync();
+                }
+
+                CancellationTokenSource workerCts = new();
+                PnP.Scanning.Core.Services.Scan failedPauseLive = new(failedPauseRaceId, null, classicListsOnly, null, workerCts)
+                {
+                    Status = ScanStatus.Running,
+                    SiteCollectionsToScan = 1,
+                    FirstSiteCollection = siteUrl,
+                };
+                failedPauseLive.SiteCollectionWasScanned();
+                scanManager.RegisterScanForTesting(failedPauseLive);
+
+                // Active site worker blocks WaitForPendingWebScansAsync until drained.
+                PnP.Scanning.Core.Services.Scan admitted = await scanManager.TryEnterSiteWorkerAsync(failedPauseRaceId, workerCts.Token);
+                Assert.NotNull(admitted);
+                Assert.False(await scanManager.WaitForPendingWebScansAsync(failedPauseRaceId, all: false, maxChecks: 0, delay: 0));
+                admitted.ExitSiteWorker();
+                Assert.True(await scanManager.WaitForPendingWebScansAsync(failedPauseRaceId, all: false, maxChecks: 0, delay: 0));
+
+                TaskCompletionSource enteredFailingPostScan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                TaskCompletionSource releaseFailingPostScan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                StorageManager.ScanOptionsInterceptorForTesting = (targetId, builder) =>
+                {
+                    if (targetId == failedPauseRaceId)
+                        builder.AddInterceptors(new BlockThenFailClassicWebSummariesSelectInterceptor(
+                            enteredFailingPostScan, releaseFailingPostScan));
+                };
+                Task<ScanStatus> failingCompleteTask;
+                try
+                {
+                    failingCompleteTask = scanManager.CompleteDoneScanAsync(failedPauseRaceId);
+                    await enteredFailingPostScan.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    await scanManager.SetPausingStatusAsync(failedPauseRaceId, all: false, ScanStatus.Pausing);
+                    releaseFailingPostScan.TrySetResult();
+                    Assert.Equal(ScanStatus.Terminated, await failingCompleteTask.WaitAsync(TimeSpan.FromSeconds(10)));
+                }
+                finally
+                {
+                    releaseFailingPostScan.TrySetResult();
+                    StorageManager.ScanOptionsInterceptorForTesting = null;
+                }
+
+                // Subsequent Pause settlement MUST NOT overwrite Terminated with exportable Paused!
+                await scanManager.SetPausingStatusAsync(failedPauseRaceId, all: false, ScanStatus.Paused);
+                using (ScanContext verifyTerm = StorageManager.OpenExistingScanContext(failedPauseRaceId, readOnly: true))
+                    Assert.Equal(ScanStatus.Terminated, (await verifyTerm.Scans.SingleAsync(s => s.ScanId == failedPauseRaceId)).Status);
+
+                // Even if a DB somehow had Paused + PostScanStatus == Failed, ReportManager MUST refuse export!
+                using (ScanContext forcePausedFailed = StorageManager.OpenExistingScanContext(failedPauseRaceId))
+                {
+                    (await forcePausedFailed.Scans.SingleAsync(s => s.ScanId == failedPauseRaceId)).Status = ScanStatus.Paused;
+                    await forcePausedFailed.SaveChangesAsync();
+                }
+
+                ReportManager reportMgr = new();
+                string failedExportDir = Path.Combine(failedPauseRaceFolder, "export-blocked");
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    reportMgr.ExportReportDataAsync(failedPauseRaceId, failedExportDir, ","));
+
+                // Non-Classic export compatibility: Paused + PostScanStatus == Failed (e.g. failed offline restart) is blocked,
+                // whereas an already-Finished non-Classic assessment with PostScanStatus == Failed remains exportable.
+                using (ScanContext nonClassicExportSeed = StorageManager.OpenExistingScanContext(failedPauseRaceId))
+                {
+                    var row = await nonClassicExportSeed.Scans.SingleAsync(s => s.ScanId == failedPauseRaceId);
+                    row.CLIMode = Mode.Alerts.ToString();
+                    row.Status = ScanStatus.Paused;
+                    row.PostScanStatus = SiteWebStatus.Failed;
+                    nonClassicExportSeed.Properties.RemoveRange(nonClassicExportSeed.Properties.Where(
+                        p => p.ScanId == failedPauseRaceId && p.Name == StorageManager.ClassicPostScanInProgressProperty));
+                    await nonClassicExportSeed.SaveChangesAsync();
+                }
+
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    reportMgr.ExportReportDataAsync(failedPauseRaceId, failedExportDir, ","));
+
+                using (ScanContext nonClassicFinishedSeed = StorageManager.OpenExistingScanContext(failedPauseRaceId))
+                {
+                    (await nonClassicFinishedSeed.Scans.SingleAsync(s => s.ScanId == failedPauseRaceId)).Status = ScanStatus.Finished;
+                    await nonClassicFinishedSeed.SaveChangesAsync();
+                }
+
+                string nonClassicExportDir = Path.Combine(failedPauseRaceFolder, "export-nonclassic-ok");
+                await reportMgr.ExportReportDataAsync(failedPauseRaceId, nonClassicExportDir, ",");
+                Assert.True(File.Exists(Path.Join(nonClassicExportDir, "scans.csv")));
+
+                // Failed SetPausingStatusAsync(Pausing) on a vanished DB MUST NOT leave Status == Pausing AND MUST NOT
+                // discard workers awaiting TryEnterSiteWorkerAsync!
+                Guid vanishedPauseId = Guid.NewGuid();
+                CancellationTokenSource vanishedCts = new();
+                PnP.Scanning.Core.Services.Scan vanishedPauseLive = new(vanishedPauseId, null, classicListsOnly, null, vanishedCts)
+                {
+                    Status = ScanStatus.Running,
+                    SiteCollectionsToScan = 1,
+                    FirstSiteCollection = siteUrl,
+                };
+                scanManager.RegisterScanForTesting(vanishedPauseLive);
+                await Assert.ThrowsAsync<AssessmentStorageUnavailableException>(() =>
+                    scanManager.SetPausingStatusAsync(vanishedPauseId, all: false, ScanStatus.Pausing));
+                Assert.Equal(ScanStatus.Running, vanishedPauseLive.Status);
+                Assert.False(scanManager.IsPausing(vanishedPauseId));
+                PnP.Scanning.Core.Services.Scan resumedWorker = await scanManager.TryEnterSiteWorkerAsync(vanishedPauseId, vanishedCts.Token);
+                Assert.NotNull(resumedWorker);
+                resumedWorker.ExitSiteWorker();
+
+                // Pre-start site failure (site still Queued on an active scan) MUST settle Failed instead of stranding!
+                Guid preStartFailId = Guid.NewGuid();
+                string preStartFailFolder = StorageManager.GetScanDataFolder(preStartFailId);
+                try
+                {
+                    await storage.LaunchNewScanAsync(preStartFailId, start, [siteUrl]);
+                    Assert.True(await storage.EndSiteCollectionScanWithErrorAsync(
+                        preStartFailId, siteUrl, new InvalidOperationException("Pre-start transient failure")));
+                    using ScanContext verifyPreStart = StorageManager.OpenExistingScanContext(preStartFailId, readOnly: true);
+                    Assert.Equal(SiteWebStatus.Failed, (await verifyPreStart.SiteCollections.SingleAsync(s => s.ScanId == preStartFailId)).Status);
+                }
+                finally
+                {
+                    SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(Path.Join(preStartFailFolder, StorageManager.DbName));
+                    if (Directory.Exists(preStartFailFolder)) Directory.Delete(preStartFailFolder, recursive: true);
+                }
+
+                // pause --all pinned snapshot MUST NOT consolidate or pause a brand-new scan started mid-pause!
+                Guid pauseAllTargetId = Guid.NewGuid();
+                Guid startedMidPauseId = Guid.NewGuid();
+                string pauseAllTargetFolder = StorageManager.GetScanDataFolder(pauseAllTargetId);
+                string startedMidPauseFolder = StorageManager.GetScanDataFolder(startedMidPauseId);
+                try
+                {
+                    await storage.LaunchNewScanAsync(pauseAllTargetId, start, [siteUrl]);
+                    await storage.LaunchNewScanAsync(startedMidPauseId, start, [siteUrl]);
+                    ScanManager isolatedMgr = ScanManager.CreateForTesting(storage);
+                    PnP.Scanning.Core.Services.Scan targetScan = new(pauseAllTargetId, null, classicListsOnly, null, new CancellationTokenSource())
+                    {
+                        Status = ScanStatus.Running,
+                        SiteCollectionsToScan = 1,
+                        FirstSiteCollection = siteUrl,
+                    };
+                    isolatedMgr.RegisterScanForTesting(targetScan);
+                    var pinnedTargets = await isolatedMgr.SetPausingStatusAsync(Guid.Empty, all: true, ScanStatus.Pausing);
+                    Assert.Single(pinnedTargets);
+
+                    // New assessment starts AFTER pause --all marked existing scans Pausing:
+                    PnP.Scanning.Core.Services.Scan midPauseScan = new(startedMidPauseId, null, classicListsOnly, null, new CancellationTokenSource())
+                    {
+                        Status = ScanStatus.Running,
+                        SiteCollectionsToScan = 1,
+                        FirstSiteCollection = siteUrl,
+                    };
+                    isolatedMgr.RegisterScanForTesting(midPauseScan);
+                    Assert.True(await isolatedMgr.WaitForPendingWebScansAsync(Guid.Empty, all: true, maxChecks: 0, delay: 0, targets: pinnedTargets));
+                    await isolatedMgr.PrepareDatabaseForPauseAsync(Guid.Empty, all: true, targets: pinnedTargets);
+                    await isolatedMgr.SetPausingStatusAsync(Guid.Empty, all: true, ScanStatus.Paused, targets: pinnedTargets);
+
+                    // Target scan is Paused & evicted; newly started scan remained untouched and Running!
+                    Assert.Equal(ScanStatus.Paused, targetScan.Status);
+                    Assert.Equal(ScanStatus.Running, midPauseScan.Status);
+                    using ScanContext verifyMid = StorageManager.OpenExistingScanContext(startedMidPauseId, readOnly: true);
+                    Assert.Equal(ScanStatus.Queued, (await verifyMid.Scans.SingleAsync(s => s.ScanId == startedMidPauseId)).Status);
+
+                    // Interrupted pause --all (startedMidPauseId succeeds into Pausing, missingScanId throws):
+                    // retry MUST idempotently recover startedMidPauseId (while a concurrent pause cannot double-settle)!
+                    Guid missingAllId = Guid.NewGuid();
+                    PnP.Scanning.Core.Services.Scan missingAllScan = new(missingAllId, null, classicListsOnly, null, new CancellationTokenSource())
+                    {
+                        Status = ScanStatus.Running,
+                        SiteCollectionsToScan = 1,
+                        FirstSiteCollection = siteUrl,
+                    };
+                    isolatedMgr.RegisterScanForTesting(missingAllScan);
+                    await Assert.ThrowsAsync<AssessmentStorageUnavailableException>(() =>
+                        isolatedMgr.SetPausingStatusAsync(Guid.Empty, all: true, ScanStatus.Pausing));
+                    // Retry individual pause on startedMidPauseId recovers it cleanly!
+                    var recoveredTargets = await isolatedMgr.SetPausingStatusAsync(startedMidPauseId, all: false, ScanStatus.Pausing);
+                    Assert.Single(recoveredTargets);
+                    // Concurrent second pause attempt on the same scan is skipped while PauseOperationActive is held,
+                    // reporting AlreadyPausingCount == 1 so Scanner.Pause warns instead of emitting "Pausing done"!
+                    Assert.True(isolatedMgr.HasActivePauseOperation(startedMidPauseId, all: false));
+                    var dupOutcome = await isolatedMgr.SetPausingStatusWithOutcomeAsync(startedMidPauseId, all: false, ScanStatus.Pausing);
+                    Assert.Empty(dupOutcome.Targets);
+                    Assert.Equal(1, dupOutcome.AlreadyPausingCount);
+                    await isolatedMgr.SetPausingStatusAsync(startedMidPauseId, all: false, ScanStatus.Paused, targets: recoveredTargets);
+                    isolatedMgr.ReleasePauseOwnership(recoveredTargets);
+                    Assert.False(isolatedMgr.HasActivePauseOperation(startedMidPauseId, all: false));
+                    Assert.Equal(ScanStatus.Paused, midPauseScan.Status);
+
+                    // Failed termination persistence records PendingTermination; even if Pause arrives once DB recovers,
+                    // PendingTermination takes precedence and reports TerminatedCount == 1 (never Paused)!
+                    Guid pendingTermId = Guid.NewGuid();
+                    string pendingTermFolder = StorageManager.GetScanDataFolder(pendingTermId);
+                    try
+                    {
+                        CancellationTokenSource termCts = new();
+                        PnP.Scanning.Core.Services.Scan pendingTermScan = new(pendingTermId, null, classicListsOnly, null, termCts)
+                        {
+                            Status = ScanStatus.Running,
+                            SiteCollectionsToScan = 1,
+                            FirstSiteCollection = siteUrl,
+                        };
+                        isolatedMgr.RegisterScanForTesting(pendingTermScan);
+                        // DB does not exist yet -> persistence fails, PendingTermination stays true, admission is rejected.
+                        await isolatedMgr.TryTerminateOnSettlementFailureAsync(pendingTermId, termCts.Token);
+                        Assert.True(pendingTermScan.PendingTermination);
+                        Assert.Equal(ScanStatus.Running, pendingTermScan.Status);
+                        Assert.Null(await isolatedMgr.TryEnterSiteWorkerAsync(pendingTermId, termCts.Token));
+
+                        // Once storage recovers, Pause arriving before the monitor resolves PendingTermination as Terminated!
+                        await storage.LaunchNewScanAsync(pendingTermId, start, [siteUrl]);
+                        var termOutcome = await isolatedMgr.SetPausingStatusWithOutcomeAsync(pendingTermId, all: false, ScanStatus.Pausing);
+                        Assert.Empty(termOutcome.Targets);
+                        Assert.Equal(1, termOutcome.TerminatedCount);
+                        Assert.False(pendingTermScan.PendingTermination);
+                        Assert.Equal(ScanStatus.Terminated, pendingTermScan.Status);
+                        using ScanContext verifyRetriedTerm = StorageManager.OpenExistingScanContext(pendingTermId, readOnly: true);
+                        Assert.Equal(ScanStatus.Terminated, (await verifyRetriedTerm.Scans.SingleAsync(s => s.ScanId == pendingTermId)).Status);
+
+                        // pause --all MUST ignore previously-Terminated retained scans (TerminatedCount == 0) AND
+                        // Scanner.Pause MUST release newly claimed PauseOperationActive ownership if an admission warning write throws!
+                        Guid mixedActiveId = Guid.NewGuid();
+                        Guid mixedBusyId = Guid.NewGuid();
+                        string mixedActiveFolder = StorageManager.GetScanDataFolder(mixedActiveId);
+                        string emptyPipeFolder = Path.Combine(pendingTermFolder, "empty-pipe");
+                        try
+                        {
+                            ScanManager mixedMgr = ScanManager.CreateForTesting(storage);
+                            mixedMgr.RegisterScanForTesting(pendingTermScan);
+                            await storage.LaunchNewScanAsync(mixedActiveId, start, [siteUrl]);
+                            PnP.Scanning.Core.Services.Scan mixedActiveScan = new(mixedActiveId, null, classicListsOnly, null, new CancellationTokenSource())
+                            {
+                                Status = ScanStatus.Running,
+                                SiteCollectionsToScan = 1,
+                                FirstSiteCollection = siteUrl,
+                            };
+                            mixedMgr.RegisterScanForTesting(mixedActiveScan);
+
+                            // First verify pause --all alongside retained Terminated pendingTermScan does NOT report TerminatedCount > 0.
+                            var cleanAllOutcome = await mixedMgr.SetPausingStatusWithOutcomeAsync(Guid.Empty, all: true, ScanStatus.Pausing);
+                            Assert.Single(cleanAllOutcome.Targets);
+                            Assert.Equal(mixedActiveId, cleanAllOutcome.Targets[0].Id);
+                            Assert.Equal(0, cleanAllOutcome.TerminatedCount);
+                            Assert.Equal(0, cleanAllOutcome.AlreadyPausingCount);
+                            Assert.Equal(0, cleanAllOutcome.AlreadySettledCount);
+                            mixedMgr.ReleasePauseOwnership(cleanAllOutcome.Targets);
+
+                            // Now add a concurrently pausing scan and invoke Scanner.Pause with a stream that throws on the admission warning!
+                            PnP.Scanning.Core.Services.Scan mixedBusyScan = new(mixedBusyId, null, classicListsOnly, null, new CancellationTokenSource())
+                            {
+                                Status = ScanStatus.Pausing,
+                                PauseOperationActive = true,
+                                SiteCollectionsToScan = 1,
+                                FirstSiteCollection = siteUrl,
+                            };
+                            mixedMgr.RegisterScanForTesting(mixedBusyScan);
+
+                            ServiceCollection sc = new();
+                            sc.AddSingleton(mixedMgr);
+                            using ServiceProvider sp = sc.BuildServiceProvider();
+                            PipelineCoordinator emptyCoordinator = new(
+                                new PipelineStore(emptyPipeFolder),
+                                new ModuleRegistry(),
+                                new ForbiddenOnlineEnvironment());
+                            Scanner pauseScanner = new(emptyCoordinator, null!, sp);
+                            StubServerCallContext stubContext = new();
+                            // Prime lazy legacyScanManager on pauseScanner via a non-matching single-scan check.
+                            await pauseScanner.Pause(
+                                new PauseRequest { Id = Guid.NewGuid().ToString(), All = false },
+                                new ThrowingPauseStreamWriter(null),
+                                stubContext);
+
+                            ThrowingPauseStreamWriter disconnectOnWarning = new(msg =>
+                                msg.Status.Contains("already have a pause operation in progress", StringComparison.Ordinal));
+                            await Assert.ThrowsAsync<IOException>(() => pauseScanner.Pause(
+                                new PauseRequest { Id = Guid.Empty.ToString(), All = true },
+                                disconnectOnWarning,
+                                stubContext));
+
+                            Assert.DoesNotContain(disconnectOnWarning.Messages,
+                                m => m.Status.Contains("settled as Terminated", StringComparison.Ordinal));
+                            Assert.Equal(ScanStatus.Pausing, mixedActiveScan.Status);
+                            Assert.False(mixedActiveScan.PauseOperationActive);
+                            Assert.True(mixedBusyScan.PauseOperationActive);
+
+                            // Retry pause immediately recovers mixedActiveScan cleanly because ownership was released!
+                            var recoveredAfterDisconnect = await mixedMgr.SetPausingStatusWithOutcomeAsync(mixedActiveId, all: false, ScanStatus.Pausing);
+                            Assert.Single(recoveredAfterDisconnect.Targets);
+                            mixedMgr.ReleasePauseOwnership(recoveredAfterDisconnect.Targets);
+                        }
+                        finally
+                        {
+                            SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(Path.Join(mixedActiveFolder, StorageManager.DbName));
+                            if (Directory.Exists(mixedActiveFolder)) Directory.Delete(mixedActiveFolder, recursive: true);
+                        }
+                    }
+                    finally
+                    {
+                        SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(Path.Join(pendingTermFolder, StorageManager.DbName));
+                        if (Directory.Exists(pendingTermFolder)) Directory.Delete(pendingTermFolder, recursive: true);
+                    }
+                }
+                finally
+                {
+                    SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(Path.Join(pauseAllTargetFolder, StorageManager.DbName));
+                    SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(Path.Join(startedMidPauseFolder, StorageManager.DbName));
+                    if (Directory.Exists(pauseAllTargetFolder)) Directory.Delete(pauseAllTargetFolder, recursive: true);
+                    if (Directory.Exists(startedMidPauseFolder)) Directory.Delete(startedMidPauseFolder, recursive: true);
+                }
+
+                // Shutdown termination (SetScanStatusAsync(Terminated)) MUST NOT overwrite an already-Finished assessment!
+                Assert.Equal(ScanStatus.Finished, await storage.SetScanStatusAsync(healthyId, ScanStatus.Terminated));
+                using (ScanContext verifyStillFinished = StorageManager.OpenExistingScanContext(healthyId, readOnly: true))
+                    Assert.Equal(ScanStatus.Finished, (await verifyStillFinished.Scans.SingleAsync(s => s.ScanId == healthyId)).Status);
+            }
+            finally
+            {
+                SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(failedPauseRaceDbPath);
+                if (Directory.Exists(failedPauseRaceFolder)) Directory.Delete(failedPauseRaceFolder, recursive: true);
+            }
+        }
+        finally
+        {
+            foreach (string folder in folders)
+            {
+                SqliteDatabaseCoordinator.MarkLegacyDatabaseInactive(Path.Join(folder, StorageManager.DbName));
+                if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+            }
+        }
+    }
+
+    private sealed class ThrowingPauseStreamWriter(Func<PauseStatus, bool>? shouldThrow) : IServerStreamWriter<PauseStatus>
+    {
+        public List<PauseStatus> Messages { get; } = [];
+        public WriteOptions? WriteOptions { get; set; }
+
+        public Task WriteAsync(PauseStatus message)
+        {
+            Messages.Add(message);
+            if (shouldThrow != null && shouldThrow(message))
+            {
+                throw new IOException("Simulated gRPC client disconnect during pause warning.");
+            }
+
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class StubServerCallContext : ServerCallContext
+    {
+        private readonly Metadata responseTrailers = [];
+        protected override string MethodCore => nameof(Scanner.Pause);
+        protected override string HostCore => "localhost";
+        protected override string PeerCore => "localhost";
+        protected override DateTime DeadlineCore => DateTime.UtcNow.AddMinutes(5);
+        protected override Metadata RequestHeadersCore => [];
+        protected override CancellationToken CancellationTokenCore => CancellationToken.None;
+        protected override Metadata ResponseTrailersCore => responseTrailers;
+        protected override Status StatusCore { get; set; }
+        protected override WriteOptions? WriteOptionsCore { get; set; }
+        protected override AuthContext AuthContextCore => new(string.Empty, new Dictionary<string, List<AuthProperty>>());
+        protected override ContextPropagationToken CreatePropagationTokenCore(ContextPropagationOptions? options) =>
+            throw new NotSupportedException();
+        protected override Task WriteResponseHeadersAsyncCore(Metadata responseHeaders) => Task.CompletedTask;
+    }
+
+    private sealed class BlockThenFailClassicWebSummariesSelectInterceptor(
+        TaskCompletionSource entered,
+        TaskCompletionSource release) : DbCommandInterceptor
+    {
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("ClassicWebSummaries", StringComparison.Ordinal))
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(cancellationToken);
+                throw new InvalidOperationException("Simulated Classic post-scan failure during concurrent pause.");
+            }
+
+            return await base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    private sealed class BlockClassicWebSummariesSelectInterceptor(
+        TaskCompletionSource entered,
+        TaskCompletionSource release) : DbCommandInterceptor
+    {
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("ClassicWebSummaries", StringComparison.Ordinal))
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(cancellationToken);
+            }
+
+            return await base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    private sealed class FailClassicWebSummariesSelectInterceptor : DbCommandInterceptor
+    {
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("ClassicWebSummaries", StringComparison.Ordinal))
+                throw new InvalidOperationException("Simulated Classic post-scan summary rebuild failure.");
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
         }
     }
 

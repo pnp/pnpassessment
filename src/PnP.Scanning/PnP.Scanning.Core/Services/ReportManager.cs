@@ -225,11 +225,20 @@ namespace PnP.Scanning.Core.Services
                         "re-run report generation to rebuild the compatibility tables.");
                 }
 
-                if (await dbContext.Properties.AsNoTracking().AnyAsync(
+                bool isClassicMode = string.Equals(
+                    scan.CLIMode,
+                    Mode.Classic.ToString(),
+                    StringComparison.OrdinalIgnoreCase);
+                bool hasIncompletePostScan =
+                    (isClassicMode && scan.PostScanStatus is SiteWebStatus.Failed or SiteWebStatus.Running) ||
+                    (!isClassicMode && scan.Status == ScanStatus.Paused &&
+                     scan.PostScanStatus is SiteWebStatus.Failed or SiteWebStatus.Running);
+                if (hasIncompletePostScan ||
+                    await dbContext.Properties.AsNoTracking().AnyAsync(
                         p => p.ScanId == scanId && p.Name == StorageManager.ClassicPostScanInProgressProperty))
                 {
                     throw new InvalidOperationException(
-                        $"Legacy Classic post-scan summary rebuild for assessment {scanId} is incomplete (interrupted post-scan); " +
+                        $"Post-scan summary rebuild for assessment {scanId} is incomplete (interrupted post-scan); " +
                         "restart the assessment to finish consolidation before exporting.");
                 }
 

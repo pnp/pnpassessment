@@ -134,9 +134,46 @@ internal sealed partial class PipelineStore
         return string.Concat(text.AsSpan(0, keep), suffix);
     }
 
+    private static int sqliteSupportsOctetLength = -1; // -1 = unknown, 0 = < 3.43, 1 = >= 3.43
+
+    internal static bool SupportsOctetLength(DbConnection connection, DbTransaction? transaction = null)
+    {
+        int cached = Volatile.Read(ref sqliteSupportsOctetLength);
+        if (cached >= 0) return cached == 1;
+
+        bool openedHere = connection.State != System.Data.ConnectionState.Open;
+        if (openedHere) connection.Open();
+        try
+        {
+            using DbCommand cmd = connection.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = "SELECT sqlite_version();";
+            string? raw = cmd.ExecuteScalar() as string;
+            bool supported = IsOctetLengthSupportedVersion(raw);
+            Volatile.Write(ref sqliteSupportsOctetLength, supported ? 1 : 0);
+            return supported;
+        }
+        finally
+        {
+            if (openedHere) connection.Close();
+        }
+    }
+
+    internal static bool IsOctetLengthSupportedVersion(string? sqliteVersion)
+    {
+        if (string.IsNullOrWhiteSpace(sqliteVersion)) return false;
+        string[] parts = sqliteVersion.Split('.');
+        return parts.Length >= 2 &&
+               int.TryParse(parts[0], out int major) &&
+               int.TryParse(parts[1], out int minor) &&
+               (major > 3 || (major == 3 && minor >= 43));
+    }
+
     /// <summary>
-    /// Creates the SQLite record-header-only sizing command using <c>octet_length(...)</c> (never <c>length(TEXT)</c>
-    /// which walks UTF-8 code points across overflow pages, and never trailing <c>Length</c>).
+    /// Creates the SQLite sizing command: uses record-header-only <c>octet_length(...)</c> on SQLite &gt;= 3.43
+    /// (zero overflow-page reads / zero UTF-8 code-point scans) and falls back to <c>length("RawBytes")</c> +
+    /// <c>length(CAST(... AS BLOB))</c> on older SQLite builds (paired with early reader stop in
+    /// <see cref="SelectPrefixBatchFromDatabaseAsync"/> so large text rows are never repeatedly materialized).
     /// </summary>
     internal static DbCommand BuildPrefixLengthCommand(
         DbConnection connection,
@@ -144,18 +181,33 @@ internal sealed partial class PipelineStore
         string identityPrefix,
         string upper,
         string? afterIdentity,
-        int maxBatchRows)
+        int maxBatchRows,
+        bool? useOctetLength = null,
+        DbTransaction? transaction = null)
     {
-        DbCommand cmd = connection.CreateCommand();
-        if (afterIdentity == null)
-        {
-            cmd.CommandText =
-                """
-                SELECT
+        bool octetLength = useOctetLength ?? SupportsOctetLength(connection, transaction);
+        string projections = octetLength
+            ? """
                     octet_length("RawBytes"),
                     octet_length("MetadataJson"),
                     octet_length("AcquisitionError"),
                     octet_length("SourceIdentity")
+              """
+            : """
+                    length("RawBytes"),
+                    length(CAST("MetadataJson" AS BLOB)),
+                    length(CAST("AcquisitionError" AS BLOB)),
+                    length(CAST("SourceIdentity" AS BLOB))
+              """;
+
+        DbCommand cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        if (afterIdentity == null)
+        {
+            cmd.CommandText =
+                $"""
+                SELECT
+                {projections}
                 FROM "SourceObservations"
                 WHERE "SnapshotId" = $snapshotId
                   AND "SourceIdentity" COLLATE BINARY >= $prefix
@@ -168,12 +220,9 @@ internal sealed partial class PipelineStore
         else
         {
             cmd.CommandText =
-                """
+                $"""
                 SELECT
-                    octet_length("RawBytes"),
-                    octet_length("MetadataJson"),
-                    octet_length("AcquisitionError"),
-                    octet_length("SourceIdentity")
+                {projections}
                 FROM "SourceObservations"
                 WHERE "SnapshotId" = $snapshotId
                   AND "SourceIdentity" COLLATE BINARY > $after
@@ -190,57 +239,57 @@ internal sealed partial class PipelineStore
         return cmd;
     }
 
-    internal static async Task<List<PrefixRowSize>> ReadPrefixRowSizesAsync(
+    /// <summary>
+    /// Streams candidate row byte lengths from SQLite and stops reading immediately once <paramref name="maxBatchBytes"/>
+    /// is reached (always admitting at least one row so single oversized observations still progress).
+    /// </summary>
+    internal static async Task<(int SelectedCount, bool HasMoreRows)> SelectPrefixBatchFromDatabaseAsync(
         ScanContext db,
         Guid snapshotId,
         string identityPrefix,
         string upper,
         string? afterIdentity,
         int maxBatchRows,
-        CancellationToken token)
+        long maxBatchBytes,
+        CancellationToken token,
+        bool? useOctetLength = null)
     {
         DbConnection conn = db.Database.GetDbConnection();
-        using DbCommand cmd = BuildPrefixLengthCommand(conn, snapshotId, identityPrefix, upper, afterIdentity, maxBatchRows);
-        cmd.Transaction = db.Database.CurrentTransaction is { } tx
-            ? Microsoft.EntityFrameworkCore.Storage.DbContextTransactionExtensions.GetDbTransaction(tx)
+        DbTransaction? tx = db.Database.CurrentTransaction is { } currentTx
+            ? Microsoft.EntityFrameworkCore.Storage.DbContextTransactionExtensions.GetDbTransaction(currentTx)
             : null;
-        List<PrefixRowSize> sizes = new(maxBatchRows);
+        using DbCommand cmd = BuildPrefixLengthCommand(
+            conn,
+            snapshotId,
+            identityPrefix,
+            upper,
+            afterIdentity,
+            maxBatchRows,
+            useOctetLength,
+            tx);
+        int selectedCount = 0;
+        long batchBytes = 0;
+        int readCount = 0;
         using DbDataReader reader = await cmd.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token))
         {
-            sizes.Add(new PrefixRowSize(
+            readCount++;
+            PrefixRowSize size = new(
                 reader.IsDBNull(0) ? 0L : reader.GetInt64(0),
                 reader.IsDBNull(1) ? 0L : reader.GetInt64(1),
                 reader.IsDBNull(2) ? 0L : reader.GetInt64(2),
-                reader.IsDBNull(3) ? 0L : reader.GetInt64(3)));
-        }
-
-        return sizes;
-    }
-
-    /// <summary>
-    /// Selects the exact prefix batch count from candidate payload + text memory lengths BEFORE materializing rows,
-    /// enforcing <paramref name="maxBatchBytes"/> strictly while still allowing a single oversized row to progress.
-    /// </summary>
-    private static (int SelectedCount, bool StoppedEarlyByBytes) SelectPrefixBatchCount(
-        IReadOnlyList<PrefixRowSize> lengths,
-        long maxBatchBytes)
-    {
-        int selectedCount = 0;
-        long batchBytes = 0;
-        for (int i = 0; i < lengths.Count; i++)
-        {
-            long rowBytes = lengths[i].EstimatedMemoryBytes;
+                reader.IsDBNull(3) ? 0L : reader.GetInt64(3));
+            long rowBytes = size.EstimatedMemoryBytes;
             if (selectedCount > 0 && batchBytes + rowBytes > maxBatchBytes)
                 return (selectedCount, true);
 
             selectedCount++;
             batchBytes += rowBytes;
             if (batchBytes >= maxBatchBytes)
-                return (selectedCount, i + 1 < lengths.Count);
+                return (selectedCount, true);
         }
 
-        return (selectedCount, false);
+        return (selectedCount, readCount >= maxBatchRows);
     }
 
     internal string DatabasePath(Guid assessmentId)
@@ -511,8 +560,7 @@ internal sealed partial class PipelineStore
             while (true)
             {
                 List<SourceRecord> batch = new();
-                int candidateCount;
-                bool stoppedEarlyByBytes;
+                bool hasMoreRows;
                 using (await store.EnterReadAsync(assessmentId, cancellationToken))
                 using (var db = store.CreateContext(assessmentId, readOnly: true))
                 await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
@@ -521,12 +569,10 @@ internal sealed partial class PipelineStore
                     ValidateSeal(seal, pinned!);
                     IQueryable<SourceObservationRow> rangeQuery = BuildPrefixBatchQuery(
                         db, snapshotId, identityPrefix, upper, afterIdentity);
-                    // Step 1: Project SQLite record-header octet_length(...) (RawBytes + MetadataJson +
-                    // AcquisitionError + SourceIdentity) without traversing overflow pages or UTF-8 code points.
-                    List<PrefixRowSize> lengths = await ReadPrefixRowSizesAsync(
-                        db, snapshotId, identityPrefix, upper, afterIdentity, maxBatchRows, cancellationToken);
-                    candidateCount = lengths.Count;
-                    (int selectedCount, stoppedEarlyByBytes) = SelectPrefixBatchCount(lengths, maxBatchBytes);
+                    // Step 1: Stream candidate byte sizes (header-only octet_length on SQLite >= 3.43, or early-stopping
+                    // BLOB-cast length fallback on older SQLite builds) and stop reading once maxBatchBytes is reached.
+                    (int selectedCount, hasMoreRows) = await SelectPrefixBatchFromDatabaseAsync(
+                        db, snapshotId, identityPrefix, upper, afterIdentity, maxBatchRows, maxBatchBytes, cancellationToken);
 
                     if (selectedCount > 0)
                     {
@@ -552,7 +598,7 @@ internal sealed partial class PipelineStore
                     yield return item;
                 }
 
-                if (batch.Count == 0 || (!stoppedEarlyByBytes && candidateCount < maxBatchRows)) break;
+                if (batch.Count == 0 || !hasMoreRows) break;
                 afterIdentity = batch[^1].SourceIdentity;
             }
 

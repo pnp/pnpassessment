@@ -490,10 +490,28 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
             afterIdentity: "AuditPage:0|0010",
             maxBatchRows: 32);
         output.WriteLine($"[SQL] {template.CommandText}");
-        // Verify SQLite header-only octet_length(...) is projected for RawBytes & AcquisitionError (never length(TEXT)
-        // which scans UTF-8 code points across overflow pages, never trailing Length, and never IS NOT NULL).
-        Assert.Contains("octet_length(\"RawBytes\")", template.CommandText, StringComparison.Ordinal);
-        Assert.Contains("octet_length(\"AcquisitionError\")", template.CommandText, StringComparison.Ordinal);
+        // Verify SQLite >= 3.43 uses header-only octet_length(...) and SQLite < 3.43 fallback uses length("RawBytes")
+        // + length(CAST(... AS BLOB)) (never length(TEXT) code-point walk, never Length, and never IS NOT NULL).
+        Assert.True(PipelineStore.IsOctetLengthSupportedVersion("3.43.0"));
+        Assert.True(PipelineStore.IsOctetLengthSupportedVersion("3.50.4"));
+        Assert.False(PipelineStore.IsOctetLengthSupportedVersion("3.42.0"));
+
+        using System.Data.Common.DbCommand modernTemplate = PipelineStore.BuildPrefixLengthCommand(
+            db.Database.GetDbConnection(), snapshot, prefix, upper, afterIdentity: "AuditPage:0|0010", maxBatchRows: 32, useOctetLength: true);
+        Assert.Contains("octet_length(\"RawBytes\")", modernTemplate.CommandText, StringComparison.Ordinal);
+        Assert.Contains("octet_length(\"AcquisitionError\")", modernTemplate.CommandText, StringComparison.Ordinal);
+
+        using System.Data.Common.DbCommand fallbackTemplate = PipelineStore.BuildPrefixLengthCommand(
+            db.Database.GetDbConnection(), snapshot, prefix, upper, afterIdentity: "AuditPage:0|0010", maxBatchRows: 32, useOctetLength: false);
+        Assert.Contains("length(\"RawBytes\")", fallbackTemplate.CommandText, StringComparison.Ordinal);
+        Assert.Contains("length(CAST(\"AcquisitionError\" AS BLOB))", fallbackTemplate.CommandText, StringComparison.Ordinal);
+        Assert.DoesNotContain("octet_length", fallbackTemplate.CommandText, StringComparison.OrdinalIgnoreCase);
+
+        bool runtimeSupportsOctet = PipelineStore.SupportsOctetLength(db.Database.GetDbConnection());
+        if (runtimeSupportsOctet)
+            Assert.Contains("octet_length(\"RawBytes\")", template.CommandText, StringComparison.Ordinal);
+        else
+            Assert.Contains("length(CAST(\"AcquisitionError\" AS BLOB))", template.CommandText, StringComparison.Ordinal);
         Assert.DoesNotContain("\"Length\"", template.CommandText, StringComparison.Ordinal);
         Assert.DoesNotContain("IS NOT NULL", template.CommandText, StringComparison.OrdinalIgnoreCase);
 
@@ -538,6 +556,12 @@ public sealed class PipelineStoreWalCheckpointTests(ITestOutputHelper output)
 
         Assert.Contains("SeekGT", opcodes);
         Assert.DoesNotContain("SeekGE", opcodes);
+
+        // Verify the SQLite < 3.43 fallback executes cleanly against SQLite and honors maxBatchBytes early stop.
+        (int fallbackSelected, bool fallbackHasMore) = await PipelineStore.SelectPrefixBatchFromDatabaseAsync(
+            db, snapshot, prefix, upper, afterIdentity: null, maxBatchRows: 32, maxBatchBytes: 1024, CancellationToken.None, useOctetLength: false);
+        Assert.Equal(0, fallbackSelected);
+        Assert.False(fallbackHasMore);
     }
 
     /// <summary>
