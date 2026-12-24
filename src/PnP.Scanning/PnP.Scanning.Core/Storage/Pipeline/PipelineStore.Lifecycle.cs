@@ -252,6 +252,13 @@ internal sealed partial class PipelineStore
                     new VersionedJson(savedRoot.CheckpointJson).Value.GetProperty("manifestDigest").GetString() !=
                     snapshot.ManifestDigest)
                     throw new SnapshotIntegrityException("Sealed collection differs from the pipeline checkpoint.");
+                DateTime maxExisting = await db.PhaseRuns.AsNoTracking()
+                    .Where(x => x.AssessmentId == root.AssessmentId)
+                    .Select(x => (DateTime?)x.CreatedAtUtc)
+                    .MaxAsync(token) ?? DateTime.MinValue;
+                DateTime createdAt = DateTime.UtcNow;
+                if (createdAt <= maxExisting)
+                    createdAt = maxExisting.AddTicks(1);
                 PhaseRunRow? child = new PhaseRunRow
                 {
                     RunId = id,
@@ -266,7 +273,7 @@ internal sealed partial class PipelineStore
                     RuleVersion = root.RuleVersion,
                     ParametersJson = (settings with { CollectionOptionsJson = null }).Serialize(),
                     TotalRecords = manifest.MemberCount,
-                    CreatedAtUtc = DateTime.UtcNow,
+                    CreatedAtUtc = createdAt,
                 };
                 db.PhaseRuns.Add(child);
                 db.AnalysisRuns.Add(
@@ -286,9 +293,29 @@ internal sealed partial class PipelineStore
             token);
 
     /// <summary>
-    /// Queues only paused or terminated roots while preserving fixed input and committed phase progress.
+    /// Returns true if the given snapshot has already been durably sealed.
     /// </summary>
-    internal Task<bool> QueueRestartAsync(Guid assessmentId, Guid rootId, int threads, CancellationToken token) =>
+    internal async Task<bool> IsSnapshotSealedAsync(Guid assessmentId, Guid snapshotId, CancellationToken token = default)
+    {
+        using (await EnterReadAsync(assessmentId, token))
+        using (ScanContext db = CreateContext(assessmentId, readOnly: true))
+        {
+            SourceSnapshotRow? snapshot = await db.SourceSnapshots.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.SnapshotId == snapshotId && x.AssessmentId == assessmentId, token);
+            return snapshot?.IsSealed == true;
+        }
+    }
+
+    /// <summary>
+    /// Queues only paused or terminated roots while preserving fixed input and committed phase progress, returning the
+    /// committed root row so the caller can launch it without a second cancellable database read.
+    /// </summary>
+    internal Task<PhaseRunRow> QueueRestartAsync(
+        Guid assessmentId,
+        Guid rootId,
+        int threads,
+        CancellationToken token,
+        string? upgradeRuleVersion = null) =>
         WriteAsync(
             assessmentId,
             async db =>
@@ -327,7 +354,70 @@ internal sealed partial class PipelineStore
                     }
                 }
 
-                foreach (PhaseRunRow? run in runs.Where(x => x.Status != ScanStatus.Finished))
+                if (upgradeRuleVersion != null)
+                {
+                    if (root.Kind != PhaseKind.Pipeline)
+                        throw new InvalidOperationException(
+                            "In-place rule version upgrade on restart is only valid for combined pipeline roots.");
+                    if (snapshot.IsSealed)
+                    {
+                        // Validate the original sealed collection-to-analysis checkpoint binding BEFORE mutating
+                        // root or retiring prior analysis state so tampered/inconsistent DBs fail closed unchanged.
+                        if (root.CurrentPhase != PhaseKind.Analysis ||
+                            root.CheckpointJson == null ||
+                            !new VersionedJson(root.CheckpointJson).Value.TryGetProperty("manifestDigest", out System.Text.Json.JsonElement digestEl) ||
+                            digestEl.ValueKind != System.Text.Json.JsonValueKind.String ||
+                            digestEl.GetString() != snapshot.ManifestDigest)
+                            throw new SnapshotIntegrityException(
+                                "Sealed collection differs from the pipeline checkpoint.");
+
+                        // Leave any prior pre-upgrade analysis child terminated (never resumed or mixed) and reserve a
+                        // fresh AnalysisRunId on the exact same Pipeline root so PrepareAnalysisChildAsync executes a
+                        // clean new-rule pass while preserving the single root listing, collection issue counts, durable
+                        // completion notification, and crash-safe post-analysis materialization recovery.
+                        foreach (PhaseRunRow priorAnalysis in runs.Where(
+                                     x => x.ParentRunId == rootId && x.Kind == PhaseKind.Analysis))
+                        {
+                            if (priorAnalysis.Status is ScanStatus.Queued or ScanStatus.Running or ScanStatus.Pausing or ScanStatus.Paused)
+                            {
+                                priorAnalysis.Status = ScanStatus.Terminated;
+                                priorAnalysis.EndedAtUtc ??= DateTime.UtcNow;
+                            }
+                        }
+
+                        PipelineRunSettings current = PipelineRunSettings.Read(root);
+                        int effectiveThreads = threads > 0 ? threads : current.Threads;
+                        root.RuleVersion = upgradeRuleVersion;
+                        root.ParametersJson = (current with
+                        {
+                            AnalysisRunId = Guid.NewGuid(),
+                            Threads = effectiveThreads,
+                            CollectionOptionsJson = null,
+                        }).Serialize();
+                        root.CompletedRecords = 0;
+                        root.TotalRecords = 0;
+                        root.ErrorCount = 0;
+                        root.LastError = null;
+                        root.Status = ScanStatus.Queued;
+                        root.EndedAtUtc = null;
+                        await UpdateAssessmentAsync(db, assessmentId, ScanStatus.Queued, token);
+                        return root;
+                    }
+
+                    if (root.CurrentPhase != PhaseKind.Collection ||
+                        await db.AnalysisRuns.AsNoTracking().AnyAsync(x => x.SnapshotId == root.SnapshotId, token))
+                        throw new InvalidOperationException(
+                            "Rule version upgrade before snapshot sealing requires collection phase with no analysis runs.");
+                    root.RuleVersion = upgradeRuleVersion;
+                }
+
+                Guid? activeAnalysisId = PipelineRunSettings.Read(root).AnalysisRunId;
+                foreach (PhaseRunRow? run in runs.Where(x =>
+                             x.Status != ScanStatus.Finished &&
+                             (x.ParentRunId == null ||
+                              x.Kind != PhaseKind.Analysis ||
+                              !activeAnalysisId.HasValue ||
+                              x.RunId == activeAnalysisId.Value)))
                 {
                     run.Status = ScanStatus.Queued;
                     run.EndedAtUtc = null;
@@ -336,7 +426,7 @@ internal sealed partial class PipelineStore
                 }
 
                 await UpdateAssessmentAsync(db, assessmentId, ScanStatus.Queued, token);
-                return true;
+                return root;
             },
             token);
 
@@ -375,11 +465,15 @@ internal sealed partial class PipelineStore
                 if (root.ParentRunId != null ||
                     status is not (ScanStatus.Finished or ScanStatus.Paused or ScanStatus.Terminated))
                     throw new InvalidOperationException("Invalid pipeline settlement.");
-                if (status == ScanStatus.Finished && (children.Any(x => x.Status != ScanStatus.Finished) ||
+                Guid? activeAnalysisId = PipelineRunSettings.Read(root).AnalysisRunId;
+                List<PhaseRunRow> activeChildren = children
+                    .Where(x => x.Kind != PhaseKind.Analysis || !activeAnalysisId.HasValue || x.RunId == activeAnalysisId.Value)
+                    .ToList();
+                if (status == ScanStatus.Finished && (activeChildren.Any(x => x.Status != ScanStatus.Finished) ||
                                                       root.Kind != PhaseKind.Pipeline &&
                                                       root.Status != ScanStatus.Finished))
                     throw new InvalidOperationException("Cannot finish an incomplete phase.");
-                foreach (PhaseRunRow? run in children.Append(root)
+                foreach (PhaseRunRow? run in activeChildren.Append(root)
                              .Where(x => x == root || x.Status != ScanStatus.Finished))
                 {
                     run.Status = status;

@@ -32,7 +32,10 @@ internal sealed record ClassicCompatibilityPayload(
 internal sealed record ClassicCompatibilityScopePayload(
     ClassicCollectionScope Scope,
     ClassicPageDiscovery[] ScopeDiscovery,
-    Guid[]? AuditChunkObservationIds = null);
+    Guid[]? AuditChunkObservationIds = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    long UnrecognizedAuditRecordCount = 0);
 
 /// <summary>Single-Web compatibility publication row so analysis finalization, materialization, and export stay O(1 Web) in RAM.</summary>
 internal sealed record ClassicCompatibilityWebPayload(
@@ -141,12 +144,14 @@ internal static class ClassicCompatibility
     internal static AnalysisReportRow CreateScopeReportRow(
         ClassicCollectionScope scope,
         DiscoveryEvidence[] scopeDiscovery,
-        IReadOnlyList<Guid>? auditChunkObservationIds = null)
+        IReadOnlyList<Guid>? auditChunkObservationIds = null,
+        long unrecognizedAuditRecordCount = 0)
     {
         ClassicCompatibilityScopePayload payload = new(
             scope,
             scopeDiscovery.Select(DiscoveryEvidenceMapper.ToLegacy).ToArray(),
-            auditChunkObservationIds?.ToArray());
+            auditChunkObservationIds?.ToArray(),
+            unrecognizedAuditRecordCount);
         return new(ScopeKind, "assessment", 0, VersionedJson.From(payload));
     }
 
@@ -209,7 +214,7 @@ internal static class ClassicCompatibility
                 continue;
             }
 
-            PageIdentity owner = owners[AddressKey(page.SiteUrl, page.WebUrl, page.PageUrl)];
+            PageIdentity owner = owners[AddressKey(page.SiteUrl, page.WebUrl, page.PageUrl, identity.ObjectKind)];
             if (owner != identity)
             {
                 left.Add(ClassicPageOmission.Of(page, identity, ClassicPageOmission.SharedAddress, owner));
@@ -223,9 +228,23 @@ internal static class ClassicCompatibility
         return legacy.ToArray();
     }
 
-    /// <summary>Builds the historical report key: site and web without case, path without case, query and fragment unchanged.</summary>
-    internal static (string Site, string Web, string Url) AddressKey(string siteUrl, string webUrl, string pageUrl) =>
-        (siteUrl.ToUpperInvariant(), webUrl.ToUpperInvariant(), ClassicPageAuditAnalysis.LocatorKey(pageUrl));
+    /// <summary>
+    /// Builds the report address-ownership key: URI-normalized for URI-addressed <see cref="PageObjectKind.ListItem"/>
+    /// rows (matching audit join semantics so encoding-equivalent Posts display forms never double-count usage) and
+    /// literal path-case for decoded physical <see cref="PageObjectKind.File"/> rows (so <c>A%20B</c> and <c>A B</c>
+    /// stay distinct).
+    /// </summary>
+    internal static (string Site, string Web, string Url) AddressKey(
+        string siteUrl,
+        string webUrl,
+        string pageUrl,
+        PageObjectKind objectKind = PageObjectKind.File) =>
+        (
+            siteUrl.ToUpperInvariant(),
+            webUrl.ToUpperInvariant(),
+            objectKind == PageObjectKind.ListItem
+                ? ClassicPageAuditAnalysis.AuditUriKey(pageUrl)
+                : ClassicPageAuditAnalysis.LocatorKey(pageUrl));
 
     /// <summary>
     /// Names the one native identity that keeps the report row for each legacy URL key: the lowest content key, so the
@@ -238,7 +257,7 @@ internal static class ClassicCompatibility
         foreach ((PageIdentity identity, string siteUrl, string webUrl, string? pageUrl) in pages)
         {
             if (string.IsNullOrWhiteSpace(pageUrl)) continue;
-            (string Site, string Web, string Url) key = AddressKey(siteUrl, webUrl, pageUrl);
+            (string Site, string Web, string Url) key = AddressKey(siteUrl, webUrl, pageUrl, identity.ObjectKind);
             if (!owners.TryGetValue(key, out PageIdentity? owner) ||
                 string.CompareOrdinal(identity.Key, owner.Key) < 0)
                 owners[key] = identity;

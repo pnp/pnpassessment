@@ -269,6 +269,7 @@ internal static class ClassicReportCsvProjection
                     stream.Scope,
                     effectiveUsageStatus,
                     stream.AuditLookup,
+                    stream.TryClaimListItemAuditKey,
                     webPayload,
                     measurements,
                     out ClassicPageOmission[] omitted);
@@ -437,7 +438,8 @@ internal static class ClassicReportCsvProjection
                 physicalAspxCount,
                 omittedPageCount,
                 usageStatus,
-                skipReason),
+                skipReason,
+                stream.UnrecognizedAuditRecordCount),
             token);
     }
 
@@ -448,6 +450,7 @@ internal static class ClassicReportCsvProjection
         Contracts.Module.ClassicCollectionScope scope,
         string usageQueryStatus,
         Func<string, string?, string?, AggregatedAuditUsage?>? auditLookup,
+        Func<string, string, bool>? tryClaimListItemKey,
         ClassicCompatibilityWebPayload webPayload,
         IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements> measurements,
         out ClassicPageOmission[] omitted)
@@ -501,7 +504,11 @@ internal static class ClassicReportCsvProjection
                 continue;
             }
 
-            PageIdentity owner = owners[ClassicCompatibility.AddressKey(row.SiteUrl, row.WebUrl, row.PageUrl)];
+            PageIdentity owner = owners[ClassicCompatibility.AddressKey(
+                row.SiteUrl,
+                row.WebUrl,
+                row.PageUrl,
+                row.Identity.ObjectKind)];
             if (owner != row.Identity)
             {
                 left.Add(ClassicPageOmission.Of(row, ClassicPageOmission.SharedAddress, owner));
@@ -512,9 +519,10 @@ internal static class ClassicReportCsvProjection
         }
 
         Contracts.Web.WebFacts web = webPayload.Web;
-        foreach (ClassicPageCsvRow row in kept)
+        ClassicPageCsvRow[] orderedKept = kept.OrderBy(row => row.ContentKey, StringComparer.Ordinal).ToArray();
+        foreach (ClassicPageCsvRow row in orderedKept)
         {
-            ApplyAggregatedUsage(row, scope, usageQueryStatus, auditLookup);
+            ApplyAggregatedUsage(row, scope, usageQueryStatus, auditLookup, tryClaimListItemKey);
             bool sameWeb = web.SiteCollectionId == row.SiteCollectionId && web.WebId == row.WebId;
             row.CanModernizeReadState = sameWeb ? web.CanModernizeState.Status : "NotAcquired";
             row.WebHomeFallbackReadState = sameWeb ? web.HomeFallbackState.Status : "NotAcquired";
@@ -525,23 +533,32 @@ internal static class ClassicReportCsvProjection
         }
 
         omitted = left.OrderBy(row => row.ContentKey, StringComparer.Ordinal).ToArray();
-        return kept.OrderBy(row => row.ContentKey, StringComparer.Ordinal).ToArray();
+        return orderedKept;
     }
 
     private static void ApplyAggregatedUsage(
         ClassicPageCsvRow row,
         Contracts.Module.ClassicCollectionScope scope,
         string queryStatus,
-        Func<string, string?, string?, AggregatedAuditUsage?>? auditLookup)
+        Func<string, string?, string?, AggregatedAuditUsage?>? auditLookup,
+        Func<string, string, bool>? tryClaimListItemKey)
     {
         row.AuditWindowStart = scope.AuditWindowStart;
         row.AuditWindowEnd = scope.AuditWindowEnd;
         row.UsageQueryStatus = queryStatus;
         if (auditLookup == null) return;
         string? locator = CanonicalPageAuditLocator(row.SiteUrl, row.PageUrl);
-        string? absoluteKey = locator == null ? null : ClassicPageAuditAnalysis.LocatorKey(locator);
-        AggregatedAuditUsage? stats = auditLookup(row.SiteUrl, absoluteKey, null);
-        if (row.ObjectKind == nameof(PageObjectKind.ListItem) && stats == null)
+        bool isListItem = row.ObjectKind == nameof(PageObjectKind.ListItem);
+        string? absoluteKey = locator == null
+            ? null
+            : isListItem
+                ? ClassicPageAuditAnalysis.AuditUriKey(locator)
+                : ClassicPageAuditAnalysis.PhysicalPageAuditKey(locator, row.SiteUrl);
+        AggregatedAuditUsage? stats = null;
+        if (absoluteKey != null &&
+            (!isListItem || tryClaimListItemKey == null || tryClaimListItemKey(row.SiteUrl, absoluteKey)))
+            stats = auditLookup(row.SiteUrl, absoluteKey, null);
+        if (isListItem && stats == null)
         {
             row.UsageAttributionState = "ItemLocatorNotObserved";
             return;
@@ -691,6 +708,42 @@ internal static class ClassicReportCsvProjection
         };
         return message == null || string.IsNullOrEmpty(reason) ? message : message + ". Reason: " + reason;
     }
+
+    /// <summary>
+    /// Reads how many Purview audit log records could not be recognized or attributed to a page during the export in
+    /// this folder for this assessment. A missing summary, or one written for another assessment, counts as none.
+    /// </summary>
+    internal static long ReadUnrecognizedAuditRecordCount(string directory, Guid assessmentId)
+    {
+        string path = Path.Combine(directory, SummaryJson);
+        if (!File.Exists(path)) return 0;
+        try
+        {
+            using JsonDocument summary = JsonDocument.Parse(File.ReadAllText(path));
+            JsonElement root = summary.RootElement;
+            return root.ValueKind == JsonValueKind.Object &&
+                   root.TryGetProperty(nameof(PageExportSummary.ScanId), out JsonElement scan) &&
+                   scan.ValueKind == JsonValueKind.String && scan.TryGetGuid(out Guid id) && id == assessmentId &&
+                   root.TryGetProperty(nameof(PageExportSummary.UnrecognizedAuditRecordCount), out JsonElement count) &&
+                   count.ValueKind == JsonValueKind.Number && count.TryGetInt64(out long value) && value > 0
+                ? value
+                : 0;
+        }
+        catch (Exception error) when (error is IOException or JsonException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// Words one export warning when Purview audit records could not be recognized or attributed to a page.
+    /// </summary>
+    internal static string? UnrecognizedAuditWarning(long unrecognizedCount) =>
+        unrecognizedCount <= 0
+            ? null
+            : $"{unrecognizedCount} Purview audit log record(s) could not be recognized or attributed to a page. " +
+              "Check the assessment log for details and please report this issue at " +
+              "https://github.com/pnp/pnpassessment/issues";
 
     /// <summary>
     /// Derives the export-wide usage state from the stored usage queries: <c>skipped</c> when usage was left out on
@@ -890,7 +943,11 @@ internal static class ClassicReportCsvProjection
                 continue;
             }
 
-            PageIdentity owner = owners[ClassicCompatibility.AddressKey(row.SiteUrl, row.WebUrl, row.PageUrl)];
+            PageIdentity owner = owners[ClassicCompatibility.AddressKey(
+                row.SiteUrl,
+                row.WebUrl,
+                row.PageUrl,
+                row.Identity.ObjectKind)];
             if (owner != row.Identity)
             {
                 left.Add(ClassicPageOmission.Of(row, ClassicPageOmission.SharedAddress, owner));
@@ -901,9 +958,13 @@ internal static class ClassicReportCsvProjection
         }
 
         UsageIndex usage = UsageIndex.Create(source);
-        foreach (ClassicPageCsvRow row in kept)
+        HashSet<string> claimedListItemKeys = new(StringComparer.Ordinal);
+        foreach (ClassicPageCsvRow row in kept
+                     .OrderBy(r => r.SiteUrl, AnalysisReportDigest.Utf8Ordinal)
+                     .ThenBy(r => r.WebUrl, AnalysisReportDigest.Utf8Ordinal)
+                     .ThenBy(r => r.ContentKey, StringComparer.Ordinal))
         {
-            ApplyUsage(row, source, usage);
+            ApplyUsage(row, source, usage, (site, key) => claimedListItemKeys.Add(OwnerScopedAuditKey(site, key)));
             Contracts.Web.WebFacts? web = source.Publication.Webs.SingleOrDefault(web =>
                 web.SiteCollectionId == row.SiteCollectionId && web.WebId == row.WebId);
             row.CanModernizeReadState = web?.CanModernizeState.Status ?? "NotAcquired";
@@ -992,31 +1053,45 @@ internal static class ClassicReportCsvProjection
     /// Joins usage to the exact content locator including the Posts item query, never to its shared renderer.
     /// Failed, skipped and uncollected queries retain null counts; partial counts remain explicitly labelled partial.
     /// </summary>
-    private static void ApplyUsage(ClassicPageCsvRow row, ClassicReportSource source, UsageIndex usage) =>
+    private static void ApplyUsage(
+        ClassicPageCsvRow row,
+        ClassicReportSource source,
+        UsageIndex usage,
+        Func<string, string, bool>? tryClaimListItemKey) =>
         ApplyUsageCore(
             row,
             source.Publication.Scope,
             usage.QueryStatus,
-            usage.Stats == null ? null : key => usage.Stats[key]);
+            usage.Stats == null ? null : key => usage.Stats[key],
+            tryClaimListItemKey);
 
-    private static string OwnerScopedLocatorKey(string ownerSiteUrl, string canonicalLocator) =>
-        PipelineStore.NormalizeOwnerSiteKey(ownerSiteUrl) + "\0" + ClassicPageAuditAnalysis.LocatorKey(canonicalLocator);
+    private static string OwnerScopedAuditKey(string ownerSiteUrl, string auditKey) =>
+        PipelineStore.NormalizeOwnerSiteKey(ownerSiteUrl) + "\x02" + auditKey;
 
     private static void ApplyUsageCore(
         ClassicPageCsvRow row,
         Contracts.Module.ClassicCollectionScope scope,
         string queryStatus,
-        Func<string, IEnumerable<ClassicAuditPageStats>>? lookupByLocatorKey)
+        Func<string, IEnumerable<ClassicAuditPageStats>>? lookupByLocatorKey,
+        Func<string, string, bool>? tryClaimListItemKey)
     {
         row.AuditWindowStart = scope.AuditWindowStart;
         row.AuditWindowEnd = scope.AuditWindowEnd;
         row.UsageQueryStatus = queryStatus;
         if (lookupByLocatorKey == null) return;
         string? locator = CanonicalPageAuditLocator(row.SiteUrl, row.PageUrl);
+        bool isListItem = row.ObjectKind == nameof(PageObjectKind.ListItem);
         // Valid relative and explicit-:443 audit events are normalized and scoped to their owning site at index time.
         List<ClassicAuditPageStats> stats = [];
-        if (locator != null) stats.AddRange(lookupByLocatorKey(OwnerScopedLocatorKey(row.SiteUrl, locator)));
-        if (row.ObjectKind == nameof(PageObjectKind.ListItem) && stats.Count == 0)
+        if (locator != null)
+        {
+            string lookupKey = isListItem
+                ? ClassicPageAuditAnalysis.AuditUriKey(locator)
+                : ClassicPageAuditAnalysis.PhysicalPageAuditKey(locator, row.SiteUrl);
+            if (!isListItem || tryClaimListItemKey == null || tryClaimListItemKey(row.SiteUrl, lookupKey))
+                stats.AddRange(lookupByLocatorKey(OwnerScopedAuditKey(row.SiteUrl, lookupKey)));
+        }
+        if (isListItem && stats.Count == 0)
         {
             row.UsageAttributionState = "ItemLocatorNotObserved";
             return;
@@ -1060,12 +1135,14 @@ internal static class ClassicReportCsvProjection
             List<(string Key, ClassicAuditPageStats Stat)> normalized = [];
             foreach (ClassicAuditPageStats stat in source.Publication.Audit)
             {
+                if ((long)stat.Views + stat.Creates + stat.Edits <= 0)
+                    continue;
                 if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _))
                     continue;
                 string? ownerSite = PipelineStore.ResolveOwnerSite(canonical!, siteLookup);
                 if (ownerSite == null)
                     continue;
-                normalized.Add((OwnerScopedLocatorKey(ownerSite, canonical!), stat));
+                normalized.Add((OwnerScopedAuditKey(ownerSite, ClassicPageAuditAnalysis.AuditUriKey(canonical!)), stat));
             }
 
             return new(status, normalized.ToLookup(item => item.Key, item => item.Stat, StringComparer.Ordinal));
@@ -1097,7 +1174,8 @@ internal static class ClassicReportCsvProjection
         long PhysicalAspxCount,
         long OmittedPageCount,
         string? UsageQueryStatus,
-        string? UsageSkipReason);
+        string? UsageSkipReason,
+        long UnrecognizedAuditRecordCount = 0);
 
     /// <summary>
     /// File-backed ephemeral SQLite counter for distinct web-part types during CSV export so export memory stays O(1)

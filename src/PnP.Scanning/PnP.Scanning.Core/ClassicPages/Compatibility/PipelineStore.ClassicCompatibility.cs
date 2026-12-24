@@ -22,7 +22,7 @@ internal sealed partial class PipelineStore
     private const string MaterializedRunIdProperty = "ClassicMaterializedRunId";
     private const string MaterializedReportDigestProperty = "ClassicMaterializedReportDigest";
     internal const string MaterializedVersionProperty = "ClassicMaterializedVersion";
-    internal const string CurrentMaterializedVersion = "2";
+    internal const string CurrentMaterializedVersion = "3";
     private int materializeExecutionsForTesting;
     internal int MaterializeExecutionsForTesting => Volatile.Read(ref materializeExecutionsForTesting);
 
@@ -453,14 +453,15 @@ internal sealed partial class PipelineStore
             DbParameter pUserHash = AddParam(insertUser, "$u");
 
             Lazy<string?> uniqueAuthority = new(() => TryResolveUniqueAuditAuthority(scope.SiteCollectionUrls));
-            int skippedLocators = 0;
-            Dictionary<string, int> skippedByReason = new(StringComparer.Ordinal);
+            HashSet<string>? declaredSitePaths = null;
+            long skippedLocators = 0;
+            Dictionary<string, long> skippedByReason = new(StringComparer.Ordinal);
             List<string> skippedFingerprints = new(3);
 
-            void RecordSkippedLocator(string? raw, string reasonCode)
+            void RecordSkippedLocator(string? raw, string reasonCode, long recordCount = 1)
             {
-                skippedLocators++;
-                skippedByReason[reasonCode] = skippedByReason.GetValueOrDefault(reasonCode) + 1;
+                skippedLocators += recordCount;
+                skippedByReason[reasonCode] = skippedByReason.GetValueOrDefault(reasonCode) + recordCount;
                 if (skippedFingerprints.Count < 3)
                 {
                     string hash = string.IsNullOrEmpty(raw)
@@ -481,15 +482,24 @@ internal sealed partial class PipelineStore
                     new VersionedJson(auditEntry.PayloadJson).DeserializeValue<ClassicAuditPageStats[]>() ?? [];
                 foreach (ClassicAuditPageStats stat in chunkStats)
                 {
+                    long recordCount = (long)stat.Views + stat.Creates + stat.Edits;
+                    if (recordCount <= 0) continue;
                     if (!TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? locator, out string? errorCode))
                     {
-                        RecordSkippedLocator(stat.PageUrl, errorCode!);
+                        if (errorCode == "ambiguous_server_relative_authority")
+                        {
+                            declaredSitePaths ??= BuildSitePathPrefixSet(scope.SiteCollectionUrls);
+                            if (!CouldMatchAnyDeclaredSitePath(stat.PageUrl, declaredSitePaths))
+                                continue;
+                        }
+
+                        RecordSkippedLocator(stat.PageUrl, errorCode!, recordCount);
                         continue;
                     }
 
                     string? ownerSite = ResolveOwnerSite(locator!, siteLookup);
                     if (ownerSite == null) continue;
-                    string locatorKey = ClassicPageAuditAnalysis.LocatorKey(locator!);
+                    string locatorKey = ClassicPageAuditAnalysis.AuditUriKey(locator!);
 
                     pKey.Value = locatorKey;
                     pSite.Value = ownerSite;
@@ -709,6 +719,51 @@ internal sealed partial class PipelineStore
         }
 
         return lookup;
+    }
+
+    /// <summary>
+    /// Builds a normalized path-prefix set across all declared sites so an ambiguous hostless locator can be checked
+    /// in O(path-depth) to exclude definite out-of-scope paths without guessing an authority.
+    /// </summary>
+    internal static HashSet<string> BuildSitePathPrefixSet(IEnumerable<string> siteCollectionUrls)
+    {
+        HashSet<string> paths = new(StringComparer.Ordinal);
+        foreach (string site in siteCollectionUrls)
+        {
+            if (!ClassicPageAuditAnalysis.TryParseStrictHttpsLocator(site, out _, out string? suffix, out _) ||
+                suffix == null)
+                continue;
+            int delimiter = suffix.IndexOfAny(['?', '#']);
+            string rawPath = (delimiter < 0 ? suffix : suffix[..delimiter]).TrimEnd('/');
+            paths.Add(ClassicPageAuditAnalysis.NormalizePathForComparison(rawPath));
+        }
+
+        return paths;
+    }
+
+    /// <summary>
+    /// Returns true if a server-relative locator's path sits under at least one declared site path prefix.
+    /// </summary>
+    internal static bool CouldMatchAnyDeclaredSitePath(string? serverRelativeLocator, HashSet<string> declaredSitePaths)
+    {
+        if (string.IsNullOrEmpty(serverRelativeLocator) ||
+            !serverRelativeLocator.StartsWith('/') ||
+            declaredSitePaths.Count == 0)
+            return false;
+
+        int delimiter = serverRelativeLocator.IndexOfAny(['?', '#']);
+        string normalized = ClassicPageAuditAnalysis.NormalizePathForComparison(
+            delimiter < 0 ? serverRelativeLocator : serverRelativeLocator[..delimiter]);
+        int pos = normalized.LastIndexOf('/');
+        while (pos >= 0)
+        {
+            if (declaredSitePaths.Contains(normalized[..pos]))
+                return true;
+            if (pos == 0) break;
+            pos = normalized[..pos].LastIndexOf('/');
+        }
+
+        return false;
     }
 
     /// <summary>Resolves the longest matching site-collection prefix in O(path-depth) instead of scanning all sites.</summary>

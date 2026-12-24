@@ -161,14 +161,19 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
             ClassicPageAuditPageSource input =
                 CollectionJson.Read<ClassicPageAuditPageSource>(source.Artifact.GetBytes());
             bool complete = summary.AuditChunks[input.Chunk].Status == "succeeded";
-            ClassicAuditPageStats[] output = complete ? ClassicPageAuditAnalysis.Parse(input.Body) : [];
+            int skippedRecords = 0;
+            ClassicAuditPageStats[] output = complete
+                ? ClassicPageAuditAnalysis.Parse(input.Body, out skippedRecords, assessmentId)
+                : [];
             return new AnalysisResult(
                 source.ObservationId,
                 complete ? AnalysisOutcome.Analyzed : AnalysisOutcome.Unknown,
                 complete
                     ? "Audit events reduced using pinned chunk coverage."
                     : "Audit chunk acquisition is incomplete.",
-                VersionedJson.From(new { kind, input.Chunk, output }));
+                skippedRecords > 0
+                    ? VersionedJson.From(new { kind, input.Chunk, output, skippedRecords })
+                    : VersionedJson.From(new { kind, input.Chunk, output }));
         }
 
         bool success = source.AcquisitionStatus == AcquisitionStatus.Complete;
@@ -431,11 +436,17 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         // Stream AuditPage results in bounded chunks so audit data never builds one giant JSON string.
         List<ClassicAuditPageStats> auditBuffer = new(AuditChunkRowLimit);
         int auditOrdinal = 0;
+        long unrecognizedAuditRecords = 0;
         await foreach (AnalysisResult result in results.StreamByIdentityPrefixAsync("AuditPage:", token))
         {
             using JsonDocument doc = JsonDocument.Parse(result.Payload.Json);
             JsonElement value = doc.RootElement.GetProperty("value");
             if (value.GetProperty("kind").GetString() != "AuditPage") continue;
+            if (value.TryGetProperty("skippedRecords", out JsonElement skippedEl) &&
+                skippedEl.ValueKind == JsonValueKind.Number &&
+                skippedEl.TryGetInt64(out long pageSkipped) &&
+                pageSkipped > 0)
+                unrecognizedAuditRecords += pageSkipped;
             ClassicAuditPageStats[]? stats = value.GetProperty("output").Deserialize<ClassicAuditPageStats[]>();
             if (stats == null || stats.Length == 0) continue;
             foreach (ClassicAuditPageStats stat in stats)
@@ -477,7 +488,8 @@ internal sealed class ClassicPageAnalysisModule : IAnalysisModule, IAnalysisSnap
         yield return ClassicCompatibility.CreateScopeReportRow(
             publishedScope,
             orderedScopeDiscovery,
-            summary.AuditChunkObservationIds);
+            summary.AuditChunkObservationIds,
+            unrecognizedAuditRecords);
     }
 
     /// <summary>Reads compact already-parsed ASPX evidence from the Web's FileInventory AnalysisResult so AspxSource is never reparsed.</summary>

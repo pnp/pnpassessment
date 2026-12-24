@@ -1,4 +1,5 @@
 using PnP.Scanning.Core.ClassicPages;
+using PnP.Scanning.Core.ClassicPages.Contracts.Module;
 #nullable enable
 using System.Collections.Concurrent;
 using Google.Protobuf;
@@ -365,6 +366,49 @@ internal sealed class PipelineCoordinator(
                     "This assessment has no such pipeline run; use the legacy restart for legacy assessments.");
             if (root.Status is not (ScanStatus.Paused or ScanStatus.Terminated))
                 throw new InvalidOperationException($"Cannot restart a run whose status is {root.Status}.");
+
+            bool isUpgradeableClassicV5Pipeline =
+                root.Kind == PhaseKind.Pipeline &&
+                string.Equals(root.ModuleKey, ClassicPageModule.Key, StringComparison.OrdinalIgnoreCase) &&
+                root.InputVersion == ClassicContentContract.InputVersion &&
+                root.RuleVersion == ClassicContentContract.PreviousExportableRuleVersion;
+
+            if (isUpgradeableClassicV5Pipeline)
+            {
+                AnalysisRegistration v6Analyzer = registry.GetAnalyzer(
+                    root.ModuleKey,
+                    ClassicContentContract.RuleVersion,
+                    root.InputVersion);
+                VersionedJson analysisParameters = new(PipelineRunSettings.Read(root).AnalysisParametersJson);
+                if (v6Analyzer.PinParameters != null)
+                    analysisParameters = v6Analyzer.PinParameters(analysisParameters);
+                v6Analyzer.ValidateParameters?.Invoke(analysisParameters);
+
+                bool snapshotSealed = await store.IsSnapshotSealedAsync(assessmentId, root.SnapshotId, token);
+                if (snapshotSealed)
+                {
+                    // Verify sealed snapshot integrity before queueing the in-place v6 analysis child on the same Pipeline root.
+                    await store.OpenSnapshotAsync(assessmentId, root.SnapshotId, token);
+                }
+                else
+                {
+                    if (root.CurrentPhase != PhaseKind.Collection)
+                        await store.OpenSnapshotAsync(assessmentId, root.SnapshotId, token);
+                    CollectionRegistration v5Collector = registry.GetCollector(root.ModuleKey, root.InputVersion);
+                    v5Collector.ValidateParameters?.Invoke(
+                        new VersionedJson(PipelineRunSettings.Read(root).CollectionParametersJson));
+                }
+
+                root = await store.QueueRestartAsync(
+                    assessmentId,
+                    root.RunId,
+                    threads,
+                    token,
+                    upgradeRuleVersion: v6Analyzer.RuleVersion);
+                await LaunchAsync(root);
+                return Ticket(root);
+            }
+
             // Never substitute the current rule for the one recorded on the original run.
             if (root.Kind != PhaseKind.Collection)
             {
@@ -385,7 +429,7 @@ internal sealed class PipelineCoordinator(
             else
                 await store.OpenSnapshotAsync(assessmentId, root.SnapshotId, token);
 
-            await store.QueueRestartAsync(assessmentId, root.RunId, threads, token);
+            root = await store.QueueRestartAsync(assessmentId, root.RunId, threads, token);
             await LaunchAsync(root);
             return Ticket(root);
         }
@@ -761,12 +805,17 @@ internal sealed class PipelineCoordinator(
     }
 
     /// <summary>
-    /// Counts the records one phase could not complete, from the phase's own row rather than the root's mirror.
+    /// Counts the records one phase could not complete, from the active child phase's own row rather than the root's mirror.
     /// </summary>
-    private static int IssueCount(IReadOnlyList<PhaseRunRow> runs, PhaseRunRow root, PhaseKind kind) =>
-        root.Kind == kind
-            ? root.ErrorCount
-            : runs.Where(x => x.ParentRunId == root.RunId && x.Kind == kind).Sum(x => x.ErrorCount);
+    private static int IssueCount(IReadOnlyList<PhaseRunRow> runs, PhaseRunRow root, PhaseKind kind)
+    {
+        if (root.Kind == kind)
+            return root.ErrorCount;
+        if (kind == PhaseKind.Analysis && PipelineRunSettings.Read(root).AnalysisRunId is Guid activeAnalysisId)
+            return runs.Where(x => x.ParentRunId == root.RunId && x.Kind == PhaseKind.Analysis && x.RunId == activeAnalysisId)
+                .Sum(x => x.ErrorCount);
+        return runs.Where(x => x.ParentRunId == root.RunId && x.Kind == kind).Sum(x => x.ErrorCount);
+    }
 
     /// <summary>
     /// Projects active phase progress without misrepresenting record counts as legacy site counts.

@@ -45,11 +45,13 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
     private readonly SqliteCommand lookupOneUsers;
     private readonly SqliteCommand lookupTwoAgg;
     private readonly SqliteCommand lookupTwoUsers;
+    private readonly SqliteCommand claimListItemKey;
 
-    private EphemeralAuditIndex(string path, SqliteConnection connection)
+    private EphemeralAuditIndex(string path, SqliteConnection connection, long skippedRecordCount)
     {
         this.path = path;
         this.connection = connection;
+        SkippedRecordCount = skippedRecordCount;
 
         lookupOneAgg = connection.CreateCommand();
         lookupOneAgg.CommandText = "SELECT Views, Creates, Edits, OwnerSite FROM AuditAgg WHERE LocatorKey = $k1;";
@@ -75,12 +77,21 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         lookupTwoUsers.Parameters.Add("$k1", SqliteType.Text);
         lookupTwoUsers.Parameters.Add("$k2", SqliteType.Text);
         lookupTwoUsers.Parameters.Add("$o", SqliteType.Text);
+
+        claimListItemKey = connection.CreateCommand();
+        claimListItemKey.CommandText =
+            "INSERT OR IGNORE INTO ClaimedListItemKeys (OwnerSite, AuditKey) VALUES ($o, $k);";
+        claimListItemKey.Parameters.Add("$o", SqliteType.Text);
+        claimListItemKey.Parameters.Add("$k", SqliteType.Text);
     }
+
+    internal long SkippedRecordCount { get; }
 
     internal static async Task<EphemeralAuditIndex> BuildFromStatsAsync(
         IEnumerable<ClassicAuditPageStats> stats,
         string[] siteCollectionUrls,
-        CancellationToken token)
+        CancellationToken token,
+        Guid? scanId = null)
     {
         async IAsyncEnumerable<ClassicAuditPageStats[]> SingleBatch()
         {
@@ -88,14 +99,15 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             yield return stats.ToArray();
         }
 
-        return await BuildCoreAsync(SingleBatch(), siteCollectionUrls, token);
+        return await BuildCoreAsync(SingleBatch(), siteCollectionUrls, scanId, token);
     }
 
     internal static Task<EphemeralAuditIndex> BuildAsync(
         ScanContext context,
         Guid analysisRunId,
         string[] siteCollectionUrls,
-        CancellationToken token)
+        CancellationToken token,
+        Guid? scanId = null)
     {
         async IAsyncEnumerable<ClassicAuditPageStats[]> StreamChunks()
         {
@@ -110,12 +122,13 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             }
         }
 
-        return BuildCoreAsync(StreamChunks(), siteCollectionUrls, token);
+        return BuildCoreAsync(StreamChunks(), siteCollectionUrls, scanId, token);
     }
 
     private static async Task<EphemeralAuditIndex> BuildCoreAsync(
         IAsyncEnumerable<ClassicAuditPageStats[]> statChunks,
         string[] siteCollectionUrls,
+        Guid? scanId,
         CancellationToken token)
     {
         string? uniqueAuthority = PipelineStore.TryResolveUniqueAuditAuthority(siteCollectionUrls);
@@ -144,6 +157,11 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
                         UserHash TEXT NOT NULL,
                         PRIMARY KEY (LocatorKey, UserHash)
                     );
+                    CREATE TABLE ClaimedListItemKeys (
+                        OwnerSite TEXT NOT NULL,
+                        AuditKey TEXT NOT NULL,
+                        PRIMARY KEY (OwnerSite, AuditKey)
+                    ) WITHOUT ROWID;
                     """;
                 await setup.ExecuteNonQueryAsync(token);
             }
@@ -172,16 +190,48 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             SqliteParameter pUserKey = insertUser.Parameters.Add("$k", SqliteType.Text);
             SqliteParameter pUserHash = insertUser.Parameters.Add("$u", SqliteType.Text);
 
+            HashSet<string>? declaredSitePaths = null;
+            long skippedRecords = 0;
+            Dictionary<string, long>? skippedByReason = null;
+            List<string>? skippedFingerprints = null;
+
             await foreach (ClassicAuditPageStats[] stats in statChunks.WithCancellation(token))
             {
                 foreach (ClassicAuditPageStats stat in stats)
                 {
-                    if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out _))
+                    long recordCount = (long)stat.Views + stat.Creates + stat.Edits;
+                    if (recordCount <= 0)
                         continue;
+                    if (!PipelineStore.TryNormalizeAuditLocator(stat.PageUrl, uniqueAuthority, out string? canonical, out string? errorCode))
+                    {
+                        if (errorCode == "ambiguous_server_relative_authority")
+                        {
+                            declaredSitePaths ??= PipelineStore.BuildSitePathPrefixSet(siteCollectionUrls);
+                            if (!PipelineStore.CouldMatchAnyDeclaredSitePath(stat.PageUrl, declaredSitePaths))
+                                continue;
+                        }
+
+                        string reason = errorCode ?? "invalid_locator";
+                        skippedRecords += recordCount;
+                        skippedByReason ??= new Dictionary<string, long>(StringComparer.Ordinal);
+                        skippedByReason[reason] = skippedByReason.GetValueOrDefault(reason) + recordCount;
+                        skippedFingerprints ??= new List<string>(3);
+                        if (skippedFingerprints.Count < 3)
+                        {
+                            string hash = string.IsNullOrEmpty(stat.PageUrl)
+                                ? "empty"
+                                : Convert.ToHexString(
+                                    System.Security.Cryptography.SHA256.HashData(
+                                        System.Text.Encoding.UTF8.GetBytes(stat.PageUrl)))[..12];
+                            skippedFingerprints.Add($"{reason}:{hash}");
+                        }
+
+                        continue;
+                    }
                     string? ownerSite = PipelineStore.ResolveOwnerSite(canonical!, siteLookup);
                     if (ownerSite == null)
                         continue;
-                    string key = ClassicPageAuditAnalysis.LocatorKey(canonical!);
+                    string key = ClassicPageAuditAnalysis.AuditUriKey(canonical!);
                     pKey.Value = key;
                     pOwner.Value = NormalizeOwnerSite(ownerSite);
                     pViews.Value = stat.Views;
@@ -199,7 +249,31 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
             }
 
             tx.Commit();
-            return new EphemeralAuditIndex(tempPath, conn);
+            if (skippedRecords > 0 && skippedByReason != null)
+            {
+                string reasons = string.Join(
+                    ", ",
+                    skippedByReason.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"));
+                if (scanId.HasValue)
+                {
+                    Serilog.Log.ForContext("ScanId", scanId.Value).Warning(
+                        "[Audit] skipped {SkippedCount} unrecognized/unattributable Purview audit record(s) during CSV export for assessment {ScanId} ({Reasons}; sample hashes: {Fingerprints})",
+                        skippedRecords,
+                        scanId.Value,
+                        reasons,
+                        string.Join(", ", skippedFingerprints ?? []));
+                }
+                else
+                {
+                    Serilog.Log.Warning(
+                        "[Audit] skipped {SkippedCount} unrecognized/unattributable Purview audit record(s) during CSV export ({Reasons}; sample hashes: {Fingerprints})",
+                        skippedRecords,
+                        reasons,
+                        string.Join(", ", skippedFingerprints ?? []));
+                }
+            }
+
+            return new EphemeralAuditIndex(tempPath, conn, skippedRecords);
         }
         catch
         {
@@ -264,12 +338,25 @@ internal sealed class EphemeralAuditIndex : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Claims exclusive site-wide audit attribution ownership for a URI-addressed <c>ListItem</c> key in O(1) RAM
+    /// (backed by the ephemeral SQLite database) so two Posts lists in different webs declaring encoding-equivalent
+    /// site-relative renderers never double-count the same Purview audit events.
+    /// </summary>
+    internal bool TryClaimListItemAuditKey(string ownerSite, string auditKey)
+    {
+        claimListItemKey.Parameters["$o"].Value = NormalizeOwnerSite(ownerSite);
+        claimListItemKey.Parameters["$k"].Value = auditKey;
+        return claimListItemKey.ExecuteNonQuery() > 0;
+    }
+
     public async ValueTask DisposeAsync()
     {
         lookupOneAgg.Dispose();
         lookupOneUsers.Dispose();
         lookupTwoAgg.Dispose();
         lookupTwoUsers.Dispose();
+        claimListItemKey.Dispose();
         await connection.DisposeAsync();
         TryDelete(path);
     }
@@ -311,7 +398,8 @@ internal sealed class ClassicReportStream : IAsyncDisposable
         IDisposable? manifestOwner,
         Func<string, ClassicCompatibilityWebPayload, CancellationToken,
             Task<IReadOnlyDictionary<PageIdentity, ClassicPageMeasurements>>> readWebMeasurements,
-        ClassicCompatibilityPayload? legacyV1Payload = null)
+        ClassicCompatibilityPayload? legacyV1Payload = null,
+        long parseUnrecognizedAuditRecords = 0)
     {
         this.context = context;
         AssessmentId = assessmentId;
@@ -323,6 +411,9 @@ internal sealed class ClassicReportStream : IAsyncDisposable
         this.manifestOwner = manifestOwner;
         this.readWebMeasurements = readWebMeasurements;
         this.legacyV1Payload = legacyV1Payload;
+        UnrecognizedAuditRecordCount = auditIndex == null
+            ? 0
+            : Math.Max(0L, parseUnrecognizedAuditRecords) + auditIndex.SkippedRecordCount;
     }
 
     internal Guid AssessmentId { get; }
@@ -331,8 +422,11 @@ internal sealed class ClassicReportStream : IAsyncDisposable
     internal ClassicCollectionScope Scope { get; }
     internal ClassicPageAuditChunkSource[] AuditChunks { get; }
     internal ClassicCompatibilityPayload? LegacyV1Payload => legacyV1Payload;
+    internal long UnrecognizedAuditRecordCount { get; }
     internal Func<string, string?, string?, AggregatedAuditUsage?>? AuditLookup =>
         auditIndex == null ? null : auditIndex.LookupAggregatedForSite;
+    internal Func<string, string, bool>? TryClaimListItemAuditKey =>
+        auditIndex == null ? null : auditIndex.TryClaimListItemAuditKey;
 
     /// <summary>Streams verified per-Web publications ordered by SiteUrl and WebUrl using PK_AnalysisReportRows (zero temp sort).</summary>
     internal async IAsyncEnumerable<(string WebKey, ClassicCompatibilityWebPayload Payload)> StreamWebsAsync(
@@ -471,7 +565,8 @@ internal sealed partial class PipelineStore
                         ? await EphemeralAuditIndex.BuildFromStatsAsync(
                             legacyPayload.Audit,
                             legacyPayload.Scope.SiteCollectionUrls,
-                            token)
+                            token,
+                            assessmentId)
                         : null;
 
                 return new(
@@ -509,7 +604,8 @@ internal sealed partial class PipelineStore
                         context,
                         phase.RunId,
                         scopePayload.Scope.SiteCollectionUrls,
-                        token)
+                        token,
+                        assessmentId)
                     : null;
 
             return new(
@@ -521,7 +617,8 @@ internal sealed partial class PipelineStore
                 chunks.ToArray(),
                 auditIndex,
                 manifest,
-                ReadMeasurementsForWebAsync);
+                ReadMeasurementsForWebAsync,
+                parseUnrecognizedAuditRecords: scopePayload.UnrecognizedAuditRecordCount);
         }
         catch
         {
@@ -704,7 +801,7 @@ internal sealed partial class PipelineStore
             throw new InvalidOperationException(
                 "The latest Classic analysis is incomplete; older report rows cannot substitute for it.");
         if (phase.InputVersion != ClassicContentContract.InputVersion ||
-            phase.RuleVersion != ClassicContentContract.RuleVersion)
+            phase.RuleVersion is not (ClassicContentContract.RuleVersion or ClassicContentContract.PreviousExportableRuleVersion))
             throw new NotSupportedException(
                 "Native CSV reporting requires the current Classic source/rule contract; older sealed evidence is not reinterpreted.");
         return phase;
