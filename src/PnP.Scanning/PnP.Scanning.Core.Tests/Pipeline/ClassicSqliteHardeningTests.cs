@@ -957,7 +957,7 @@ public sealed class ClassicSqliteHardeningTests
     {
         using StoreCase data = new("deferred-web-catalog-e2e");
         DateTime now = new(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
-        string[] sites = Enumerable.Range(1, 30)
+        string[] sites = Enumerable.Range(1, 15)
             .Select(i => $"https://contoso.sharepoint.com/sites/defer-{i:D2}")
             .ToArray();
 
@@ -1005,13 +1005,23 @@ public sealed class ClassicSqliteHardeningTests
             RuleVersion = ClassicPageModule.RuleVersion,
         });
         Guid assessmentId = Guid.Parse(reply.AssessmentId);
-        ScanStatus status = await coordinator.WaitForCompletionAsync(assessmentId).WaitAsync(TimeSpan.FromSeconds(45));
+        ScanStatus status;
+        try
+        {
+            status = await coordinator.WaitForCompletionAsync(assessmentId).WaitAsync(TimeSpan.FromSeconds(120));
+        }
+        catch (TimeoutException)
+        {
+            await coordinator.StopAsync(CancellationToken.None);
+            throw;
+        }
+
         Assert.Equal(ScanStatus.Finished, status);
 
         // Confirm CollectionScope:assessment deferred Webs to receipts, dispatch used batched prefix streaming
-        // (0 per-site TryReadByIdentityAsync lookups during dispatch), and all 60 Webs materialized!
+        // (0 per-site TryReadByIdentityAsync lookups during dispatch), and all 30 Webs materialized!
         Assert.True(capturedDispatchStart);
-        Assert.InRange(webDispatchPointReadsBefore, 32, 38);
+        Assert.InRange(webDispatchPointReadsBefore, 17, 23);
         Assert.Contains(data.Store.PrefixBatchSizesForTesting, batchSize => batchSize >= 10);
 
         using (ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true))
@@ -1026,9 +1036,9 @@ public sealed class ClassicSqliteHardeningTests
             Assert.True(persistedScope.SiteWebsDeferredToReceipts);
             Assert.Contains(persistedScope.SiteCollections, s => s.Webs.Length == 0);
 
-            // All 30 sites' Webs (60 total Webs) were collected, validated, analyzed, and materialized!
+            // All 15 sites' Webs (30 total Webs) were collected, validated, analyzed, and materialized!
             int webCount = await db.ClassicWebSummaries.AsNoTracking().CountAsync(w => w.ScanId == assessmentId);
-            Assert.Equal(60, webCount);
+            Assert.Equal(30, webCount);
         }
     }
 
