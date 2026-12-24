@@ -30,5 +30,13 @@
         /// Classic assessment.
         /// </summary>
         internal static bool IsRetired(ClassicComponent component) => component == ClassicComponent.Workflow;
+
+        /// <summary>
+        /// True when a <see cref="ClassicComponent"/> runs in a Classic assessment that names no components. Retired
+        /// components do not, and neither does <see cref="ClassicComponent.PageAnalysis"/>, which reads only the pages a
+        /// customer lists and runs alone.
+        /// </summary>
+        internal static bool IsInDefaultSet(ClassicComponent component) =>
+            !IsRetired(component) && component != ClassicComponent.PageAnalysis;
     }
 }

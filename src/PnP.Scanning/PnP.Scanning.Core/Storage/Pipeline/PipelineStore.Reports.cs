@@ -20,6 +20,26 @@ internal sealed partial class PipelineStore
     internal IAnalysisReportReader ReportReader(Guid assessmentId, Guid runId) =>
         new ReportReadCapability(this, assessmentId, runId);
 
+    /// <summary>
+    /// Returns true when the analysis run already committed and sealed its report rows (e.g., interrupted between
+    /// <see cref="IAnalysisReportWriter.PublishStreamingAsync"/> and <see cref="FinishAnalysisAsync"/>), after
+    /// verifying both result completeness and the committed report digest.
+    /// </summary>
+    internal async Task<bool> HasVerifiedPublishedReportsAsync(Guid assessmentId, Guid runId, CancellationToken cancellationToken)
+    {
+        using ScanContext db = CreateContext(assessmentId, readOnly: true);
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        AnalysisRunRow? existingRun = await db.AnalysisRuns.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.AnalysisRunId == runId, cancellationToken);
+        if (existingRun?.ReportDigest is null)
+            return false;
+
+        using var manifest = await AnalysisManifestAsync(db, runId, cancellationToken, collectFingerprints: false);
+        await VerifyAllResultsCommittedAsync(db, runId, manifest, cancellationToken);
+        await VerifyReportsDigestAsync(db, runId, cancellationToken);
+        return true;
+    }
+
     private sealed class ResultReadCapability(PipelineStore store, Guid assessmentId, Guid runId) : IAnalysisResultReader
     {
         public async Task<IReadOnlyList<AnalysisResult>> ReadAsync(CancellationToken cancellationToken)

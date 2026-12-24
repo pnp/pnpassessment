@@ -4,5 +4,6 @@
     {
         PowerBI,
         CsvOnly,
+        PageAnalysis,
     }
 }

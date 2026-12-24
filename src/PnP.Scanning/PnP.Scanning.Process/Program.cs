@@ -231,7 +231,8 @@ namespace PnP.Scanning.Process
                         services.AddSingleton<StorageManager>();
                         services.AddSingleton(new PipelineStore(StorageManager.GetScannerFolder()));
                         services.AddSingleton<IHostedService, LegacyAssessmentRecovery>();
-                        services.AddSingleton(PnP.Scanning.Core.ClassicPages.ClassicPageModule.Registry());
+                        services.AddSingleton(PnP.Scanning.Core.ClassicPages.ClassicPageModule.Registry()
+                            .Including(PnP.Scanning.Core.PageDependencies.Collection.PageAnalysisModule.Registry()));
                         services.AddSingleton<ICollectionEnvironment>(provider => new CollectionEnvironment(
                             () => provider.GetRequiredService<IDataProtectionProvider>(),
                             () => provider.GetRequiredService<PnP.Core.Services.IPnPContextFactory>(),

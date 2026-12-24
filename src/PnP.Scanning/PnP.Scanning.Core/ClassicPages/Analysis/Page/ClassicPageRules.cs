@@ -28,6 +28,20 @@ internal static class ClassicPageRules
     internal const string BlogPage = "BlogPage";
     internal const string DelveBlogPage = "DelveBlogPage";
     internal static readonly Guid PublishingSiteFeature = new("F6924D36-2FA8-4F0B-B16D-06B7250180FA");
+
+    /// <summary>
+    /// The page type a page handler names, as the PageType column of classicpages.csv gives it: the handler a page
+    /// inherits from in its Page directive. Null for any other handler.
+    /// </summary>
+    internal static string? PageTypeOfHandler(string? handler) =>
+        handler switch
+        {
+            "Microsoft.SharePoint.WebPartPages.WikiEditPage" => WikiPage,
+            "Microsoft.SharePoint.WebPartPages.WebPartPage" => WebPartPage,
+            "Microsoft.SharePoint.Publishing.TemplateRedirectionPage" => PublishingPage,
+            "System.Web.UI.Page" => ASPXPage,
+            _ => null,
+        };
     internal static readonly Guid PublishingWebFeature = new("94C94CA6-B32F-4DA9-A9E3-1F3D343D7ECB");
     private static readonly Guid ModernPageFeature = new("B6917CB1-93A0-4B97-A84D-7CF49975D4EC");
 

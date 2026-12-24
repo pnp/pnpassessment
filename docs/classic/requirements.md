@@ -37,6 +37,8 @@ The classic pages assessment is selected with `--mode Classic` and the `--classi
 Argument | Description
 ---------|------------
 `--classicinclude Pages` | Include the classic page scan in a classic assessment. When `--classicinclude` is omitted all classic components are included.
+`--classicinclude PageAnalysis` | Preview. Analyze the pages listed in `--pagesfile` and what they are built from, for the **Page dependencies (preview)** tab. It is a component of `--mode classic` only. It runs on its own: it is not included when `--classicinclude` is omitted, and it cannot be combined with other classic components, `--siteslist`, `--sitesfile`, `--exportwebpartproperties`, `--skipusageinformation`, `--auditlogwindowdays`, `--skipuserinformation`, `--homepageonly` or `--excludesitetemplates`. See [Page dependencies (preview)](page-dependencies.md).
+`--pagesfile` | Preview. Text file with the classic pages to analyze: one absolute page URL per line, at most 100. Requires `--classicinclude PageAnalysis`.
 `--exportwebpartproperties` | Also export each web part's properties (as JSON) into the per-web-part inventory. Off by default to keep the export compact.
 `--skipusageinformation` | Skip collecting audit log usage statistics (ClassicPageViewed / ClassicPageCreated / ClassicPageEdited). When set, `classicpageauditusage.csv` is not generated. Use this to speed up the assessment when audit log data is not needed.
 `--auditlogwindowdays` | Number of days back to query the audit log (1–180, default 14). Requires the `AuditLogsQuery-SharePoint.Read.All` permission. Audit Standard retention is 180 days; Audit Premium (E5) retains up to 1 year.
