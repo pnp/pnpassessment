@@ -198,7 +198,7 @@ internal sealed class FileInventoryReader(
                 file.AspxEvidenceJson = StripOriginalBytes(fullEvidenceJson);
             }
         }
-        catch (Exception error) when (!token.IsCancellationRequested)
+        catch (Exception error) when (PnP.Scanning.Core.Storage.StorageExceptionClassifier.IsAcquisitionFailure(error, token))
         {
             Serilog.Log.Warning(error, "ASPX enrichment context failed for {WebUrl}; retaining discovered files", uri);
             foreach (PhysicalFileFacts? file in files.Values.Where(f =>

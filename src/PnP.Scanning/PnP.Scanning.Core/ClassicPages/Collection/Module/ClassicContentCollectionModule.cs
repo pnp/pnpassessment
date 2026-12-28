@@ -22,7 +22,8 @@ namespace PnP.Scanning.Core.ClassicPages.Collection.Module;
 /// Acquires object facts and discovery evidence with durable receipts; only analysis decides which objects become Pages.
 /// </summary>
 internal sealed class ClassicContentCollectionModule(
-    Func<CollectionContext, CancellationToken, Task<IClassicContentReader>>? online = null)
+    Func<CollectionContext, CancellationToken, Task<IClassicContentReader>>? online = null,
+    long aggregateInlineScopeByteLimit = 256 * 1024)
     : ICollectionModule, ICollectionSnapshotValidator
 {
     internal const string FindingSites = "Finding sites";
@@ -55,8 +56,15 @@ internal sealed class ClassicContentCollectionModule(
             () => reader.ReadSiteSelectionAsync(ClassicPageModule.Options(context.Options), cancellationToken),
             cancellationToken);
         List<SiteCollectionScope> siteCollections = [];
-        List<WebScope> webScopes = [];
         int siteCollectionsRead = 0;
+        int websTotal = 0;
+        long cumulativeInlineScopeBytes = 0;
+        bool anySiteDetailsDeferred = false;
+        bool anySiteWebsDeferred = false;
+        const int inlineSiteEntryByteLimit = 16 * 1024;
+        // Reserve 128 bytes for scope-level deferral flags so total inline details + Web catalogs across ALL sites
+        // stay within the 256 KiB budget even on large tenants with tens of thousands of Webs.
+        long inlineAggregateBudget = Math.Max(128L, aggregateInlineScopeByteLimit - 128L);
         foreach (string siteCollectionUrl in selection.SiteCollectionUrls)
         {
             SiteCollectionScope siteScope = await journal.ReadOrAcquireAsync(
@@ -71,15 +79,89 @@ internal sealed class ClassicContentCollectionModule(
                     siteCollectionUrl,
                     StringComparison.OrdinalIgnoreCase)))
                 throw new SnapshotIntegrityException("A Web scope belongs to a different site collection.");
-            siteCollections.Add(siteScope);
-            webScopes.AddRange(siteScope.Webs);
+            websTotal += siteScope.Webs.Length;
+
+            bool hasInlineDetails =
+                !string.IsNullOrEmpty(siteScope.State.Error) ||
+                (siteScope.Evidence != null && siteScope.Evidence.Length > 0);
+            bool hasInlineWebs = siteScope.Webs.Length > 0;
+            bool deferDetailsToReceipt = false;
+            bool deferWebsToReceipt = false;
+
+            if (hasInlineDetails || hasInlineWebs)
+            {
+                SiteCollectionScope minimalBase = siteScope with
+                {
+                    Webs = [],
+                    State = siteScope.State with { Error = null },
+                    Evidence = [],
+                    DetailsInReceipt = false,
+                };
+                long baseBytes = MeasureUtf8JsonBytes(minimalBase);
+
+                if (hasInlineDetails)
+                {
+                    SiteCollectionScope detailOnly = minimalBase with
+                    {
+                        State = siteScope.State,
+                        Evidence = siteScope.Evidence,
+                    };
+                    long detailBytes = Math.Max(0L, MeasureUtf8JsonBytes(detailOnly) - baseBytes);
+                    deferDetailsToReceipt =
+                        detailBytes > inlineSiteEntryByteLimit ||
+                        cumulativeInlineScopeBytes + detailBytes > inlineAggregateBudget;
+                    if (!deferDetailsToReceipt)
+                        cumulativeInlineScopeBytes += detailBytes;
+                    else
+                        anySiteDetailsDeferred = true;
+                }
+
+                if (hasInlineWebs)
+                {
+                    SiteCollectionScope websOnly = minimalBase with { Webs = siteScope.Webs };
+                    long websBytes = Math.Max(0L, MeasureUtf8JsonBytes(websOnly) - baseBytes);
+                    deferWebsToReceipt =
+                        websBytes > inlineSiteEntryByteLimit ||
+                        cumulativeInlineScopeBytes + websBytes > inlineAggregateBudget;
+                    if (!deferWebsToReceipt)
+                        cumulativeInlineScopeBytes += websBytes;
+                    else
+                        anySiteWebsDeferred = true;
+                }
+            }
+
+            SiteCollectionScope storedSite = siteScope;
+            if (deferDetailsToReceipt)
+                storedSite = storedSite with
+                {
+                    State = storedSite.State with { Error = null },
+                    Evidence = [],
+                    DetailsInReceipt = false,
+                };
+            if (deferWebsToReceipt)
+                storedSite = storedSite with { Webs = [] };
+            siteCollections.Add(storedSite);
             report?.Invoke(
                 new(FindingSites, ++siteCollectionsRead, selection.SiteCollectionUrls.Length, "site collections"));
         }
 
-        ClassicCollectionScope scope = selection with { SiteCollections = siteCollections.ToArray() };
-        await journal.ReadOrAcquireAsync(
-            "CollectionScope",
+        ClassicCollectionScope scope = selection with
+        {
+            SiteCollections = siteCollections.ToArray(),
+            SiteDetailsDeferredToReceipts = anySiteDetailsDeferred,
+            SiteWebsDeferredToReceipts = anySiteWebsDeferred,
+        };
+        // Emit CollectionScopeV2 whenever any site's Error/Evidence/Webs are deferred to SiteCollectionScope receipts
+        // so downlevel analyzers that read only CollectionScope:assessment fail closed instead of silently losing
+        // deferred PolicyExcluded/discovery evidence or Web catalogs.
+        string scopeKind = anySiteDetailsDeferred || anySiteWebsDeferred
+            ? ClassicCollectionScope.DeferredScopeKind
+            : ClassicCollectionScope.InlineScopeKind;
+        ClassicCollectionScope? existingScope =
+            await journal.TryReadAsync<ClassicCollectionScope>(ClassicCollectionScope.DeferredScopeKind, "assessment", cancellationToken) ??
+            await journal.TryReadAsync<ClassicCollectionScope>(ClassicCollectionScope.InlineScopeKind, "assessment", cancellationToken);
+        scope = existingScope ?? await journal.ReadOrAcquireAsync(
+            scopeKind,
             "assessment",
             () => Task.FromResult(scope),
             cancellationToken);
@@ -89,7 +171,6 @@ internal sealed class ClassicContentCollectionModule(
         await using BackgroundRead? usage = scope.Options.SkipUsageInformation
             ? null
             : BackgroundRead.Start(token => reader.CollectAuditAsync(scope, journal, token), cancellationToken);
-        int websTotal = webScopes.Count;
         int websRead = 0;
         object progressGate = new();
         report?.Invoke(new(ReadingSites, 0, websTotal, "webs"));
@@ -108,9 +189,43 @@ internal sealed class ClassicContentCollectionModule(
             });
         try
         {
-            foreach (WebScope webScope in webScopes)
-                if (!await workers.SendAsync(webScope, cancellationToken))
-                    break;
+            bool stopped = false;
+            if (scope.SiteWebsDeferredToReceipts)
+            {
+                // Stream all SiteCollectionScope receipts once in byte-bounded SQLite prefix batches instead of
+                // issuing one non-pooled point lookup per deferred site.
+                await foreach (SiteCollectionScope receipt in journal.StreamKindAsync<SiteCollectionScope>(
+                                   "SiteCollectionScope",
+                                   cancellationToken))
+                {
+                    foreach (WebScope webScope in receipt.Webs)
+                    {
+                        if (!await workers.SendAsync(webScope, cancellationToken))
+                        {
+                            stopped = true;
+                            break;
+                        }
+                    }
+
+                    if (stopped) break;
+                }
+            }
+            else
+            {
+                foreach (SiteCollectionScope siteEntry in scope.SiteCollections)
+                {
+                    foreach (WebScope webScope in siteEntry.Webs)
+                    {
+                        if (!await workers.SendAsync(webScope, cancellationToken))
+                        {
+                            stopped = true;
+                            break;
+                        }
+                    }
+
+                    if (stopped) break;
+                }
+            }
         }
         finally
         {
@@ -148,8 +263,7 @@ internal sealed class ClassicContentCollectionModule(
                 {
                     return await reader.ReadIdentityAsync(webScope, cancellationToken);
                 }
-                catch (Exception error) when (error is not OperationCanceledException &&
-                                              !cancellationToken.IsCancellationRequested)
+                catch (Exception error) when (IsAcquisitionFailure(error, cancellationToken))
                 {
                     return UnavailableWeb(webScope, Guid.Empty, Guid.Empty, ClassicContentReader.Failure(error));
                 }
@@ -176,8 +290,7 @@ internal sealed class ClassicContentCollectionModule(
                 {
                     return await reader.ReadWebFactsAsync(webScope, cancellationToken);
                 }
-                catch (Exception error) when (error is not OperationCanceledException &&
-                                              !cancellationToken.IsCancellationRequested)
+                catch (Exception error) when (IsAcquisitionFailure(error, cancellationToken))
                 {
                     return UnavailableWeb(
                         webScope,
@@ -228,8 +341,7 @@ internal sealed class ClassicContentCollectionModule(
                             scope.Options.SkipUserInformation,
                             cancellationToken);
                     }
-                    catch (Exception error) when (error is not OperationCanceledException &&
-                                                  !cancellationToken.IsCancellationRequested)
+                    catch (Exception error) when (IsAcquisitionFailure(error, cancellationToken))
                     {
                         return FilePageSourceReader.UnavailableFileEnrichment(
                             web,
@@ -251,8 +363,7 @@ internal sealed class ClassicContentCollectionModule(
                 {
                     return await reader.ReadListItemQueriesAsync(web, cancellationToken);
                 }
-                catch (Exception error) when (error is not OperationCanceledException &&
-                                              !cancellationToken.IsCancellationRequested)
+                catch (Exception error) when (IsAcquisitionFailure(error, cancellationToken))
                 {
                     return new(web.SiteUrl, web.WebUrl, [], ClassicContentReader.Failure(error));
                 }
@@ -286,8 +397,7 @@ internal sealed class ClassicContentCollectionModule(
                                     PageOrdinal = batchOrdinal, PagingToken = requestContinuation
                                 };
                         }
-                        catch (Exception error) when (error is not OperationCanceledException &&
-                                                      !cancellationToken.IsCancellationRequested)
+                        catch (Exception error) when (IsAcquisitionFailure(error, cancellationToken))
                         {
                             return new(
                                 web.SiteUrl,
@@ -320,15 +430,8 @@ internal sealed class ClassicContentCollectionModule(
     /// Limits the retained-component boundary to source acquisition faults; cancellation, local storage and
     /// snapshot-integrity errors still stop the assessment.
     /// </summary>
-    private static bool IsAcquisitionFailure(Exception error, CancellationToken cancellationToken)
-    {
-        if (error is OperationCanceledException || cancellationToken.IsCancellationRequested) return false;
-        for (Exception? current = error; current != null; current = current.InnerException)
-            if (current is SnapshotIntegrityException or System.Data.Common.DbException
-                or Microsoft.EntityFrameworkCore.DbUpdateException)
-                return false;
-        return true;
-    }
+    private static bool IsAcquisitionFailure(Exception error, CancellationToken cancellationToken) =>
+        PnP.Scanning.Core.Storage.StorageExceptionClassifier.IsAcquisitionFailure(error, cancellationToken);
 
     /// <summary>
     /// Decides whether a web's finalized discovery inventory has an unresolved coverage gap after fallback and
@@ -471,4 +574,27 @@ internal sealed class ClassicContentCollectionModule(
             null,
             SourceReadState.NotAttempted,
             state);
+
+    private static long MeasureUtf8JsonBytes<T>(T value)
+    {
+        using CountingStream counter = new();
+        System.Text.Json.JsonSerializer.Serialize(counter, value);
+        return counter.Length;
+    }
+
+    private sealed class CountingStream : Stream
+    {
+        private long length;
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => length;
+        public override long Position { get => length; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => length += count;
+        public override void Write(ReadOnlySpan<byte> buffer) => length += buffer.Length;
+    }
 }

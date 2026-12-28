@@ -82,7 +82,7 @@ internal sealed class AssessmentWebDiscovery
                 {
                     throw;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (PnP.Scanning.Core.Storage.StorageExceptionClassifier.IsAcquisitionFailure(ex, cancellationToken))
                 {
                     AddError(resultRow, "EnumerateChildren", ErrorCode(ex), ErrorDetail(ex));
                     children = new(
@@ -222,7 +222,7 @@ internal sealed class AssessmentWebDiscovery
 
             enumerator = source.ReadBatchesAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (PnP.Scanning.Core.Storage.StorageExceptionClassifier.IsAcquisitionFailure(ex, cancellationToken))
         {
             AddError(scopeRow, "ReadFiles", ErrorCode(ex), ErrorDetail(ex));
             return Classify(ex);
@@ -242,7 +242,7 @@ internal sealed class AssessmentWebDiscovery
                 {
                     throw;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (PnP.Scanning.Core.Storage.StorageExceptionClassifier.IsAcquisitionFailure(ex, cancellationToken))
                 {
                     AddError(scopeRow, "ReadFiles", ErrorCode(ex), ErrorDetail(ex));
                     return Classify(ex);

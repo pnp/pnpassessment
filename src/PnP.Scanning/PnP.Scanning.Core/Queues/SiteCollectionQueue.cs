@@ -99,13 +99,31 @@ namespace PnP.Scanning.Core.Queues
             // Check the pausing bit, if so then we'll skip processing this site collection
             if (!ScanManager.IsPausing(ScanId) && !CancellationToken.IsCancellationRequested)
             {
+                Services.Scan admittedScan = await ScanManager.TryEnterSiteWorkerAsync(ScanId, CancellationToken);
+                if (admittedScan == null)
+                {
+                    return;
+                }
+
                 try
                 {
-                    // Mark the scan status as running (if not yet done)
-                    await ScanManager.UpdateScanStatusAsync(ScanId, ScanStatus.Running);
+                    // Mark the scan status as running (if not yet done) and abort admission if paused/evicted.
+                    ScanStatus effectiveStatus = await ScanManager.UpdateScanStatusAsync(
+                        ScanId,
+                        ScanStatus.Running,
+                        CancellationToken);
+                    if (effectiveStatus != ScanStatus.Running ||
+                        ScanManager.IsPausing(ScanId) ||
+                        CancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
 
-                    // Mark the site collection as starting with scanning
-                    await StorageManager.StartSiteCollectionScanAsync(ScanId, siteCollection.SiteCollectionUrl);
+                    // Mark the site collection as starting with scanning (rejected atomically if the scan already paused/terminated).
+                    if (!await StorageManager.StartSiteCollectionScanAsync(ScanId, siteCollection.SiteCollectionUrl))
+                    {
+                        return;
+                    }
 
                     // Get the sub sites in the given site collection
 
@@ -120,13 +138,20 @@ namespace PnP.Scanning.Core.Queues
                             siteCollection.SiteCollectionUrl,
                             siteCollection.OptionsBase,
                             ScanManager.GetScanAuthenticationManager(ScanId),
-                            siteCollection.Restart);
+                            siteCollection.Restart,
+                            CancellationToken);
                     }
                     catch (Exception ex) when (fullPageDiscovery && !CancellationToken.IsCancellationRequested)
                     {
                         webAuthorityError = ex;
                         // A failed subweb enumeration does not erase the known site root.
                         webEnumeration = new(new() { new EnumeratedWeb { WebUrl = "/", WebTemplate = null } });
+                    }
+
+                    if (CancellationToken.IsCancellationRequested ||
+                        !await ScanManager.IsActiveScanTokenAsync(ScanId, CancellationToken))
+                    {
+                        return;
                     }
 
                     if (fullPageDiscovery)
@@ -152,11 +177,14 @@ namespace PnP.Scanning.Core.Queues
                     }
 
                     // Store the webs to be processed, for a restart the webs might already be there
-                    await StorageManager.StoreWebsToScanAsync(
-                        ScanId,
-                        siteCollection.SiteCollectionUrl,
-                        webUrlsToScan,
-                        siteCollection.Restart);
+                    if (!await StorageManager.StoreWebsToScanAsync(
+                            ScanId,
+                            siteCollection.SiteCollectionUrl,
+                            webUrlsToScan,
+                            siteCollection.Restart))
+                    {
+                        return;
+                    }
                     if (fullPageDiscovery)
                     {
                         foreach (EnumeratedWeb web in webUrlsToScan)
@@ -189,14 +217,14 @@ namespace PnP.Scanning.Core.Queues
                     // Wait until the queue is completely drained
                     await webQueue.WaitForCompletionAsync();
 
-                    // Increase the site collections scanned in memory counter
-                    ScanManager.SiteCollectionScanned(ScanId);
-
-                    // Some of the webs of the site collection could have been paused, if so
-                    // the web must not be be set to done
+                    // Commit terminal site status BEFORE advancing the in-memory completion counter so the completion
+                    // monitor never runs post-scan or completion fences while the last site row is still Running.
                     if (!ScanManager.IsPausing(ScanId))
                     {
-                        await StorageManager.EndSiteCollectionScanAsync(ScanId, siteCollection.SiteCollectionUrl);
+                        if (await StorageManager.EndSiteCollectionScanAsync(ScanId, siteCollection.SiteCollectionUrl))
+                        {
+                            ScanManager.SiteCollectionScanned(ScanId, CancellationToken);
+                        }
                     }
                     else
                     {
@@ -211,23 +239,34 @@ namespace PnP.Scanning.Core.Queues
                                 "The assessment {ScanId} is being paused, but as all webs of site collection {SiteCollectionUrl} were done mark it as Finished",
                                 ScanId,
                                 siteCollection.SiteCollectionUrl);
-                            await StorageManager.EndSiteCollectionScanAsync(ScanId, siteCollection.SiteCollectionUrl);
+                            if (await StorageManager.EndSiteCollectionScanAsync(ScanId, siteCollection.SiteCollectionUrl))
+                            {
+                                ScanManager.SiteCollectionScanned(ScanId, CancellationToken);
+                            }
                         }
                     }
                 }
                 catch (Exception ex)
                 {
+                    if (CancellationToken.IsCancellationRequested ||
+                        !await ScanManager.IsActiveScanTokenAsync(ScanId, CancellationToken))
+                    {
+                        Log.Information(
+                            "Assessment {ScanId} site collection {SiteCollectionUrl} stopped because the assessment was paused or terminated.",
+                            ScanId,
+                            siteCollection.SiteCollectionUrl);
+                        return;
+                    }
+
                     if (siteCollection.OptionsBase is ClassicOptions { Pages: true })
                         await LegacyScopeEvidence.RecordScopeAsync(
                             ScanId,
                             siteCollection.SiteCollectionUrl,
                             "",
                             "SiteCollection",
-                            CancellationToken.IsCancellationRequested ? "Cancelled" : "Failed",
+                            "Failed",
                             ex,
                             stage: "SiteScan");
-                    // Increase the site collections scanned in memory counter to ensure the "to process count" is updated
-                    ScanManager.SiteCollectionScanned(ScanId);
 
                     // Log the error that happened
                     Log.Error(
@@ -235,10 +274,30 @@ namespace PnP.Scanning.Core.Queues
                         "Error happened during assessing of {SiteCollectionUrl} for assessment {ScanId}",
                         siteCollection.SiteCollectionUrl,
                         ScanId);
-                    await StorageManager.EndSiteCollectionScanWithErrorAsync(
-                        ScanId,
-                        siteCollection.SiteCollectionUrl,
-                        ex);
+                    try
+                    {
+                        if (await StorageManager.EndSiteCollectionScanWithErrorAsync(
+                                ScanId,
+                                siteCollection.SiteCollectionUrl,
+                                ex))
+                        {
+                            // Advance the in-memory completion counter only after the terminal site write commits.
+                            ScanManager.SiteCollectionScanned(ScanId, CancellationToken);
+                        }
+                    }
+                    catch (Exception settleEx)
+                    {
+                        Log.Error(
+                            settleEx,
+                            "Could not durably settle failed site collection {SiteCollectionUrl} for assessment {ScanId}; terminating assessment so it does not hang",
+                            siteCollection.SiteCollectionUrl,
+                            ScanId);
+                        await ScanManager.TryTerminateOnSettlementFailureAsync(ScanId, CancellationToken);
+                    }
+                }
+                finally
+                {
+                    admittedScan.ExitSiteWorker();
                 }
             }
             else

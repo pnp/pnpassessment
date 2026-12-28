@@ -8,6 +8,7 @@ namespace PnP.Scanning.Core.Services
     internal sealed class Scan
     {
         private int siteCollectionsScanned = 0;
+        private int activeSiteWorkers = 0;
         private int requestWasThrottled = 0;
         private int requestWasRetriedDueToNetworkIssues = 0;
 
@@ -83,5 +84,15 @@ namespace PnP.Scanning.Core.Services
         }
 
         internal bool PostScanRunning { get; set; }
+
+        internal bool PauseOperationActive { get; set; }
+
+        internal bool PendingTermination { get; set; }
+
+        internal int ActiveSiteWorkers => Volatile.Read(ref activeSiteWorkers);
+
+        internal void EnterSiteWorker() => Interlocked.Increment(ref activeSiteWorkers);
+
+        internal void ExitSiteWorker() => Interlocked.Decrement(ref activeSiteWorkers);
     }
 }

@@ -43,6 +43,7 @@ namespace PnP.Scanning.Core.Services
         private const string ClassicSiteSummariesCsv = "classicsitesummaries.csv";
         private const string ClassicPublishingSiteSummariesCsv = "classicpublishingsitesummaries.csv";
         private const string ClassicPageAuditUsageCsv = "classicpageauditusage.csv";
+        private const string ClassicPagesOmittedCsv = "classicpagesomitted.csv";
 
         private const string ClassicAddInsCsv = "classicaddins.csv";
         private const string ClassicACSPrincipalsCsv = "classicacsprincipals.csv";
@@ -194,6 +195,10 @@ namespace PnP.Scanning.Core.Services
             string delimiter = null)
         {
             exportPath = EnsureReportPath(scanId, exportPath);
+            string dbPath = Path.Join(StorageManager.GetScanDataFolder(scanId), StorageManager.DbName);
+            using IDisposable compatibilityReadLease = await SqliteDatabaseCoordinator.EnterCompatibilityReadAsync(
+                dbPath,
+                CancellationToken.None);
 
             using (var dbContext = await StorageManager.GetScanContextForDataExportAsync(scanId))
             {
@@ -210,6 +215,31 @@ namespace PnP.Scanning.Core.Services
                 {
                     Log.Error("Assessment {ScanId} was not Finished or Paused, can't export the data", scanId);
                     throw new Exception($"Assessment {scanId} was not Finished or Paused, can't export the data");
+                }
+
+                if (await dbContext.Properties.AsNoTracking().AnyAsync(
+                        p => p.ScanId == scanId && p.Name == Storage.Pipeline.PipelineStore.MaterializationInProgressProperty))
+                {
+                    throw new InvalidOperationException(
+                        $"Classic report materialization for assessment {scanId} is incomplete (interrupted rebuild); " +
+                        "re-run report generation to rebuild the compatibility tables.");
+                }
+
+                bool isClassicMode = string.Equals(
+                    scan.CLIMode,
+                    Mode.Classic.ToString(),
+                    StringComparison.OrdinalIgnoreCase);
+                bool hasIncompletePostScan =
+                    (isClassicMode && scan.PostScanStatus is SiteWebStatus.Failed or SiteWebStatus.Running) ||
+                    (!isClassicMode && scan.Status == ScanStatus.Paused &&
+                     scan.PostScanStatus is SiteWebStatus.Failed or SiteWebStatus.Running);
+                if (hasIncompletePostScan ||
+                    await dbContext.Properties.AsNoTracking().AnyAsync(
+                        p => p.ScanId == scanId && p.Name == StorageManager.ClassicPostScanInProgressProperty))
+                {
+                    throw new InvalidOperationException(
+                        $"Post-scan summary rebuild for assessment {scanId} is incomplete (interrupted post-scan); " +
+                        "restart the assessment to finish consolidation before exporting.");
                 }
 
                 // Write the entire export set to a staging directory and publish only after all files succeed,
@@ -236,6 +266,10 @@ namespace PnP.Scanning.Core.Services
                                                 p.Name != "ClassicMaterializedRunId" &&
                                                 p.Name != "ClassicMaterializedReportDigest" &&
                                                 p.Name != Storage.Pipeline.PipelineStore.MaterializedVersionProperty &&
+                                                p.Name != Storage.Pipeline.PipelineStore.MaterializationInProgressProperty &&
+                                                p.Name != Storage.Pipeline.PipelineStore.AuditDiagnosticProperty &&
+                                                p.Name != StorageManager.ClassicPostScanInProgressProperty &&
+                                                !p.Name.StartsWith(Storage.Pipeline.PipelineStore.PublishInProgressPropertyPrefix) &&
                                                 !p.Name.StartsWith("PipelineCollectionOptions:"))
                                     .AsAsyncEnumerable());
                         }
@@ -487,10 +521,10 @@ namespace PnP.Scanning.Core.Services
             using Mutex publishMutex = AcquireDirectoryPublishMutex(exportPath);
             try
             {
-                bool wroteUsageCsv = File.Exists(Path.Join(stagingPath, ClassicPageAuditUsageCsv));
                 string backupPath = Path.Combine(exportPath, ".backup-" + Guid.NewGuid().ToString("N"));
                 List<(string DestFile, string BackupFile)> replacedFiles = [];
                 List<string> newlyCreatedFiles = [];
+                HashSet<string> stagedFileNames = new(StringComparer.OrdinalIgnoreCase);
                 bool publicationSucceeded = false;
                 bool rollbackSucceeded = false;
                 try
@@ -499,6 +533,7 @@ namespace PnP.Scanning.Core.Services
                     foreach (string stagedFile in Directory.EnumerateFiles(stagingPath))
                     {
                         string fileName = Path.GetFileName(stagedFile);
+                        stagedFileNames.Add(fileName);
                         string destFile = Path.Join(exportPath, fileName);
                         bool existed = File.Exists(destFile);
                         if (existed)
@@ -513,14 +548,18 @@ namespace PnP.Scanning.Core.Services
                             newlyCreatedFiles.Add(destFile);
                     }
 
-                    if (removeStaleUsageCsv && !wroteUsageCsv)
+                    if (removeStaleUsageCsv)
                     {
-                        string staleUsage = Path.Join(exportPath, ClassicPageAuditUsageCsv);
-                        if (File.Exists(staleUsage))
+                        foreach (string optionalStale in new[] { ClassicPageAuditUsageCsv, ClassicPagesOmittedCsv })
                         {
-                            string backupUsage = Path.Join(backupPath, ClassicPageAuditUsageCsv);
-                            move(staleUsage, backupUsage);
-                            replacedFiles.Add((staleUsage, backupUsage));
+                            if (stagedFileNames.Contains(optionalStale)) continue;
+                            string staleFile = Path.Join(exportPath, optionalStale);
+                            if (File.Exists(staleFile))
+                            {
+                                string backupStale = Path.Join(backupPath, optionalStale);
+                                move(staleFile, backupStale);
+                                replacedFiles.Add((staleFile, backupStale));
+                            }
                         }
                     }
 

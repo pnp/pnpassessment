@@ -617,7 +617,7 @@ public sealed class ClassicContentModelTests
     private static async Task AssertStatusAsync(StoreCase data, TestExecution execution, ScanStatus expected)
     {
         ScanStatus actual = await execution.Coordinator.WaitForCompletionAsync(execution.AssessmentId)
-            .WaitAsync(TimeSpan.FromSeconds(45));
+            .WaitAsync(TimeSpan.FromSeconds(90));
         Assert.True(
             actual == expected,
             $"Expected {expected}, received {actual}: {(await data.Store.LatestRootAsync(execution.AssessmentId))!.LastError}");

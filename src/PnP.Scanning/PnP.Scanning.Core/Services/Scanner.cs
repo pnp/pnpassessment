@@ -150,53 +150,130 @@ namespace PnP.Scanning.Core.Services
 
                 await responseStream.WriteAsync(new PauseStatus { Status = "Start pausing" });
 
-                // Start the pausing 
-                await scanManager.SetPausingStatusAsync(scanId, request.All, Storage.ScanStatus.Pausing);
+                // Start the pausing and pin the exact scan instances being drained/consolidated/settled
+                var admit = await scanManager.SetPausingStatusWithOutcomeAsync(scanId, request.All, Storage.ScanStatus.Pausing);
+                var pausedTargets = admit.Targets;
+                try
+                {
+                    if (admit.TerminatedCount > 0)
+                    {
+                        await responseStream.WriteAsync(
+                            new PauseStatus
+                            {
+                                Status = $"{admit.TerminatedCount} assessment(s) settled as Terminated instead of Paused",
+                                Type = Constants.MessageWarning,
+                            });
+                    }
 
-                await responseStream.WriteAsync(
-                    new PauseStatus { Status = "Waiting for running web assessments to complete..." });
+                    if (admit.AlreadyPausingCount > 0)
+                    {
+                        await responseStream.WriteAsync(
+                            new PauseStatus
+                            {
+                                Status = $"{admit.AlreadyPausingCount} assessment(s) already have a pause operation in progress",
+                                Type = Constants.MessageWarning,
+                            });
+                    }
 
-                // Wait for running web scans to complete
-                bool waitSucceeded = await scanManager.WaitForPendingWebScansAsync(
-                    scanId,
-                    request.All
+                    if (pausedTargets.Count == 0)
+                    {
+                        if (admit.TerminatedCount == 0 && admit.AlreadyPausingCount == 0)
+                        {
+                            await responseStream.WriteAsync(
+                                new PauseStatus
+                                {
+                                    Status = "No active assessments were eligible to pause",
+                                    Type = Constants.MessageWarning,
+                                });
+                        }
+
+                        return;
+                    }
+
+                    await responseStream.WriteAsync(
+                        new PauseStatus { Status = "Waiting for running web assessments to complete..." });
+
+                    // Wait for running web scans to complete
+                    bool waitSucceeded = await scanManager.WaitForPendingWebScansAsync(
+                        scanId,
+                        request.All
 #if DEBUG
-                    // Don't retry that long in debug mode
-                    , maxChecks: 3
+                        // Don't retry that long in debug mode
+                        , maxChecks: 3
 #endif
-                );
+                        , targets: pausedTargets
+                    );
 
-                if (waitSucceeded)
-                {
-                    // All waiting web scans finished in time, continue with the pasuing
-                    await responseStream.WriteAsync(
-                        new PauseStatus { Status = "Running web assessments have completed" });
+                    if (waitSucceeded)
+                    {
+                        // All waiting web scans finished in time, continue with the pasuing
+                        await responseStream.WriteAsync(
+                            new PauseStatus { Status = "Running web assessments have completed" });
 
-                    await responseStream.WriteAsync(
-                        new PauseStatus { Status = "Implement pausing in assessment database(s)" });
+                        await responseStream.WriteAsync(
+                            new PauseStatus { Status = "Implement pausing in assessment database(s)" });
 
-                    // Update scan database(s)
-                    await scanManager.PrepareDatabaseForPauseAsync(scanId, request.All);
+                        // Update scan database(s)
+                        await scanManager.PrepareDatabaseForPauseAsync(scanId, request.All, pausedTargets);
 
-                    await responseStream.WriteAsync(new PauseStatus { Status = "Assessment database(s) are paused" });
+                        await responseStream.WriteAsync(new PauseStatus { Status = "Assessment database(s) are paused" });
 
-                    // Finalized the pausing 
-                    await scanManager.SetPausingStatusAsync(scanId, request.All, Storage.ScanStatus.Paused);
+                        // Finalized the pausing
+                        var settled = await scanManager.SetPausingStatusWithOutcomeAsync(
+                            scanId,
+                            request.All,
+                            Storage.ScanStatus.Paused,
+                            pausedTargets);
 
-                    await responseStream.WriteAsync(new PauseStatus { Status = "Pausing done" });
+                        if (settled.TerminatedCount > 0)
+                        {
+                            await responseStream.WriteAsync(
+                                new PauseStatus
+                                {
+                                    Status = $"{settled.TerminatedCount} assessment(s) settled as Terminated instead of Paused",
+                                    Type = Constants.MessageWarning,
+                                });
+                        }
+
+                        if (settled.Targets.Count == pausedTargets.Count &&
+                            admit.AlreadyPausingCount == 0 &&
+                            admit.TerminatedCount == 0 &&
+                            settled.TerminatedCount == 0 &&
+                            settled.AlreadySettledCount == 0)
+                        {
+                            await responseStream.WriteAsync(new PauseStatus { Status = "Pausing done" });
+                        }
+                        else
+                        {
+                            await responseStream.WriteAsync(
+                                new PauseStatus
+                                {
+                                    Status = $"Pausing completed partially ({settled.Targets.Count} paused, {admit.TerminatedCount + settled.TerminatedCount} terminated, {admit.AlreadyPausingCount} still pausing)",
+                                    Type = Constants.MessageWarning,
+                                });
+                        }
+                    }
+                    else
+                    {
+                        await responseStream.WriteAsync(
+                            new PauseStatus { Status = "Pausing did not happen timely, marking assessment as terminated" });
+
+                        // Start request cancellation to break out of the possible throttling retry loops
+                        scanManager.CancelScan(scanId, request.All, pausedTargets);
+
+                        // Finalized the pausing
+                        await scanManager.SetPausingStatusWithOutcomeAsync(
+                            scanId,
+                            request.All,
+                            Storage.ScanStatus.Terminated,
+                            pausedTargets);
+
+                        await responseStream.WriteAsync(new PauseStatus { Status = "Assessments was terminated" });
+                    }
                 }
-                else
+                finally
                 {
-                    await responseStream.WriteAsync(
-                        new PauseStatus { Status = "Pausing did not happen timely, marking assessment as terminated" });
-
-                    // Start request cancellation to break out of the possible throttling retry loops
-                    scanManager.CancelScan(scanId, request.All);
-
-                    // Finalized the pausing 
-                    await scanManager.SetPausingStatusAsync(scanId, request.All, Storage.ScanStatus.Terminated);
-
-                    await responseStream.WriteAsync(new PauseStatus { Status = "Assessments was terminated" });
+                    scanManager.ReleasePauseOwnership(pausedTargets);
                 }
 
                 await telemetryManager.LogScanEventAsync(scanId, TelemetryEvent.Pause);

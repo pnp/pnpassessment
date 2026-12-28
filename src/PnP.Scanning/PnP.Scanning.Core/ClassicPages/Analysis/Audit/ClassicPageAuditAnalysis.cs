@@ -16,6 +16,9 @@ internal sealed record ClassicAuditPageStats(string PageUrl, int Views, int Crea
 /// </summary>
 internal static class ClassicPageAuditAnalysis
 {
+    /// <summary>Shared distinct-user saturation cap enforced across SQLite materialization and CSV report exports.</summary>
+    internal const int MaxUniqueUsers = 10_000;
+
     internal static IEqualityComparer<string> LocatorComparer { get; } = new FullLocatorComparer();
     internal static IEqualityComparer<string> AuditUriComparer { get; } = new AuditUriEqualityComparer();
 

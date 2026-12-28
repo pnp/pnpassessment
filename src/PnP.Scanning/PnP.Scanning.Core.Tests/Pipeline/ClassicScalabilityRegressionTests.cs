@@ -769,7 +769,8 @@ public sealed class ClassicScalabilityRegressionTests
         Assert.Equal(15000, usage!.Value.Views);
         Assert.Equal(1, usage.Value.Creates);
         Assert.Equal(12, usage.Value.Edits);
-        Assert.Equal(12000, usage.Value.UniqueUsers);
+        // Distinct user counts saturate at ClassicPageAuditAnalysis.MaxUniqueUsers (10,000) identically across SQLite & CSV.
+        Assert.Equal(Core.ClassicPages.Analysis.Audit.ClassicPageAuditAnalysis.MaxUniqueUsers, usage.Value.UniqueUsers);
     }
 
     [Fact]

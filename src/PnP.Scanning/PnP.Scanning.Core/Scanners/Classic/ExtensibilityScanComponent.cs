@@ -62,7 +62,7 @@ namespace PnP.Scanning.Core.Scanners
                 remediationCodes.Add(RemediationCodes.CE4.ToString());
             }
 
-            using (var dbContext = new ScanContext(scannerBase.ScanId))
+            using (var dbContext = StorageManager.OpenExistingScanContext(scannerBase.ScanId, readOnly: true))
             {
                 foreach (var userCustomAction in dbContext.ClassicUserCustomActions.Where(p => p.ScanId == scannerBase.ScanId && p.SiteUrl == scannerBase.SiteUrl && p.WebUrl == scannerBase.WebUrl))
                 {

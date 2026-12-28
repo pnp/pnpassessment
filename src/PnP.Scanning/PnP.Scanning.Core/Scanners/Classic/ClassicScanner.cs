@@ -3,6 +3,7 @@ using PnP.Scanning.Core.ClassicPages.Compatibility.Legacy;
 using PnP.Scanning.Core.ClassicPages.Analysis.Page;
 using EFCore.BulkExtensions;
 using EFQuery = Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.SharePoint.Client;
 using PnP.Core.Model;
 using PnP.Core.Model.SharePoint;
@@ -490,116 +491,207 @@ namespace PnP.Scanning.Core.Scanners
                     verdict);
             }
 
-            using (ScanContext dbContext = new ScanContext(ScanId))
+            // Make post-scan summary rebuild bounded, fenced, and restart-safe across pause/crash restarts: acquire the
+            // assessment compatibility write lease OUTSIDE the SQLite writer gate, persist ClassicPostScanInProgress
+            // BEFORE deleting any derived rows, rebuild in bounded batches, and clear the marker ONLY after completion.
+            string dbPath = Path.Join(StorageManager.GetScanDataFolder(ScanId), StorageManager.DbName);
+            using IDisposable compatibilityWriteLease = await SqliteDatabaseCoordinator.EnterCompatibilityWriteAsync(
+                dbPath,
+                CancellationToken.None);
+            await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                dbPath,
+                async () =>
+                {
+                    using ScanContext markerDb = StorageManager.OpenExistingScanContext(ScanId);
+                    await SqliteDatabaseCoordinator.ApplyWriterJournalSizeLimitAsync(markerDb);
+                    Property existing = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+                        markerDb.Properties,
+                        p => p.ScanId == ScanId && p.Name == StorageManager.ClassicPostScanInProgressProperty);
+                    if (existing != null)
+                        existing.Value = "true";
+                    else
+                        markerDb.Properties.Add(new Property
+                        {
+                            ScanId = ScanId,
+                            Name = StorageManager.ClassicPostScanInProgressProperty,
+                            Type = "System.Boolean",
+                            Value = "true",
+                        });
+                    await markerDb.SaveChangesAsync();
+                });
+
+            try
             {
-                // T9: before aggregating webs into site collections, roll each web's per-page
-                // transformation readiness up into its ClassicWebSummary and build the scan-wide unique
-                // web part inventory. The site loop below then reads the now-populated web columns.
-                await StorageManager.ComputeAndStoreWebPageRollupsAsync(dbContext, ScanId);
-                await StorageManager.PopulateWebPartUniqueAsync(dbContext, ScanId, ClassicCompatibility.MappingManager);
+                const int deleteBatchRows = 500;
+                foreach (string table in new[] { "ClassicWebPartUniques", "ClassicPublishingSiteSummaries", "ClassicSiteSummaries" })
+                {
+                    string deleteSql =
+                        $"DELETE FROM \"{table}\" WHERE rowid IN (SELECT rowid FROM \"{table}\" WHERE \"ScanId\" = {{0}} LIMIT {deleteBatchRows});";
+                    while (true)
+                    {
+                        int deleted = await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                            dbPath,
+                            async () =>
+                            {
+                                using ScanContext deleteDb = StorageManager.OpenExistingScanContext(ScanId);
+                                int rows = await deleteDb.Database.ExecuteSqlRawAsync(deleteSql, ScanId);
+                                await SqliteDatabaseCoordinator.TryCheckpointWalBestEffortAsync(deleteDb, dbPath, force: false);
+                                return rows;
+                            });
+                        if (deleted < deleteBatchRows) break;
+                    }
+                }
 
-                // Roll the publishing webs + pages up into one per-site-collection publishing-portal line
-                // (parity with the legacy ModernizationPublishingSiteScanResults.csv). Reads the web summaries
-                // populated during the scan, so it runs after the web-level rollups above.
-                await StorageManager.PopulatePublishingSiteSummaryAsync(dbContext, ScanId);
+                await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                    dbPath,
+                    async () =>
+                    {
+                        using ScanContext rollupDb = StorageManager.OpenExistingScanContext(ScanId);
+                        await StorageManager.ComputeAndStoreWebPageRollupsAsync(rollupDb, ScanId);
+                        await StorageManager.PopulateWebPartUniqueAsync(rollupDb, ScanId, ClassicCompatibility.MappingManager);
+                        await SqliteDatabaseCoordinator.TryCheckpointWalBestEffortAsync(rollupDb, dbPath, force: false);
+                    });
 
-                // Iterate over the sites to populate the classic site collection overview table
+                // Aggregate publishing site summaries in 100-site batched ReadOnly queries (releasing the writer gate
+                // between committed batches so large tenants never hold the assessment writer lock across 50,000 SELECTs).
+                await StorageManager.PopulatePublishingSiteSummaryBoundedAsync(ScanId);
+
+                // Stream ClassicWebSummaries in keyset-paginated ReadOnly batches (O(1) RAM, zero EF tracking) and
+                // persist ClassicSiteSummaries in bounded 200-site transactions so WAL stays small on large tenants.
+                const int webReadBatchSize = 500;
+                const int siteWriteBatchSize = 200;
+                string afterSiteUrl = null;
+                string afterWebUrl = null;
                 string lastSiteUrl = null;
                 HashSet<string> webTemplates = null;
                 HashSet<string> remediationCodes = null;
                 ClassicSiteSummary classicSiteCollection = null;
+                List<ClassicSiteSummary> pendingSites = new(siteWriteBatchSize);
 
-                foreach (ClassicWebSummary web in dbContext.ClassicWebSummaries.Where(p => p.ScanId == ScanId)
-                             .OrderBy(p => p.SiteUrl)
-                             .ThenBy(p => p.WebUrl))
+                async Task FlushPendingSiteSummariesAsync()
                 {
-                    if (lastSiteUrl == null || lastSiteUrl != web.SiteUrl)
-                    {
-                        // We're starting to process a new site collection, so store the previous one
-                        if (lastSiteUrl != null)
+                    if (pendingSites.Count == 0) return;
+                    ClassicSiteSummary[] chunk = pendingSites.ToArray();
+                    pendingSites.Clear();
+                    await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                        dbPath,
+                        async () =>
                         {
-                            AddClassicSiteCollection(dbContext, webTemplates, remediationCodes, classicSiteCollection);
-                        }
-
-                        // Initialize variables for the new site collection
-                        classicSiteCollection = new ClassicSiteSummary { ScanId = ScanId, SiteUrl = web.SiteUrl, };
-
-                        lastSiteUrl = web.SiteUrl;
-                        webTemplates = new HashSet<string>();
-                        remediationCodes = new HashSet<string>();
-                    }
-
-                    if (web.WebUrl != "/")
-                    {
-                        // We're processing a subweb
-                        classicSiteCollection.SubWebCount++;
-
-                        // Check the sub web depth
-                        int depth = CountCharsUsingForeachSpan(web.WebUrl, '/');
-                        if (depth > classicSiteCollection.SubWebDepth)
-                        {
-                            classicSiteCollection.SubWebDepth = depth;
-                        }
-
-                        // maintain list of unique sub web templates
-                        webTemplates.Add(web.Template);
-
-                        if (web.LastItemUserModifiedDate > classicSiteCollection.LastItemUserModifiedDate)
-                        {
-                            classicSiteCollection.LastItemUserModifiedDate = web.LastItemUserModifiedDate;
-                        }
-                    }
-                    else
-                    {
-                        classicSiteCollection.RootWebTemplate = web.Template;
-                        classicSiteCollection.LastItemUserModifiedDate = web.LastItemUserModifiedDate;
-                    }
-
-                    classicSiteCollection.ClassicLists += web.ClassicLists;
-                    classicSiteCollection.ModernLists += web.ModernLists;
-
-                    classicSiteCollection.ClassicPages += web.ClassicPages;
-                    classicSiteCollection.ModernPages += web.ModernPages;
-                    classicSiteCollection.ClassicWikiPages += web.ClassicWikiPages;
-                    classicSiteCollection.ClassicASPXPages += web.ClassicASPXPages;
-                    classicSiteCollection.ClassicBlogPages += web.ClassicBlogPages;
-                    classicSiteCollection.ClassicWebPartPages += web.ClassicWebPartPages;
-                    classicSiteCollection.ClassicPublishingPages += web.ClassicPublishingPages;
-
-                    // T9: page transformation readiness rollups. The count columns sum directly; the
-                    // AvgMappingPercentage field is used here as a running SUM of page percentages over the
-                    // measurable population (MappableWebPartPages + UnmappedWebPartPages, since partial web-part
-                    // reads count in PagesWithWebParts while withholding MappingPercentage) and is normalized
-                    // to the site-wide weighted mean in AddClassicSiteCollection.
-                    classicSiteCollection.PagesWithWebParts += web.PagesWithWebParts;
-                    classicSiteCollection.MappableWebPartPages += web.MappableWebPartPages;
-                    classicSiteCollection.UnmappedWebPartPages += web.UnmappedWebPartPages;
-                    classicSiteCollection.UncustomizedHomePages += web.UncustomizedHomePages;
-                    classicSiteCollection.AvgMappingPercentage +=
-                        web.AvgMappingPercentage * (web.MappableWebPartPages + web.UnmappedWebPartPages);
-
-                    classicSiteCollection.ClassicWorkflows += web.ClassicWorkflows;
-
-                    classicSiteCollection.ClassicInfoPathForms += web.ClassicInfoPathForms;
-
-                    classicSiteCollection.ClassicExtensibilities += web.ClassicExtensibilities;
-                    classicSiteCollection.SharePointAddIns += web.SharePointAddIns;
-                    classicSiteCollection.AzureACSPrincipals += web.AzureACSPrincipals;
-
-                    AggregateRemediationCodes(remediationCodes, web.AggregatedRemediationCodes);
+                            using ScanContext siteDb = StorageManager.OpenExistingScanContext(ScanId);
+                            siteDb.ClassicSiteSummaries.AddRange(chunk);
+                            await siteDb.SaveChangesAsync();
+                            await SqliteDatabaseCoordinator.TryCheckpointWalBestEffortAsync(siteDb, dbPath, force: false);
+                        });
                 }
 
-                // Store the last site collection
-                AddClassicSiteCollection(dbContext, webTemplates, remediationCodes, classicSiteCollection);
+                while (true)
+                {
+                    List<ClassicWebSummary> webBatch;
+                    using (await SqliteDatabaseCoordinator.EnterReadAsync(dbPath, CancellationToken.None))
+                    using (ScanContext readDb = StorageManager.OpenExistingScanContext(ScanId, readOnly: true))
+                    {
+                        IQueryable<ClassicWebSummary> query = afterSiteUrl == null
+                            ? readDb.ClassicWebSummaries.AsNoTracking()
+                                .Where(p => p.ScanId == ScanId)
+                            : readDb.ClassicWebSummaries.AsNoTracking()
+                                .Where(p => p.ScanId == ScanId &&
+                                            (string.Compare(p.SiteUrl, afterSiteUrl) > 0 ||
+                                             (p.SiteUrl == afterSiteUrl && string.Compare(p.WebUrl, afterWebUrl) > 0)));
+                        webBatch = await EFQuery.ToListAsync(
+                            query
+                                .OrderBy(p => p.SiteUrl)
+                                .ThenBy(p => p.WebUrl)
+                                .Take(webReadBatchSize));
+                    }
 
-                // Persist the changes
-                await dbContext.SaveChangesAsync();
+                    if (webBatch.Count == 0) break;
 
-                // Audit log usage collection — replaces the legacy SharePoint Search page-usage pipeline.
-                // Skipped when --skipusageinformation is passed, matching the semantics of the old flag, and when
-                // pages are not assessed: usage is counted per page, and its queries can take up to 90 minutes.
+                    foreach (ClassicWebSummary web in webBatch)
+                    {
+                        if (lastSiteUrl == null || lastSiteUrl != web.SiteUrl)
+                        {
+                            if (lastSiteUrl != null)
+                            {
+                                FinalizeClassicSiteCollection(webTemplates, remediationCodes, classicSiteCollection, pendingSites);
+                                if (pendingSites.Count >= siteWriteBatchSize)
+                                    await FlushPendingSiteSummariesAsync();
+                            }
+
+                            classicSiteCollection = new ClassicSiteSummary { ScanId = ScanId, SiteUrl = web.SiteUrl, };
+                            lastSiteUrl = web.SiteUrl;
+                            webTemplates = new HashSet<string>();
+                            remediationCodes = new HashSet<string>();
+                        }
+
+                        if (web.WebUrl != "/")
+                        {
+                            classicSiteCollection.SubWebCount++;
+                            int depth = CountCharsUsingForeachSpan(web.WebUrl, '/');
+                            if (depth > classicSiteCollection.SubWebDepth)
+                                classicSiteCollection.SubWebDepth = depth;
+                            webTemplates.Add(web.Template);
+                            if (web.LastItemUserModifiedDate > classicSiteCollection.LastItemUserModifiedDate)
+                                classicSiteCollection.LastItemUserModifiedDate = web.LastItemUserModifiedDate;
+                        }
+                        else
+                        {
+                            classicSiteCollection.RootWebTemplate = web.Template;
+                            classicSiteCollection.LastItemUserModifiedDate = web.LastItemUserModifiedDate;
+                        }
+
+                        classicSiteCollection.ClassicLists += web.ClassicLists;
+                        classicSiteCollection.ModernLists += web.ModernLists;
+
+                        classicSiteCollection.ClassicPages += web.ClassicPages;
+                        classicSiteCollection.ModernPages += web.ModernPages;
+                        classicSiteCollection.ClassicWikiPages += web.ClassicWikiPages;
+                        classicSiteCollection.ClassicASPXPages += web.ClassicASPXPages;
+                        classicSiteCollection.ClassicBlogPages += web.ClassicBlogPages;
+                        classicSiteCollection.ClassicWebPartPages += web.ClassicWebPartPages;
+                        classicSiteCollection.ClassicPublishingPages += web.ClassicPublishingPages;
+
+                        classicSiteCollection.PagesWithWebParts += web.PagesWithWebParts;
+                        classicSiteCollection.MappableWebPartPages += web.MappableWebPartPages;
+                        classicSiteCollection.UnmappedWebPartPages += web.UnmappedWebPartPages;
+                        classicSiteCollection.UncustomizedHomePages += web.UncustomizedHomePages;
+                        classicSiteCollection.AvgMappingPercentage +=
+                            web.AvgMappingPercentage * (web.MappableWebPartPages + web.UnmappedWebPartPages);
+
+                        classicSiteCollection.ClassicWorkflows += web.ClassicWorkflows;
+                        classicSiteCollection.ClassicInfoPathForms += web.ClassicInfoPathForms;
+                        classicSiteCollection.ClassicExtensibilities += web.ClassicExtensibilities;
+                        classicSiteCollection.SharePointAddIns += web.SharePointAddIns;
+                        classicSiteCollection.AzureACSPrincipals += web.AzureACSPrincipals;
+
+                        AggregateRemediationCodes(remediationCodes, web.AggregatedRemediationCodes);
+                    }
+
+                    ClassicWebSummary tail = webBatch[^1];
+                    afterSiteUrl = tail.SiteUrl;
+                    afterWebUrl = tail.WebUrl;
+                    if (webBatch.Count < webReadBatchSize) break;
+                }
+
+                FinalizeClassicSiteCollection(webTemplates, remediationCodes, classicSiteCollection, pendingSites);
+                await FlushPendingSiteSummariesAsync();
+
                 if (Options.CollectsUsageInformation)
                 {
+                    using ScanContext dbContext = StorageManager.OpenExistingScanContext(ScanId);
+                    while (true)
+                    {
+                        int deleted = await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                            dbPath,
+                            async () =>
+                            {
+                                using ScanContext delDb = StorageManager.OpenExistingScanContext(ScanId);
+                                return await delDb.Database.ExecuteSqlRawAsync(
+                                    $"DELETE FROM \"ClassicPageAuditUsages\" WHERE rowid IN (SELECT rowid FROM \"ClassicPageAuditUsages\" WHERE \"ScanId\" = {{0}} LIMIT {deleteBatchRows});",
+                                    ScanId);
+                            });
+                        if (deleted < deleteBatchRows) break;
+                    }
+
                     Authentication.AuthenticationManager authManager = ScanManager.GetScanAuthenticationManager(ScanId);
                     Storage.Scan scan = dbContext.Scans.FirstOrDefault(p => p.ScanId == ScanId);
                     string environment = scan?.CLIEnvironment ??
@@ -607,8 +699,6 @@ namespace PnP.Scanning.Core.Scanners
                     int windowDays = Options.AuditLogWindowDays;
                     DateTime windowEnd = DateTime.UtcNow;
                     DateTime windowStart = windowEnd.AddDays(-windowDays);
-                    // Use the scan's live cancellation token so pause/abort is honoured during the
-                    // potentially long audit log query (up to 45 min per chunk).
                     CancellationToken ct = ScanManager.GetCancellationTokenSource(ScanId).Token;
                     try
                     {
@@ -621,26 +711,25 @@ namespace PnP.Scanning.Core.Scanners
                             windowEnd,
                             ct);
                     }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        Logger.Warning("Audit log collection was cancelled for scan {ScanId}", ScanId);
+                        throw;
+                    }
                     catch (OperationCanceledException)
                     {
                         Logger.Warning("Audit log collection was cancelled for scan {ScanId}", ScanId);
                     }
                     catch (Exception ex)
                     {
-                        // Log and continue — a failure here (e.g. BulkInsert / OOM / Graph API error) must not
-                        // fail the entire post-scan phase and discard site summaries already committed.
                         Logger.Warning(
                             ex,
                             "Audit log collection failed for scan {ScanId}: {Error}",
                             ScanId,
                             ex.Message);
 
-                        // Write a site-level error row per scanned site so classicpageauditusage.csv
-                        // is generated and the customer can see what went wrong instead of finding a missing file.
                         try
                         {
-                            // Reuse the outer dbContext — opening a second ScanContext while the outer
-                            // connection is still alive causes "database is locked" in SQLite DELETE mode.
                             List<string> siteUrls = dbContext.ClassicSiteSummaries.Where(p => p.ScanId == ScanId)
                                 .Select(p => p.SiteUrl)
                                 .ToList();
@@ -667,16 +756,40 @@ namespace PnP.Scanning.Core.Scanners
                         }
                     }
                 }
+
+                // Clear ClassicPostScanInProgress ONLY after all derived summary batches (and audit collection) finished!
+                await SqliteDatabaseCoordinator.ExecuteWriteAsync(
+                    dbPath,
+                    async () =>
+                    {
+                        using ScanContext clearDb = StorageManager.OpenExistingScanContext(ScanId);
+                        Property marker = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+                            clearDb.Properties,
+                            p => p.ScanId == ScanId && p.Name == StorageManager.ClassicPostScanInProgressProperty);
+                        if (marker != null)
+                        {
+                            clearDb.Properties.Remove(marker);
+                            await clearDb.SaveChangesAsync();
+                        }
+
+                        await SqliteDatabaseCoordinator.TryCheckpointWalBestEffortAsync(clearDb, dbPath, force: true);
+                    });
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException &&
+                                       !StorageExceptionClassifier.IsLocalStorageOrIntegrityFailure(ex))
+            {
+                throw new global::PnP.Scanning.Core.Pipeline.Contracts.Module.SnapshotIntegrityException(
+                    $"Legacy Classic post-scan summary rebuild failed for assessment {ScanId} while incomplete: {ex.Message}");
             }
 
             Logger.Information("Post assessment work done");
         }
 
-        private static void AddClassicSiteCollection(
-            ScanContext dbContext,
+        private static void FinalizeClassicSiteCollection(
             HashSet<string> webTemplates,
             HashSet<string> remediationCodes,
-            ClassicSiteSummary classicSiteCollection)
+            ClassicSiteSummary classicSiteCollection,
+            List<ClassicSiteSummary> output)
         {
             // All Webs can fail before producing summaries. Keep their discovery/error rows
             // reportable without a secondary NullReferenceException during post-scan rollup.
@@ -699,8 +812,7 @@ namespace PnP.Scanning.Core.Scanners
                 classicSiteCollection.AvgMappingPercentage /= measuredSitePages;
             }
 
-            // Persist the previously collected site collection data
-            dbContext.ClassicSiteSummaries.Add(classicSiteCollection);
+            output.Add(classicSiteCollection);
         }
 
         internal static SiteType GetSiteType(string webTemplate)

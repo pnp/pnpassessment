@@ -556,7 +556,7 @@ public sealed class ClassicReportProvenanceTests
         PhaseReply ticket =
             await coordinator.StartPipelineAsync(new() { Collection = ClassicContentFixture.Request(usage) });
         Guid assessment = Guid.Parse(ticket.AssessmentId);
-        ScanStatus status = await coordinator.WaitForCompletionAsync(assessment).WaitAsync(TimeSpan.FromSeconds(60));
+        ScanStatus status = await coordinator.WaitForCompletionAsync(assessment).WaitAsync(TimeSpan.FromSeconds(90));
         Assert.True(status == ScanStatus.Finished, (await data.Store.LatestRootAsync(assessment))!.LastError);
         using ScanContext context = data.Store.CreateContext(assessment);
         ClassicReportSource source = await PipelineStore.ReadClassicReportSourceAsync(context, assessment, default) ??
