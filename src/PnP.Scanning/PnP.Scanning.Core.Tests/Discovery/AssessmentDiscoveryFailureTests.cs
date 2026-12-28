@@ -331,6 +331,7 @@ public sealed class AssessmentDiscoveryFailureTests : IClassFixture<ScanContextF
 
         counted.Locations.Should().Be(3);
         counted.ThrottledRequests.Should().Be(2);
+        counted.Lists.Should().Be(0);
         counted.Message.Should()
             .StartWith("3 location(s) could not be listed completely")
             .And.Contain("Throttling stopped 2 listing request(s)");
@@ -408,10 +409,12 @@ public sealed class AssessmentDiscoveryFailureTests : IClassFixture<ScanContextF
 
         ReportManager.IncompleteListings counted = await ReportManager.CountIncompleteListingsAsync(db, scan);
 
-        counted.Locations.Should().Be(4);
+        // Folders c, d and e: the two failed listings of folder c are one location.
+        counted.Locations.Should().Be(3);
         counted.ThrottledRequests.Should().Be(0);
+        counted.SiteCollections.Should().Be(1);
         counted.Message.Should()
-            .StartWith("4 location(s) could not be listed completely")
+            .StartWith("3 location(s) could not be listed completely in 1 site collection(s)")
             .And.Contain("discovery.csv holds these locations among its rows");
         // A throttled listing that the second listing completed leaves no location, so there is no warning.
         new ReportManager.IncompleteListings(0, 1).Message.Should().BeNull();

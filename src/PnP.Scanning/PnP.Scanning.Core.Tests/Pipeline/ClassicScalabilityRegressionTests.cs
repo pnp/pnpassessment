@@ -758,14 +758,19 @@ public sealed class ClassicScalabilityRegressionTests
         await data.Store.ReportWriter(assessmentId, analysisRunId).PublishStreamingAsync(Stream(rows), default);
 
         using ScanContext db = data.Store.CreateContext(assessmentId, readOnly: true);
-        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildAsync(db, analysisRunId, default);
+        await using EphemeralAuditIndex index = await EphemeralAuditIndex.BuildAsync(
+            db,
+            analysisRunId,
+            ["https://contoso.sharepoint.com/sites/busy"],
+            default);
         string locatorKey = Core.ClassicPages.Analysis.Audit.ClassicPageAuditAnalysis.LocatorKey(pageUrl);
         AggregatedAuditUsage? usage = index.LookupAggregated(locatorKey, null);
         Assert.NotNull(usage);
         Assert.Equal(15000, usage!.Value.Views);
         Assert.Equal(1, usage.Value.Creates);
         Assert.Equal(12, usage.Value.Edits);
-        Assert.Equal(12000, usage.Value.UniqueUsers);
+        // Distinct user counts saturate at ClassicPageAuditAnalysis.MaxUniqueUsers (10,000) identically across SQLite & CSV.
+        Assert.Equal(Core.ClassicPages.Analysis.Audit.ClassicPageAuditAnalysis.MaxUniqueUsers, usage.Value.UniqueUsers);
     }
 
     [Fact]
@@ -2223,6 +2228,7 @@ public sealed class ClassicScalabilityRegressionTests
         Dictionary<string, string> telemetryProps = new(StringComparer.Ordinal);
         TelemetryManager.AddStoredSetting(telemetryProps, "ClassicMaterializedRunId", "abc");
         TelemetryManager.AddStoredSetting(telemetryProps, "ClassicMaterializedReportDigest", "def");
+        TelemetryManager.AddStoredSetting(telemetryProps, PipelineStore.MaterializedVersionProperty, PipelineStore.CurrentMaterializedVersion);
         TelemetryManager.AddStoredSetting(telemetryProps, "PipelineCollectionOptions:1234", "{\"Tenant\":\"secret\"}");
         TelemetryManager.AddStoredSetting(telemetryProps, "ClassicPages", "True");
         Assert.Single(telemetryProps);

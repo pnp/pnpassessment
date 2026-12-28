@@ -87,7 +87,7 @@ internal static class AspxPageClassifier
             return new(type, "deprecated", "Inapplicable", "Excluded", null, "DeprecatedHandler");
         if (ModernHandlers.Contains(handler))
             return new(type, "User", "Modern", "Excluded", null, "ExactModernHandler");
-        if (type is "Unknown" or "Other") return new(type, "Unknown", "Unknown", "Unknown", null, "UnmappedHandler");
+        if (type is "Unknown" or "Other") return new(type, "Unknown", "Unknown", "Excluded", null, "UnmappedHandler");
         return new(type, "User", "Classic", "Included", MessageCenterUrl, "ClassicUserPage;MC1464926");
     }
 

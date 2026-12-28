@@ -270,7 +270,10 @@ namespace PnP.Scanning.Core.Services
                 if (options is ClassicOptions { Pages: true } classic)
                 {
                     // Enumerate first: excluding a parent Web must not exclude a differently templated child.
-                    List<EnumeratedWeb> allWebs = await LoadAllWebsInSiteCollectionAsync(context, skipAppWebs: false);
+                    List<EnumeratedWeb> allWebs = await LoadAllWebsInSiteCollectionAsync(
+                        context,
+                        skipAppWebs: false,
+                        normalizeSiteRelativeWebUrls: true);
                     SiteTemplateExclusionPolicy
                         policy = SiteTemplateExclusionPolicy.Parse(classic.ExcludeSiteTemplates);
                     List<ClassicPageDiscovery> decisions = templateEvidence;
@@ -315,7 +318,9 @@ namespace PnP.Scanning.Core.Services
                 }
                 else if (!context.Web.WebTemplateConfiguration.StartsWith("SPSPERS#"))
                 {
-                    webUrlsToScan.AddRange(await LoadAllWebsInSiteCollectionAsync(context));
+                    webUrlsToScan.AddRange(await LoadAllWebsInSiteCollectionAsync(
+                        context,
+                        normalizeSiteRelativeWebUrls: options is ClassicOptions));
                 }
                 else
                 {
@@ -373,7 +378,8 @@ namespace PnP.Scanning.Core.Services
         /// <summary>Returns the root web and enumerated descendants as site-relative locators, preserving the caller-selected app-web enumeration policy.</summary>
         private async Task<List<EnumeratedWeb>> LoadAllWebsInSiteCollectionAsync(
             PnPContext context,
-            bool skipAppWebs = true)
+            bool skipAppWebs = true,
+            bool normalizeSiteRelativeWebUrls = false)
         {
             List<EnumeratedWeb> webs = new();
 
@@ -386,23 +392,74 @@ namespace PnP.Scanning.Core.Services
 
             foreach (var enumeratedWeb in enumeratedWebs)
             {
-                // Turn server relative url into a site relative url
-                string webUrl;
-                if (context.Uri.PathAndQuery != "/")
-                {
-                    // Ensure the serverRelativeUrl uses %20 for spaces to ensure the site collection path is replaced correctly
-                    webUrl = enumeratedWeb.ServerRelativeUrl.Replace(" ", "%20").Replace(context.Uri.PathAndQuery, "");
-                }
-                else
-                {
-                    webUrl = enumeratedWeb.ServerRelativeUrl;
-                }
+                string webUrl = DeriveSiteRelativeWebUrlForOptions(
+                    context.Uri.PathAndQuery,
+                    enumeratedWeb.ServerRelativeUrl,
+                    normalizeSiteRelativeWebUrls);
 
                 webs.Add(
                     new EnumeratedWeb { WebUrl = webUrl, WebTemplate = $"{enumeratedWeb.WebTemplateConfiguration}" });
             }
 
             return webs;
+        }
+
+        internal static string DeriveSiteRelativeWebUrlForOptions(
+            string sitePathAndQuery,
+            string serverRelativeUrl,
+            bool isClassic)
+        {
+            if (isClassic)
+                return DeriveSiteRelativeWebUrl(sitePathAndQuery, serverRelativeUrl);
+
+            // Preserve historical non-Classic WebUrl persistence keys unchanged so existing non-Classic
+            // assessments cannot split Web primary keys across restarts.
+            if (sitePathAndQuery != "/")
+                return serverRelativeUrl.Replace(" ", "%20").Replace(sitePathAndQuery, "");
+
+            return serverRelativeUrl;
+        }
+
+        internal static string DeriveSiteRelativeWebUrl(string sitePathAndQuery, string serverRelativeUrl)
+        {
+            if (string.IsNullOrEmpty(serverRelativeUrl))
+                return "/";
+
+            string decodedWeb = Uri.UnescapeDataString(serverRelativeUrl).TrimEnd('/');
+            if (string.IsNullOrEmpty(decodedWeb))
+                return "/";
+
+            string siteRawPath = (sitePathAndQuery ?? "/").Split('?')[0].TrimEnd('/');
+            if (string.IsNullOrEmpty(siteRawPath))
+                return EncodeRelativeWebPath(decodedWeb);
+
+            string decodedSite = Uri.UnescapeDataString(siteRawPath).TrimEnd('/');
+            if (string.Equals(decodedWeb, decodedSite, StringComparison.OrdinalIgnoreCase))
+                return "/";
+
+            string decodedPrefix = decodedSite + "/";
+            if (decodedWeb.StartsWith(decodedPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                string remainder = decodedWeb[decodedSite.Length..];
+                return EncodeRelativeWebPath(remainder);
+            }
+
+            return EncodeRelativeWebPath(decodedWeb);
+        }
+
+        private static string EncodeRelativeWebPath(string path)
+        {
+            if (string.IsNullOrEmpty(path) || path == "/")
+                return "/";
+            string[] segments = path.Split('/');
+            for (int i = 0; i < segments.Length; i++)
+            {
+                if (segments[i].Length > 0)
+                    segments[i] = Uri.EscapeDataString(segments[i]);
+            }
+
+            string joined = string.Join('/', segments);
+            return joined.StartsWith('/') ? joined : "/" + joined;
         }
     }
 }

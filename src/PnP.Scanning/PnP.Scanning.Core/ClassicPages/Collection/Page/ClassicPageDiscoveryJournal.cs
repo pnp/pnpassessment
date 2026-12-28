@@ -62,17 +62,16 @@ internal sealed class ClassicPageDiscoveryJournal(ISharePointAspxRestClientFacto
         private string Key(string operation, string locator) => WebUrl.AbsoluteUri + "|" + operation + "|" + locator;
 
         /// <summary>
-        /// Replays or acquires one original discovery REST page. A page given up because of throttling is recorded
-        /// as an incomplete read, so the assessment counts it and names it as the latest issue.
+        /// Replays or acquires one original discovery REST page. The raw receipt (including any throttling error code)
+        /// is always retained for replay; whether discovery for the web ended with an unresolved gap is decided on the
+        /// finalized <c>FileInventory</c> observation after fallback and recovery have run.
         /// </summary>
         public Task<SharePointRestPage> GetPageAsync(Uri requestUri, CancellationToken cancellationToken = default) =>
             journal.ReadOrAcquireAsync<SharePointRestPage>(
                 "DiscoveryRequest",
                 Key("page", requestUri.AbsoluteUri),
                 () => inner.GetPageAsync(requestUri, cancellationToken),
-                cancellationToken,
-                PageStatus,
-                PageError);
+                cancellationToken);
 
         /// <summary>
         /// Replays or acquires a physical file resolution receipt.

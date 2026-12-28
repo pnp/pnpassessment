@@ -2,3 +2,5 @@
   href: readme.md
 - name: Running the tests
   href: running-tests.md
+- name: SharePoint requests
+  href: sharepoint-requests.md

@@ -13,6 +13,15 @@ internal sealed class SharePointRestThrottlePolicy
     /// <summary>Longest single wait a server may direct before a collection request is given up.</summary>
     internal static readonly TimeSpan CollectionServerWaitLimit = TimeSpan.FromMinutes(10);
 
+    /// <summary>How many times a collection request a timeout or a gateway timeout (HTTP 504) ended is sent again.</summary>
+    internal const int CollectionTransientRetryLimit = 3;
+
+    /// <summary>
+    /// Longest wait before a request a timeout or a gateway timeout ended is sent again; a server that directs a longer
+    /// wait after a gateway timeout gets the request given up.
+    /// </summary>
+    internal static readonly TimeSpan TransientWaitLimit = TimeSpan.FromMinutes(1);
+
     internal static readonly SharePointRestThrottlePolicy Default = new();
 
     /// <summary>
@@ -21,7 +30,8 @@ internal sealed class SharePointRestThrottlePolicy
     /// </summary>
     internal static readonly SharePointRestThrottlePolicy Collection = new(
         MaximumAttemptLimit,
-        serverWaitLimit: CollectionServerWaitLimit);
+        serverWaitLimit: CollectionServerWaitLimit,
+        transientRetryLimit: CollectionTransientRetryLimit);
 
     /// <summary>
     /// Holds the collection's listing requests to the host of a request the SDK reports as throttled (HTTP 429 or
@@ -64,10 +74,13 @@ internal sealed class SharePointRestThrottlePolicy
 
     /// <summary>
     /// Creates a bounded retry policy; clock and delay injection allow deterministic offline transport coverage.
-    /// A <paramref name="serverWaitLimit"/> above zero makes the policy wait out throttling.
+    /// A <paramref name="serverWaitLimit"/> above zero makes the policy wait out throttling. A
+    /// <paramref name="transientRetryLimit"/> above zero sends a request a timeout or a gateway timeout (HTTP 504) ended
+    /// again, up to that many times within the attempt limit.
     /// </summary>
     internal SharePointRestThrottlePolicy(int attemptLimit = DefaultAttemptLimit, TimeProvider clock = null,
-        Func<TimeSpan, CancellationToken, Task> delay = null, TimeSpan serverWaitLimit = default)
+        Func<TimeSpan, CancellationToken, Task> delay = null, TimeSpan serverWaitLimit = default,
+        int transientRetryLimit = 0)
     {
         if (attemptLimit is < 1 or > MaximumAttemptLimit)
         {
@@ -77,13 +90,25 @@ internal sealed class SharePointRestThrottlePolicy
         {
             throw new ArgumentOutOfRangeException(nameof(serverWaitLimit));
         }
+        if (transientRetryLimit is < 0 or > MaximumAttemptLimit)
+        {
+            throw new ArgumentOutOfRangeException(nameof(transientRetryLimit));
+        }
         AttemptLimit = attemptLimit;
         Clock = clock ?? TimeProvider.System;
         ServerWaitLimit = serverWaitLimit;
+        TransientRetryLimit = transientRetryLimit;
         this.delay = delay ?? ((duration, token) => Task.Delay(duration, token));
     }
 
     internal int AttemptLimit { get; }
+
+    /// <summary>
+    /// How many times a request a timeout or a gateway timeout ended is sent again, within <see cref="AttemptLimit"/>.
+    /// Each new attempt has the full request budget, waits the policy's back-off (or the server's Retry-After) first,
+    /// and holds no host: such a failure is the request's, not the host's.
+    /// </summary>
+    internal int TransientRetryLimit { get; }
     internal TimeProvider Clock { get; }
 
     /// <summary>
@@ -137,8 +162,12 @@ internal sealed class SharePointRestThrottlePolicy
             var remaining = retryAfter.Date.Value - receivedAtUtc;
             return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
         }
-        return TimeSpan.FromSeconds(InitialBackoffSeconds * (1 << (attemptCount - 1)));
+        return Backoff(attemptCount);
     }
+
+    /// <summary>The policy's own wait after a given attempt: one second, doubled after each attempt.</summary>
+    internal static TimeSpan Backoff(int attemptCount) =>
+        TimeSpan.FromSeconds(InitialBackoffSeconds * (1 << (Math.Clamp(attemptCount, 1, MaximumAttemptLimit) - 1)));
 
     /// <summary>Waits at least the requested monotonic duration, propagating cancellation even when an injected delay ignores its token.</summary>
     internal async Task DelayAsync(TimeSpan duration, CancellationToken cancellationToken)

@@ -86,6 +86,11 @@ internal interface IAnalysisResultReader
 {
     Task<IReadOnlyList<AnalysisResult>> ReadAsync(CancellationToken cancellationToken);
 
+    /// <summary>Reads one committed result by exact source observation identity, verifying against the pinned snapshot.</summary>
+    Task<AnalysisResult?> TryReadByIdentityAsync(
+        string sourceIdentity,
+        CancellationToken cancellationToken);
+
     /// <summary>Streams committed results whose source observation identity starts with the ordinal prefix.</summary>
     IAsyncEnumerable<AnalysisResult> StreamByIdentityPrefixAsync(
         string identityPrefix,

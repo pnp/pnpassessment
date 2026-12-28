@@ -55,6 +55,125 @@ internal static class FilePageSourceReader
         }
     }
 
+    /// <summary>Outcome of a bounded single-file ListItemAllFields.Id recovery lookup for a reduced-listing page.</summary>
+    internal readonly record struct ListItemIdLookupResult(
+        int? ListItemId,
+        bool ConfirmedAbsent,
+        SourceReadState? Failure,
+        bool ChangedDuringScan = false);
+
+    /// <summary>
+    /// Attempts one bounded single-file CSOM lookup for a list-owned file whose ListItemAllFields was omitted by a
+    /// reduced folder listing. Resolves by immutable FileUniqueId when known and verifies File.UniqueId in the same
+    /// CSOM query so a file replaced at the same URL cannot donate its list item to the originally discovered file.
+    /// Structural absence is confirmed ONLY from an explicit ServerObjectIsNull result; all server exceptions
+    /// (including generic SPException / HRESULT -2146232832, which is not unique to item absence) remain unresolved.
+    /// </summary>
+    internal static async Task<ListItemIdLookupResult> TryResolveListItemIdAsync(
+        ClientContext csom,
+        string pageUrl,
+        Guid? expectedFileUniqueId,
+        CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(pageUrl) && (expectedFileUniqueId == null || expectedFileUniqueId == Guid.Empty))
+            return new(null, false, null);
+        try
+        {
+            Microsoft.SharePoint.Client.File csomFile = expectedFileUniqueId is Guid expectedId && expectedId != Guid.Empty
+                ? csom.Web.GetFileById(expectedId)
+                : CsomFileLocator.GetFile(csom.Web, pageUrl);
+            Microsoft.SharePoint.Client.ListItem csomItem = csomFile.ListItemAllFields;
+            csom.Load(csomFile, f => f.UniqueId);
+            csom.Load(csomItem, item => item.Id);
+            await csom.ExecuteQueryAsync();
+            return ValidateRecoveredFileIdentity(
+                expectedFileUniqueId,
+                fileExists: csomFile.ServerObjectIsNull != true,
+                observedFileUniqueId: csomFile.ServerObjectIsNull == true ? Guid.Empty : csomFile.UniqueId,
+                itemIsNull: csomItem.ServerObjectIsNull == true,
+                itemId: csomItem.ServerObjectIsNull == true ? null : csomItem.Id);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested)
+        {
+            return ClassifyLookupException(error);
+        }
+    }
+
+    /// <summary>
+    /// Validates the file identity and list-item ID returned by a single-file CSOM recovery lookup. Only explicit
+    /// item ServerObjectIsNull confirms structural absence; a mismatched File.UniqueId is rejected as changed_during_scan.
+    /// </summary>
+    internal static ListItemIdLookupResult ValidateRecoveredFileIdentity(
+        Guid? expectedFileUniqueId,
+        bool fileExists,
+        Guid observedFileUniqueId,
+        bool itemIsNull,
+        int? itemId)
+    {
+        if (!fileExists)
+            return new(null, false, new SourceReadState("NotReturned", "The discovered file was not found during list-item recovery."));
+        if (expectedFileUniqueId is Guid expected && expected != Guid.Empty && observedFileUniqueId != expected)
+            return new(
+                null,
+                false,
+                new SourceReadState(
+                    "Failed",
+                    $"changed_during_scan: File UniqueId changed between discovery ({expected:D}) and list-item recovery ({observedFileUniqueId:D})."),
+                ChangedDuringScan: true);
+        if (itemIsNull)
+            return new(null, true, null);
+        if (itemId is > 0)
+            return new(itemId, false, null);
+        return new(null, false, new SourceReadState("NotReturned", "ListItemAllFields lookup returned no positive item ID."));
+    }
+
+    /// <summary>
+    /// Treats every server or transport exception from ListItemAllFields recovery (including SPException / -2146232832,
+    /// which SharePoint also uses for unrelated errors such as missing form digests) as an unresolved metadata failure.
+    /// </summary>
+    internal static ListItemIdLookupResult ClassifyLookupException(Exception error) =>
+        new(null, false, ClassicContentReader.Failure(error));
+
+    /// <summary>
+    /// Decides whether file-level enrichment for a page may read web parts, returning false when an identity conflict
+    /// (changed_during_scan) was already observed so replacement-file parts can never be read from the original URL.
+    /// </summary>
+    internal static bool CanReadFileLevelWebParts(DiscoveryEvidence page, bool changedDuringScan) =>
+        !changedDuringScan && !SetupPathEvidence.HasCode(page.ErrorCodes, DiscoveryGapCodes.ChangedDuringScan);
+
+    /// <summary>
+    /// Builds the carried-forward MetadataState and omission flags for a file-level enrichment fallback, deriving
+    /// omission independently of owning-list availability and preserving the exact original failure status.
+    /// </summary>
+    internal static (bool ListItemMetadataOmitted, SourceReadState MetadataState, bool CarriedFromInventory)
+        BuildFileLevelOmissionState(
+            DiscoveryEvidence page,
+            bool listItemOmitted,
+            SourceReadState? itemLookupFailure,
+            bool carriedFromInventory)
+    {
+        if (!listItemOmitted) return (false, SourceReadState.NotAttempted, false);
+        if (itemLookupFailure != null) return (true, itemLookupFailure, carriedFromInventory);
+        if (SetupPathEvidence.TryReadLookupFailureStatus(page.ErrorCodes, out string preservedStatus))
+        {
+            return (
+                true,
+                new SourceReadState(
+                    preservedStatus,
+                    string.IsNullOrWhiteSpace(page.ErrorDetail)
+                        ? "ListItemAllFields recovery lookup failed during file inventory enrichment."
+                        : page.ErrorDetail),
+                true);
+        }
+
+        return (
+            true,
+            new SourceReadState(
+                "NotAttempted",
+                "ListItemAllFields was omitted by the reduced folder listing and the backing list item was not confirmed absent."),
+            false);
+    }
+
     /// <summary>
     /// Captures physical page inputs without performing detached readiness analysis.
     /// </summary>
@@ -69,6 +188,81 @@ internal static class FilePageSourceReader
     {
         WebListIndex index = listIndex ?? new WebListIndex(pnp);
         SdkList? list = page.ListId is Guid listId ? index.FindById(listId) : null;
+        // Omission is a fact about the original discovery request and does not depend on whether the owning list
+        // remains visible in the enrichment context.
+        bool listItemOmitted = page.ListItemId == null &&
+                               SetupPathEvidence.HasCode(page.ErrorCodes, SetupPathEvidence.ListItemNotReadCode);
+        bool changedDuringScan = SetupPathEvidence.HasCode(page.ErrorCodes, DiscoveryGapCodes.ChangedDuringScan);
+        bool carriedFromInventory = false;
+        SourceReadState? itemLookupFailure = null;
+        if (listItemOmitted && SetupPathEvidence.TryReadLookupFailureStatus(page.ErrorCodes, out string preservedStatus))
+        {
+            // Early recovery during FileInventoryReader already tried and failed; reuse the recorded status and error
+            // without sending a duplicate CSOM lookup or invalidating a healthy kept connection.
+            carriedFromInventory = true;
+            itemLookupFailure = new SourceReadState(
+                preservedStatus,
+                string.IsNullOrWhiteSpace(page.ErrorDetail)
+                    ? "ListItemAllFields recovery lookup failed during file inventory enrichment."
+                    : page.ErrorDetail);
+        }
+        else if (listItemOmitted && list != null && !changedDuringScan &&
+                 (!string.IsNullOrWhiteSpace(page.Url) || page.FileUniqueId is Guid fid && fid != Guid.Empty))
+        {
+            ListItemIdLookupResult lookup = await TryResolveListItemIdAsync(
+                csom,
+                page.Url ?? string.Empty,
+                page.FileUniqueId,
+                token);
+            if (lookup.ConfirmedAbsent)
+            {
+                listItemOmitted = false;
+            }
+            else if (lookup.ListItemId is int foundId)
+            {
+                page = new DiscoveryEvidence
+                {
+                    ScanId = page.ScanId,
+                    SiteUrl = page.SiteUrl,
+                    WebUrl = page.WebUrl,
+                    RecordKey = page.RecordKey,
+                    RowType = page.RowType,
+                    ScopeType = page.ScopeType,
+                    ParentScopeKey = page.ParentScopeKey,
+                    Url = page.Url,
+                    SiteCollectionId = page.SiteCollectionId,
+                    WebId = page.WebId,
+                    ListId = page.ListId,
+                    FolderUniqueId = page.FolderUniqueId,
+                    FileUniqueId = page.FileUniqueId,
+                    ListItemId = foundId,
+                    FileName = page.FileName,
+                    ContentTypeId = page.ContentTypeId,
+                    PageType = page.PageType,
+                    CustomizedPageStatus = page.CustomizedPageStatus,
+                    SetupPath = page.SetupPath,
+                    HomePage = page.HomePage,
+                    LibraryHidden = page.LibraryHidden,
+                    ObservationMethod = page.ObservationMethod,
+                    DiscoveryStatus = page.DiscoveryStatus,
+                    AssessmentStatus = page.AssessmentStatus,
+                    ExpectedChildCount = page.ExpectedChildCount,
+                    ObservedChildCount = page.ObservedChildCount,
+                    ErrorStage = page.ErrorStage,
+                    ErrorCodes = SetupPathEvidence.RemoveCode(page.ErrorCodes, SetupPathEvidence.ListItemNotReadCode),
+                    ErrorDetail = page.ErrorDetail,
+                    EvidenceJson = page.EvidenceJson,
+                    ObservedAtUtc = page.ObservedAtUtc,
+                };
+                listItemOmitted = false;
+            }
+            else
+            {
+                changedDuringScan = lookup.ChangedDuringScan;
+                itemLookupFailure = lookup.Failure;
+            }
+        }
+
         if (list == null || page.ListItemId == null)
         {
             // Store at most the single matching list root (O(1) per file) rather than copying all Web list roots
@@ -80,10 +274,29 @@ internal static class FilePageSourceReader
                 if (matchedRoot != null) roots = [matchedRoot];
             }
 
-            FilePageEvidence? input = UnavailableFileEnrichment(web, page, SourceReadState.NotAttempted) with
+            (bool omittedFlag, SourceReadState metadataState, bool carried) = BuildFileLevelOmissionState(
+                page,
+                listItemOmitted,
+                itemLookupFailure,
+                carriedFromInventory);
+            FilePageEvidence? input = UnavailableFileEnrichment(web, page, metadataState) with
             {
-                FileLevelOnly = true, ListRootFolderUrls = roots, OwningListMatched = list != null
+                FileLevelOnly = true,
+                ListRootFolderUrls = roots,
+                OwningListMatched = list != null,
+                ListItemMetadataOmitted = omittedFlag,
+                MetadataFailureCarriedFromInventory = carried,
             };
+            if (!CanReadFileLevelWebParts(page, changedDuringScan))
+            {
+                return input with
+                {
+                    WebPartsState = new SourceReadState(
+                        "Failed",
+                        itemLookupFailure?.Error ??
+                        "changed_during_scan: File identity changed; web parts were not read from the URL."),
+                };
+            }
             if (FileLevelPageProjection.FileLevelPageType(SetupPathClassifier.Classify(page.SetupPath)) == null)
                 return input;
             try
@@ -91,13 +304,16 @@ internal static class FilePageSourceReader
                 (Dictionary<string, SourceField>? fileProperties, ClassicPageWebPartSource[]? fileParts) =
                     await PageWebPartSourceReader.ReadAsync(
                         csom,
-                        page.Url,
+                        page.Url ?? string.Empty,
                         ClassicPageRules.WebPartPage,
                         input.Fields,
-                        token);
+                        token,
+                        expectedFileUniqueId: page.FileUniqueId);
                 return input with
                 {
-                    FileProperties = fileProperties, WebParts = fileParts, WebPartsState = SourceReadState.Complete
+                    FileProperties = fileProperties,
+                    WebParts = fileParts,
+                    WebPartsState = ClassicWebPartReadStates.Of(fileParts)
                 };
             }
             catch (Exception error) when (!token.IsCancellationRequested)
@@ -121,8 +337,14 @@ internal static class FilePageSourceReader
         {
             try
             {
-                (properties, parts) = await PageWebPartSourceReader.ReadAsync(csom, page.Url, type, fields, token);
-                partsState = SourceReadState.Complete;
+                (properties, parts) = await PageWebPartSourceReader.ReadAsync(
+                    csom,
+                    page.Url ?? string.Empty,
+                    type,
+                    fields,
+                    token,
+                    expectedFileUniqueId: page.FileUniqueId);
+                partsState = ClassicWebPartReadStates.Of(parts);
             }
             catch (Exception error) when (!token.IsCancellationRequested)
             {

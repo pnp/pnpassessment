@@ -12,7 +12,7 @@ Column|Description
 ------|-----------
 PageUrl | Server-relative URL of the page the web part is on
 WebPartIndex | Zero-based index of the web part within the page (document order)
-WebPartType | The fully qualified web part type name
+WebPartType | The fully qualified web part type name. `Unknown` when the web part could not be exported and SharePoint could not read its properties (`WebPartsReadState` `Partial` in `classicpages.csv`)
 WebPartTypeShort | The short (class) name of the web part type
 WebPartTitle | The web part's title
 WebPartProperties | The web part's properties serialized as JSON (only populated when `--exportwebpartproperties` was specified)

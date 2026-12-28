@@ -22,6 +22,7 @@ HandlerResolution / PageDeclaration | Source parser outcome and original Page de
 ListTemplate | Observed owning-list template, when available.
 IsCatalog / IsListView / IsListForm | Independent captured native role evidence; unavailable values stay empty.
 RoleReadState | Completeness of role acquisition, independent of source and item acquisition.
+SetupPath / FileErrorCodes | `SetupPath` is the template SharePoint serves the file from; empty for a file it never served from a template. `setup_path_not_read` in `FileErrorCodes` means the file was found only by the reduced second listing of its folder, which does not read the property bag, so its empty `SetupPath` is unknown rather than absent. See [Listings the second listing recovered](csv-discovery.md#listings-the-second-listing-recovered).
 Official / OfficialReadState | Authoritative official-file evidence has its own fields. The current acquisition state is `NotAcquired`, with an empty Official value. SetupPath, catalog role and handler identity retain their independent meanings.
 
 ### List view pages and pages that host a list view

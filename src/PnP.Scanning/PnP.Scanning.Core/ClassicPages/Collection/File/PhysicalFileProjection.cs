@@ -36,6 +36,7 @@ internal static class PhysicalFileProjection
         }
 
         DateTime observed = DateTime.UtcNow;
+        bool setupPathUnknown = SetupPathEvidence.Unknown(record);
         Dictionary<string, string> fields = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [ContentTypeField] = record.ContentTypeId == null ? OmittedState : ValueState
@@ -63,6 +64,8 @@ internal static class PhysicalFileProjection
             CustomizedPageStatus = record.CustomizedPageStatusRaw,
             SetupPath = record.SetupPath,
             FileReadState = "Complete",
+            FileErrorCodes = setupPathUnknown ? SetupPathEvidence.NotReadCode : null,
+            FileErrorDetail = setupPathUnknown ? SetupPathEvidence.NotReadDetail : null,
             ItemMetadataReadState = record.ListItemId is > 0 ? "Partial" : "NotRequested",
             ItemMetadataFieldStatesJson = JsonSerializer.Serialize(fields),
             NoExecuteReadState = "NotRequested",

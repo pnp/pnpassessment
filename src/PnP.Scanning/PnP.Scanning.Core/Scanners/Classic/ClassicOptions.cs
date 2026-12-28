@@ -36,5 +36,11 @@ namespace PnP.Scanning.Core.Scanners
 
         /// <summary>Number of days back to query the audit log via Graph (1-180, default 14). Max 180 days (Audit Standard) / 1 year (Audit Premium).</summary>
         internal int AuditLogWindowDays { get; set; } = 14;
+
+        /// <summary>
+        /// Whether the assessment asks the audit log for page usage: only when it assesses pages and usage information
+        /// is not skipped. Usage is counted per page, so an assessment without pages has nothing to count it for.
+        /// </summary>
+        internal bool CollectsUsageInformation => Pages && !SkipUsageInformation;
     }
 }

@@ -1435,6 +1435,10 @@ namespace PnP.Scanning.Core.Services
             Constants.StartExcludeSiteTemplates,
             "ClassicMaterializedRunId",
             "ClassicMaterializedReportDigest",
+            Storage.Pipeline.PipelineStore.MaterializedVersionProperty,
+            Storage.Pipeline.PipelineStore.MaterializationInProgressProperty,
+            Storage.Pipeline.PipelineStore.AuditDiagnosticProperty,
+            StorageManager.ClassicPostScanInProgressProperty,
             PageDependencies.Collection.PageAnalysisModule.PagesFileProperty,
         };
 
@@ -1445,7 +1449,8 @@ namespace PnP.Scanning.Core.Services
         internal static void AddStoredSetting(Dictionary<string, string> properties, string name, string value)
         {
             if (SettingsNotSent.Contains(name) ||
-                name.StartsWith("PipelineCollectionOptions:", StringComparison.OrdinalIgnoreCase))
+                name.StartsWith("PipelineCollectionOptions:", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith(Storage.Pipeline.PipelineStore.PublishInProgressPropertyPrefix, StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }

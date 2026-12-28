@@ -213,6 +213,388 @@ public sealed class FileLevelPageProjectionTests
         output.Discovery.ErrorDetail.Should().Contain("XmlException: ");
     }
 
+    /// <summary>
+    /// R1: On a page with readable web parts alongside a malformed export XML or structurally empty export XML,
+    /// readable sibling parts are preserved rather than discarded.
+    /// </summary>
+    [Fact]
+    public void Malformed_or_empty_export_xml_on_one_part_keeps_readable_sibling_parts()
+    {
+        ClassicPageWebPartSource image = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            0,
+            "Image",
+            false,
+            false,
+            "All",
+            [],
+            "<webParts xmlns=\"http://schemas.microsoft.com/WebPart/v3\"><webPart><metaData><type name=\"Microsoft.SharePoint.WebPartPages.ImageWebPart, Microsoft.SharePoint, Version=16.0.0.0, Culture=neutral, PublicKeyToken=71e9bce111e9429c\" /></metaData></webPart></webParts>",
+            SourceReadState.Complete);
+        ClassicPageWebPartSource malformed = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            1,
+            "Malformed",
+            false,
+            false,
+            "All",
+            [],
+            "<webParts><broken",
+            SourceReadState.Complete);
+        ClassicPageWebPartSource emptyXml = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            2,
+            "EmptyXml",
+            false,
+            false,
+            "All",
+            [],
+            "<webParts />",
+            SourceReadState.Complete);
+
+        FilePageAnalysis output = Analyze(
+            Row("SiteTemplates\\STS\\default.aspx"),
+            SourceReadState.Complete,
+            [image, malformed, emptyXml]);
+
+        output.Page.Should().NotBeNull();
+        output.Page.AssessmentStatus.Should().Be("Complete");
+        output.Parts.Select(p => p.WebPartTitle).Should().Equal("Image", "Malformed", "EmptyXml");
+        output.Parts.Single(p => p.WebPartTitle == "Image").WebPartType.Should().Contain("ImageWebPart");
+        output.Parts.Single(p => p.WebPartTitle == "Malformed").WebPartType.Should().Be("Unknown");
+        output.Parts.Single(p => p.WebPartTitle == "EmptyXml").WebPartType.Should().Be("Unknown");
+        output.Discovery.ErrorStage.Should().Contain(ClassicWebPartReadStates.ExportXmlStage);
+        output.Discovery.ErrorStage.Should().NotContain("WebPartAssessment");
+        output.Discovery.ErrorDetail.Should().Contain("XmlException: ");
+
+        // R2 #10: Verify downstream ClassicPageMeasurements preserves known WebPartCount while withholding mapping.
+        FilePageEvidence capturedInput = new(
+            Site,
+            "/",
+            output.Discovery.RecordKey,
+            output.Discovery.ListId,
+            null,
+            null,
+            [],
+            [],
+            [image, malformed, emptyXml],
+            SourceReadState.NotAttempted,
+            SourceReadState.Complete,
+            null,
+            SourceReadState.NotAttempted,
+            FileLevelOnly: true,
+            ListRootFolderUrls: []);
+        PnP.Scanning.Core.Storage.ClassicPageDiscovery legacyDisposition = PnP.Scanning.Core.ClassicPages.Compatibility
+            .DiscoveryEvidenceMapper.ToLegacy(output.Discovery);
+        WebFacts measuredWeb = new(
+            Site,
+            "/",
+            "STS#0",
+            output.Discovery.SiteCollectionId!.Value,
+            output.Discovery.WebId!.Value,
+            default,
+            [],
+            [],
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            0,
+            null,
+            SourceReadState.NotAttempted,
+            SourceReadState.Complete);
+        PnP.Scanning.Core.ClassicPages.Compatibility.ClassicPageMeasurements measured =
+            PnP.Scanning.Core.ClassicPages.Compatibility.ClassicPageMeasurements.FromCaptured(
+                capturedInput,
+                output.Page,
+                legacyDisposition,
+                measuredWeb,
+                output.Parts.Length);
+        measured.PartCountKnown.Should().BeTrue();
+        measured.MappingKnown.Should().BeFalse();
+        measured.MappingReadState.Should().Be("Unavailable");
+        measured.WebPartsReadState.Should().Be(ClassicWebPartReadStates.Partial);
+    }
+
+    /// <summary>
+    /// R2 #1: When enrichment recovers a backing ListItemId that a reduced folder listing omitted, FilePageProjection
+    /// reconciles the recovered ID onto the detached discovery candidate and runs full item-backed wiki/web-part
+    /// assessment instead of discarding it as NotApplicable.
+    /// </summary>
+    [Fact]
+    public void Recovered_list_item_id_survives_through_wiki_and_web_part_analysis()
+    {
+        Guid siteId = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        Guid webId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        Guid listId = Guid.Parse("33333333-3333-3333-3333-333333333333");
+        Guid fileId = Guid.Parse("44444444-4444-4444-4444-444444444444");
+        Guid partId = Guid.Parse("55555555-5555-5555-5555-555555555555");
+        string pageUrl = "/sites/file/SitePages/Wiki.aspx";
+        string controlId = "g_" + partId.ToString("D").Replace('-', '_');
+
+        DiscoveryEvidence originalCandidate = new()
+        {
+            ScanId = Guid.NewGuid(),
+            SiteUrl = Site,
+            WebUrl = "/",
+            RecordKey = "page:wiki-recovered",
+            RowType = DiscoveryRowType.Page,
+            ScopeType = "File",
+            Url = pageUrl,
+            FileName = "Wiki.aspx",
+            SiteCollectionId = siteId,
+            WebId = webId,
+            ListId = listId,
+            FileUniqueId = fileId,
+            ListItemId = null,
+            DiscoveryStatus = "Discovered",
+            ErrorStage = "ReadFiles",
+            ErrorCodes = PnP.Scanning.Core.Discovery.SetupPathEvidence.ListItemNotReadCode,
+        };
+
+        PhysicalFileFacts recoveredFacts = new()
+        {
+            ScanId = originalCandidate.ScanId,
+            SiteCollectionId = siteId,
+            FileUniqueId = fileId,
+            WebId = webId,
+            ListId = listId,
+            ListItemId = 42,
+            Length = 100,
+            SiteUrl = Site,
+            WebUrl = "/",
+            ServerRelativeUrl = pageUrl,
+            FileName = "Wiki.aspx",
+            ContentTypeId = "0x010108",
+            CustomizedPageStatus = "Customized",
+            FileReadState = "Complete",
+            ProvenanceJson = "[]",
+            CoverageState = "Observed",
+            FirstObservedAtUtc = DateTime.UnixEpoch,
+            ObservedAtUtc = DateTime.UnixEpoch,
+        };
+
+        ClassicPageWebPartSource wikiPart = new(
+            partId,
+            controlId,
+            "",
+            0,
+            "Image",
+            false,
+            false,
+            "All",
+            [],
+            "<webParts xmlns=\"http://schemas.microsoft.com/WebPart/v3\"><webPart><metaData><type name=\"Microsoft.SharePoint.WebPartPages.ImageWebPart, Microsoft.SharePoint, Version=16.0.0.0, Culture=neutral, PublicKeyToken=71e9bce111e9429c\" /></metaData></webPart></webParts>",
+            SourceReadState.Complete);
+
+        Dictionary<string, SourceField> fields = new()
+        {
+            ["ID"] = SourceField.Of("Int32", 42),
+            ["Title"] = SourceField.Of("String", "Recovered Wiki"),
+            ["FileRef"] = SourceField.Of("String", pageUrl),
+            ["FileLeafRef"] = SourceField.Of("String", "Wiki.aspx"),
+            ["ContentTypeId"] = SourceField.Of("String", "0x010108"),
+            ["WikiField"] = SourceField.Of(
+                "String",
+                $"<div class=\"ExternalClass\"><table id=\"layoutsTable\"><tbody><tr><td><div class=\"ms-rte-layoutszone-outer\"><div class=\"ms-rte-layoutszone-inner\"><div class=\"ms-rtestate-read ms-rte-wpbox\"><div class=\"ms-rtestate-read {partId:D}\" id=\"div_{partId:D}\"></div></div></div></div></td></tr></tbody></table></div>"),
+        };
+
+        FilePageEvidence enriched = new(
+            Site,
+            "/",
+            originalCandidate.RecordKey,
+            listId,
+            "Site Pages",
+            "/sites/file/SitePages",
+            fields,
+            [],
+            [wikiPart],
+            SourceReadState.Complete,
+            SourceReadState.Complete,
+            null,
+            SourceReadState.NotAttempted,
+            FileFacts: recoveredFacts,
+            FileLevelOnly: false);
+
+        WebFacts web = new(
+            Site,
+            "/",
+            "STS#0",
+            siteId,
+            webId,
+            default,
+            [],
+            [],
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            SourceReadState.NotAttempted,
+            null,
+            0,
+            null,
+            SourceReadState.NotAttempted,
+            SourceReadState.Complete);
+
+        FilePageAnalysis output = FilePageProjection.Analyze(
+            originalCandidate.ScanId,
+            web,
+            originalCandidate,
+            enriched,
+            new PnP.Scanning.Core.ClassicPages.Contracts.Module.ClassicCollectionOptions(false, true, true, false, 14),
+            new PnP.Scanning.Core.Scanners.WebPartMapping.WebPartMappingManager());
+
+        output.Error.Should().BeNull();
+        output.Page.Should().NotBeNull();
+        output.Page!.PageType.Should().Be(ClassicPageRules.WikiPage);
+        output.Page.ListItemId.Should().Be(42);
+        output.Page.AssessmentStatus.Should().Be("Complete");
+        output.Discovery!.ListItemId.Should().Be(42);
+        (output.Discovery.ErrorCodes ?? string.Empty).Should()
+            .NotContain(PnP.Scanning.Core.Discovery.SetupPathEvidence.ListItemNotReadCode);
+        output.Parts.Should().ContainSingle(p => p.WebPartType.Contains("ImageWebPart", StringComparison.Ordinal));
+        // R3 #8: Omitted list item metadata never emits the contradictory list_item_absent code.
+        DiscoveryEvidence omittedRow = Row("SiteTemplates\\STS\\default.aspx");
+        omittedRow.ListId = listId;
+        omittedRow.ListItemId = null;
+        omittedRow.ErrorCodes = PnP.Scanning.Core.Discovery.SetupPathEvidence.ListItemNotReadCode;
+        ClassicPageRow omittedPage = FileLevelPageProjection.Project(
+            omittedRow,
+            FileLevelPageProjection.ListAssociationState.Unknown,
+            listItemMetadataOmitted: true);
+        omittedPage.Should().NotBeNull();
+        omittedRow.AssessmentStatus.Should().Be("Failed");
+        omittedRow.ErrorCodes.Should().Contain(FileLevelPageProjection.ListAssociationUnknownCode);
+        omittedRow.ErrorCodes.Should().NotContain(FileLevelPageProjection.ListItemAbsentCode);
+    }
+
+    /// <summary>
+    /// M4: SiteSummaryAccumulator weights AvgMappingPercentage over the measurable population
+    /// (MappableWebPartPages + UnmappedWebPartPages) so partial web-part pages counted in PagesWithWebParts do not
+    /// dilute site-level average mapping percentage.
+    /// </summary>
+    [Fact]
+    public void Site_summary_weights_average_mapping_by_measurable_pages_not_withheld_partial_pages()
+    {
+        PnP.Scanning.Core.Storage.ClassicWebSummary webWithMeasuredAndPartial = new()
+        {
+            SiteUrl = Site,
+            WebUrl = "/",
+            Template = "STS#0",
+            PagesWithWebParts = 2,
+            MappableWebPartPages = 1,
+            UnmappedWebPartPages = 0,
+            AvgMappingPercentage = 100,
+        };
+        PnP.Scanning.Core.Storage.ClassicWebSummary webWithPartialOnly = new()
+        {
+            SiteUrl = Site,
+            WebUrl = "/sub",
+            Template = "STS#0",
+            PagesWithWebParts = 1,
+            MappableWebPartPages = 0,
+            UnmappedWebPartPages = 0,
+            AvgMappingPercentage = 0,
+        };
+
+        PnP.Scanning.Core.Storage.ClassicSiteSummary site = PnP.Scanning.Core.ClassicPages.Compatibility
+            .ClassicCompatibility.BuildSite(
+                Guid.NewGuid(),
+                Site,
+                [webWithMeasuredAndPartial, webWithPartialOnly]);
+
+        site.PagesWithWebParts.Should().Be(3);
+        site.MappableWebPartPages.Should().Be(1);
+        site.UnmappedWebPartPages.Should().Be(0);
+        site.AvgMappingPercentage.Should().Be(100);
+    }
+
+    /// <summary>
+    /// A web part SharePoint cannot read the properties of (the list view web part of a list that is not there) is kept
+    /// without them beside the parts read whole: the page is assessed, keeps both parts and says which one was not read.
+    /// </summary>
+    [Fact]
+    public void A_web_part_whose_properties_cannot_be_read_keeps_the_page_and_its_other_parts()
+    {
+        ClassicPageWebPartSource image = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            0,
+            "Image",
+            false,
+            false,
+            "All",
+            [],
+            "<webParts xmlns=\"http://schemas.microsoft.com/WebPart/v3\"><webPart><metaData><type name=\"Microsoft.SharePoint.WebPartPages.ImageWebPart, Microsoft.SharePoint, Version=16.0.0.0, Culture=neutral, PublicKeyToken=71e9bce111e9429c\" /></metaData></webPart></webParts>",
+            SourceReadState.Complete);
+        ClassicPageWebPartSource lost = new(
+            Guid.NewGuid(),
+            null,
+            "Left",
+            1,
+            "Lost list",
+            false,
+            false,
+            "None",
+            [],
+            null,
+            SourceReadState.NotAttempted,
+            new SourceReadState(
+                "Failed",
+                "TargetInvocationException: Exception has been thrown by the target of an invocation."));
+        ClassicPageWebPartSource[] parts = [image, lost];
+        SourceReadState state = ClassicWebPartReadStates.Of(parts);
+        state.Status.Should().Be(ClassicWebPartReadStates.Partial);
+        state.Error.Should().Contain("'Lost list'").And.Contain("TargetInvocationException").And.NotContain("'Image'");
+
+        FilePageAnalysis output = Analyze(Row("SiteTemplates\\STS\\default.aspx"), state, parts);
+
+        output.Page.Should().NotBeNull();
+        output.Page.AssessmentStatus.Should().Be("Complete");
+        output.Error.Should().BeNull();
+        output.Parts.Select(part => part.WebPartTitle).Should().Equal("Image", "Lost list");
+        output.Parts.Single(part => part.WebPartTitle == "Lost list").WebPartType.Should().Be("Unknown");
+        output.Parts.Single(part => part.WebPartTitle == "Image").WebPartType.Should().Contain("ImageWebPart");
+        output.Discovery.AssessmentStatus.Should().Be("Complete");
+        output.Discovery.ErrorStage.Should()
+            .Contain(ClassicWebPartReadStates.PropertiesStage)
+            .And.NotContain("WebPartAssessment");
+        output.Discovery.ErrorCodes.Should()
+            .Contain(ClassicWebPartReadStates.PropertiesUnreadableCode)
+            .And.NotContain("Failed");
+        output.Discovery.ErrorDetail.Should().Contain("'Lost list'");
+    }
+
+    /// <summary>A web part read with its properties keeps the stored shape of earlier versions and a complete read.</summary>
+    [Fact]
+    public void A_web_part_read_whole_keeps_its_stored_shape_and_a_complete_read()
+    {
+        ClassicPageWebPartSource part = new(
+            Guid.Empty,
+            null,
+            "Left",
+            0,
+            "Image",
+            false,
+            false,
+            "All",
+            [],
+            null,
+            SourceReadState.NotAttempted);
+        System.Text.Json.JsonSerializer.Serialize(part).Should().NotContain("PropertiesState");
+        ClassicWebPartReadStates.Of([part]).Should().Be(SourceReadState.Complete);
+        ClassicWebPartReadStates.Of([]).Should().Be(SourceReadState.Complete);
+        ClassicWebPartReadStates.Read(SourceReadState.Complete).Should().BeTrue();
+        ClassicWebPartReadStates.Read(new(ClassicWebPartReadStates.Partial)).Should().BeTrue();
+        ClassicWebPartReadStates.Read(new("Failed")).Should().BeFalse();
+    }
+
     /// <summary>Builds native analysis inputs with no online context or fabricated list item.</summary>
     private static FilePageAnalysis Analyze(
         DiscoveryEvidence row,

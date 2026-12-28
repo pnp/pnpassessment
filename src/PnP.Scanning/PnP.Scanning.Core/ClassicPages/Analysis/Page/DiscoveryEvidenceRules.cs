@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using PnP.Scanning.Core.Discovery;
 using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 
@@ -8,7 +9,10 @@ namespace PnP.Scanning.Core.ClassicPages.Analysis.Page;
 internal static class DiscoveryEvidenceRules
 {
     /// <summary>
-    /// Accumulates discovery coverage across streamed Webs in O(1) memory, producing the exact same verdict as BuildCoverage.
+    /// Accumulates discovery coverage across streamed Webs in O(1 Web / 1 Site) memory, producing the exact same
+    /// verdict as BuildCoverage. Open coverage rows, completed second-listing keys, and non-succeeded Reference or
+    /// Pagination receipts are buffered only for the current (SiteUrl, WebUrl) and finalized into scalar totals at
+    /// every web boundary.
     /// </summary>
     internal sealed class CoverageAccumulator
     {
@@ -16,14 +20,44 @@ internal static class DiscoveryEvidenceRules
         private DiscoveryEvidence pageSelection;
         private int scopeCount;
         private int pageCount;
-        private int gapCount;
         private bool hasUnknownStatus;
         private bool hasIncompleteStatus;
-        private readonly HashSet<string> gapCodes = new(StringComparer.Ordinal);
+        // The codes of the rows behind the verdict; the codes the verdict reads; every code.
+        private readonly HashSet<string> failureCodes = new(StringComparer.Ordinal);
+        private readonly HashSet<string> verdictCodes = new(StringComparer.Ordinal);
+        private readonly HashSet<string> allCodes = new(StringComparer.Ordinal);
+        private readonly CoverageGapRules.LocationTally tally = new();
+        // Per-web staging buffers cleared at every (SiteUrl, WebUrl) boundary.
+        private string currentSite;
+        private string currentWeb;
+        private bool hasCurrentWeb;
+        private readonly List<CoverageGapRules.OpenRow> webOpen = new();
+        private readonly HashSet<(string SiteUrl, string WebUrl, string ParentScopeKey)> webSecondListingCompleted = new();
+        private readonly List<DiscoveryEvidence> webReceipts = new();
+
+        /// <summary>Current buffered row count across per-web staging collections (bounded to one Web).</summary>
+        internal int BufferedRowCount => webOpen.Count + webSecondListingCompleted.Count + webReceipts.Count;
+
+        /// <summary>Current retained location entries in the underlying tally (bounded to one Web).</summary>
+        internal int RetainedLocationEntries => tally.RetainedLocationEntries;
+
+        /// <summary>Current retained list entries in the underlying tally (bounded to one Site).</summary>
+        internal int RetainedListEntries => tally.RetainedListEntries;
 
         internal void Add(DiscoveryEvidence row)
         {
-            bool isCoverage = row.RowType is DiscoveryRowType.Scope or DiscoveryRowType.Gap;
+            string site = row.SiteUrl ?? string.Empty;
+            string web = row.WebUrl ?? string.Empty;
+            if (hasCurrentWeb && (!string.Equals(currentSite, site, StringComparison.OrdinalIgnoreCase) ||
+                                  !string.Equals(currentWeb, web, StringComparison.Ordinal)))
+            {
+                FlushCurrentWeb();
+            }
+
+            currentSite = site;
+            currentWeb = web;
+            hasCurrentWeb = true;
+
             if (row.RowType == DiscoveryRowType.Scope)
             {
                 scopeCount++;
@@ -35,37 +69,180 @@ internal static class DiscoveryEvidenceRules
                 pageCount++;
             }
 
-            if (isCoverage && row.DiscoveryStatus is not ("Complete" or "Empty" or "PolicyExcluded"))
-                gapCount++;
+            if (row.RowType == DiscoveryRowType.Assessment) return;
 
-            if (isCoverage || row.RowType == DiscoveryRowType.Reference ||
-                (row.RowType == DiscoveryRowType.Pagination && row.DiscoveryStatus is ("Denied" or "Failed" or "Unknown")))
+            CoverageGapRules.OpenRow gap = CoverageGapRules.Open(row);
+            if (gap != null)
             {
-                if (row.DiscoveryStatus is "Pending" or "Unknown") hasUnknownStatus = true;
-                else if (row.DiscoveryStatus is "Denied" or "Failed" or "Partial" or "Cancelled") hasIncompleteStatus = true;
+                webOpen.Add(gap);
+                return;
             }
 
-            if (row.RowType != DiscoveryRowType.Assessment && !string.IsNullOrEmpty(row.ErrorCodes))
+            string rowType = row.RowType.ToString();
+            if (CoverageGapRules.CompletedSecondListing(
+                    rowType,
+                    row.ObservationMethod,
+                    row.ParentScopeKey,
+                    row.DiscoveryStatus))
+                webSecondListingCompleted.Add((site, web, row.ParentScopeKey));
+
+            // A lookup of metadata only (the identity of a web's root folder) keeps its status, but neither its status
+            // nor its codes change the verdict.
+            bool metadataOnly = CoverageGapRules.MetadataOnly(rowType, row.ObservationMethod, row.ErrorCodes);
+            if (!metadataOnly && (row.RowType == DiscoveryRowType.Reference ||
+                                  (row.RowType == DiscoveryRowType.Pagination &&
+                                   row.DiscoveryStatus is ("Denied" or "Failed" or "Unknown"))))
             {
-                foreach (string raw in row.ErrorCodes.Split(
-                             ';',
-                             StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                // Buffer non-succeeded Reference/Pagination rows until the web flushes so legacy 1.17.1 receipts
+                // belonging to an excluded or recovered surface are correlated before affecting the verdict.
+                if (row.DiscoveryStatus is "Pending" or "Unknown" or "Denied" or "Failed" or "Partial" or "Cancelled")
                 {
-                    string code = raw.Contains(':') ? raw[(raw.LastIndexOf(':') + 1)..] : raw;
-                    gapCodes.Add(code);
+                    webReceipts.Add(row);
+                    return;
                 }
+            }
+
+            AddCodes(row.ErrorCodes, failure: false, verdict: !metadataOnly);
+        }
+
+        /// <summary>Finalizes the current web's open rows and receipts into scalar totals and clears web buffers.</summary>
+        internal void FlushCurrentWeb()
+        {
+            if (webOpen.Count == 0 && webSecondListingCompleted.Count == 0 && webReceipts.Count == 0) return;
+
+            (IReadOnlyList<CoverageGapRules.OpenRow> countedList, CoverageGapRules.SuppressedRows suppressed) =
+                tally.AddWithSuppressed(webOpen, webSecondListingCompleted);
+            HashSet<CoverageGapRules.OpenRow> counted = countedList.ToHashSet();
+            foreach (CoverageGapRules.OpenRow row in webOpen)
+            {
+                bool gap = counted.Contains(row);
+                if (gap && (row.DiscoveryStatus is "Pending" or "Unknown")) hasUnknownStatus = true;
+                else if (gap && (row.DiscoveryStatus is "Denied" or "Failed" or "Partial" or "Cancelled"))
+                    hasIncompleteStatus = true;
+                foreach (string code in CoverageGapRules.Codes(row.ErrorCodes))
+                {
+                    allCodes.Add(code);
+                    if (!gap) continue;
+                    failureCodes.Add(code);
+                    verdictCodes.Add(code);
+                }
+            }
+
+            foreach (DiscoveryEvidence receipt in webReceipts)
+            {
+                bool isSuppressed = IsSuppressedReceipt(receipt, suppressed);
+                bool failure = false;
+                if (!isSuppressed)
+                {
+                    if (receipt.DiscoveryStatus is "Pending" or "Unknown")
+                    {
+                        hasUnknownStatus = true;
+                        failure = true;
+                    }
+                    else if (receipt.DiscoveryStatus is "Denied" or "Failed" or "Partial" or "Cancelled")
+                    {
+                        hasIncompleteStatus = true;
+                        failure = true;
+                    }
+                }
+
+                AddCodes(receipt.ErrorCodes, failure, verdict: !isSuppressed);
+            }
+
+            webOpen.Clear();
+            webSecondListingCompleted.Clear();
+            webReceipts.Clear();
+        }
+
+        /// <summary>
+        /// Correlates a legacy 1.17.1 Pagination or Reference failure receipt with an excluded or recovered authority
+        /// in the same web so it does not force an Incomplete verdict when zero real gaps remain.
+        /// </summary>
+        private static bool IsSuppressedReceipt(DiscoveryEvidence receipt, CoverageGapRules.SuppressedRows suppressed)
+        {
+            if (receipt.RowType == DiscoveryRowType.Pagination)
+            {
+                if (receipt.ParentScopeKey != null &&
+                    receipt.ParentScopeKey.StartsWith("scope:", StringComparison.Ordinal) &&
+                    suppressed.SurfaceIds.Contains(receipt.ParentScopeKey["scope:".Length..]))
+                    return true;
+                if (TryEvidenceProperty(receipt.EvidenceJson, "collectionScopeKey", out string collectionKey) &&
+                    suppressed.SurfaceIds.Contains(collectionKey))
+                    return true;
+                return false;
+            }
+
+            if (receipt.RowType == DiscoveryRowType.Reference)
+            {
+                if (TryEvidenceProperty(receipt.EvidenceJson, "applicabilityRuleId", out _))
+                    return true;
+                if (receipt.ParentScopeKey != null && suppressed.ExpectedScopeKeys.Contains(receipt.ParentScopeKey))
+                    return true;
+                bool isFormsExpectedCode = CoverageGapRules.Codes(receipt.ErrorCodes)
+                    .Any(code => code.StartsWith("system_list_forms_", StringComparison.Ordinal));
+                if (isFormsExpectedCode &&
+                    (suppressed.HasExpectedFormsRefusal ||
+                     (receipt.ListId is Guid listId && suppressed.ExpectedRefusalListIds.Contains(listId))))
+                    return true;
+                if (receipt.ScopeType == "ListForm" &&
+                    receipt.ListId is Guid formListId &&
+                    suppressed.ExpectedRefusalListIds.Contains(formListId))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryEvidenceProperty(string evidenceJson, string propertyName, out string value)
+        {
+            value = null;
+            if (string.IsNullOrWhiteSpace(evidenceJson)) return false;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(evidenceJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty(propertyName, out JsonElement prop) &&
+                    prop.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrEmpty(prop.GetString()))
+                {
+                    value = prop.GetString();
+                    return true;
+                }
+            }
+            catch (JsonException)
+            {
+            }
+
+            return false;
+        }
+
+        /// <summary>Keeps the codes of a row, as codes behind the verdict, codes the verdict reads, or both.</summary>
+        private void AddCodes(string errorCodes, bool failure, bool verdict)
+        {
+            foreach (string code in CoverageGapRules.Codes(errorCodes))
+            {
+                allCodes.Add(code);
+                if (verdict) verdictCodes.Add(code);
+                if (failure) failureCodes.Add(code);
             }
         }
 
         internal DiscoveryEvidence Build(Guid scanId, DateTime observedAtUtc)
         {
+            FlushCurrentWeb();
+            bool unknownStatus = hasUnknownStatus;
+            bool incompleteStatus = hasIncompleteStatus;
+            HashSet<string> failure = new(failureCodes, StringComparer.Ordinal);
+            HashSet<string> verdictRead = new(verdictCodes, StringComparer.Ordinal);
+            HashSet<string> all = new(allCodes, StringComparer.Ordinal);
+
             DiscoveryVerdict verdict;
             if (scopeCount == 0 || selection?.ScopeType is not ("Tenant" or "SiteSelection") ||
-                hasUnknownStatus || gapCodes.Any(DiscoveryGapCodes.ForcesUnknown))
+                unknownStatus || verdictRead.Any(DiscoveryGapCodes.ForcesUnknown))
             {
                 verdict = DiscoveryVerdict.Unknown;
             }
-            else if (hasIncompleteStatus || gapCodes.Contains(DiscoveryGapCodes.ExpectedChildMissing))
+            else if (incompleteStatus || verdictRead.Contains(DiscoveryGapCodes.ExpectedChildMissing))
             {
                 verdict = DiscoveryVerdict.Incomplete;
             }
@@ -76,6 +253,41 @@ internal static class DiscoveryEvidenceRules
             else
             {
                 verdict = DiscoveryVerdict.CompleteTenantVerified;
+            }
+
+            // The codes that changed the verdict are failure codes wherever they were read.
+            foreach (string code in verdictRead)
+                if (DiscoveryGapCodes.ForcesUnknown(code) || code == DiscoveryGapCodes.ExpectedChildMissing)
+                    failure.Add(code);
+            string[] informational = all.Where(code => !failure.Contains(code))
+                .OrderBy(value => value, StringComparer.Ordinal)
+                .ToArray();
+            string evidence = JsonSerializer.Serialize(
+                new
+                {
+                    verdict = verdict.ToString(),
+                    declaredScope = selection?.ScopeType == "SiteSelection" || pageSelection != null,
+                    pageScope = pageSelection?.ObservationMethod ?? AspxDiscoveryIntent.FullInventory.ToString(),
+                    siteCount = selection?.ObservedChildCount,
+                    pageCount,
+                    scopeCount,
+                    incompleteScopeCount = tally.Locations,
+                });
+            if (tally.Locations > 0 || informational.Length > 0)
+            {
+                // Written only when there is something to say, so the evidence of a complete assessment with no
+                // informational code keeps its shape.
+                JsonObject extended = JsonNode.Parse(evidence).AsObject();
+                if (tally.Locations > 0)
+                {
+                    extended["incompleteListCount"] = tally.Lists;
+                    extended["incompleteSiteCollectionCount"] = tally.SiteCollections;
+                }
+
+                if (informational.Length > 0)
+                    extended["informationalCodes"] =
+                        new JsonArray(informational.Select(code => (JsonNode)JsonValue.Create(code)).ToArray());
+                evidence = extended.ToJsonString();
             }
 
             return new DiscoveryEvidence
@@ -89,18 +301,8 @@ internal static class DiscoveryEvidenceRules
                 DiscoveryStatus = verdict.ToString(),
                 ExpectedChildCount = selection?.ExpectedChildCount,
                 ObservedChildCount = pageCount,
-                ErrorCodes = string.Join(';', gapCodes.OrderBy(value => value, StringComparer.Ordinal)),
-                EvidenceJson = JsonSerializer.Serialize(
-                    new
-                    {
-                        verdict = verdict.ToString(),
-                        declaredScope = selection?.ScopeType == "SiteSelection" || pageSelection != null,
-                        pageScope = pageSelection?.ObservationMethod ?? AspxDiscoveryIntent.FullInventory.ToString(),
-                        siteCount = selection?.ObservedChildCount,
-                        pageCount,
-                        scopeCount,
-                        incompleteScopeCount = gapCount,
-                    }),
+                ErrorCodes = string.Join(';', failure.OrderBy(value => value, StringComparer.Ordinal)),
+                EvidenceJson = evidence,
                 ObservedAtUtc = observedAtUtc,
             };
         }
@@ -115,7 +317,11 @@ internal static class DiscoveryEvidenceRules
         DateTime observedAtUtc)
     {
         CoverageAccumulator accumulator = new();
-        foreach (DiscoveryEvidence row in allRows) accumulator.Add(row);
+        // Group by (SiteUrl, WebUrl) so arbitrary in-memory row orders match streamed (SiteUrl, WebUrl) execution.
+        foreach (DiscoveryEvidence row in allRows
+                     .OrderBy(r => (r.SiteUrl ?? string.Empty).TrimEnd('/'), StringComparer.OrdinalIgnoreCase)
+                     .ThenBy(r => r.WebUrl ?? string.Empty, StringComparer.Ordinal))
+            accumulator.Add(row);
         return accumulator.Build(scanId, observedAtUtc);
     }
 
@@ -211,9 +417,9 @@ internal static class DiscoveryEvidenceRules
                 .OrderBy(value => value, StringComparer.Ordinal));
     }
 
-    /// <summary>Recognizes successful or explicitly excluded discovery dispositions.</summary>
+    /// <summary>Recognizes successful, recovered or explicitly excluded discovery dispositions.</summary>
     private static bool TerminalSuccess(string status) =>
-        status is "Complete" or "Empty" or "PolicyExcluded" or "Discovered";
+        status is "Complete" or "Empty" or "PolicyExcluded" or "Recovered" or "Discovered";
 
     /// <summary>Retains distinct stages, codes and complete error messages on native discovery evidence.</summary>
     internal static void AddError(DiscoveryEvidence row, string stage, string code, string detail)

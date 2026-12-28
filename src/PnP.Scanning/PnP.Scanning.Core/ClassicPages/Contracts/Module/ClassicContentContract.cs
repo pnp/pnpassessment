@@ -8,5 +8,6 @@ internal static class ClassicContentContract
 {
     internal const string ModuleKey = "classicpage";
     internal const string InputVersion = "classic-objects-v4";
-    internal const string RuleVersion = "classic-pages-v5";
+    internal const string RuleVersion = "classic-pages-v6";
+    internal const string PreviousExportableRuleVersion = "classic-pages-v5";
 }

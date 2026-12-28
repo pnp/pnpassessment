@@ -738,7 +738,7 @@ public sealed class PageDependencyExportTests(ScanContextFixture fixture) : ICla
 
     /// <summary>
     /// A legacy v1 analysis interrupted after committing and sealing its report rows (without ParentKey) but before
-    /// FinishAnalysisAsync must resume cleanly via HasVerifiedPublishedReportsAsync without failing replay integrity.
+    /// FinishAnalysisAsync must resume cleanly via IsAnalysisPublishedAsync without failing replay integrity.
     /// </summary>
     [Fact]
     public async Task Interrupted_legacy_v1_analysis_resumes_cleanly_after_report_publication()
@@ -780,7 +780,7 @@ public sealed class PageDependencyExportTests(ScanContextFixture fixture) : ICla
             await db.SaveChangesAsync();
         }
 
-        Assert.True(await data.Store.HasVerifiedPublishedReportsAsync(assessmentId, analysisRunId, default));
+        Assert.True(await data.Store.IsAnalysisPublishedAsync(assessmentId, analysisRunId, default));
 
         PipelineCoordinator coordinator = new(
             new PipelineStore(data.DirectoryPath),

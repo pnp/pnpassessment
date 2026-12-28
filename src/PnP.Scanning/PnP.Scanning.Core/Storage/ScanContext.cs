@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using PnP.Scanning.Core.Storage.Pipeline;
 using System.Reflection;
@@ -143,7 +144,11 @@ namespace PnP.Scanning.Core.Storage
             if (!optionsBuilder.IsConfigured)
             {
                 optionsBuilder.UseSqlite(
-                    $"Data Source={DbPath}",
+                    new SqliteConnectionStringBuilder
+                    {
+                        DataSource = DbPath,
+                        Pooling = false,
+                    }.ToString(),
                     options => { options.MigrationsAssembly(Assembly.GetExecutingAssembly().FullName); });
             }
 

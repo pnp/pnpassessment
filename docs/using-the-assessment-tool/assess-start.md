@@ -61,6 +61,23 @@ When you don't have a sites file available it's quite easy to generate one follo
 - Open a text editor (e.g. Notepad) and paste the copied column
 - Final step will be to remove the first line as that's the column title (URL) and save the file
 
+### Assessing selected site collections again
+
+A Classic assessment can end with parts it could not read: the `report` command warns about locations whose files could not be listed completely, and the Issues column of `list` counts reads incomplete and items not assessed. Instead of assessing the whole tenant again, start a new assessment of only the site collections concerned with `--sitesfile` (or `--siteslist` for a few), and keep the other arguments of the first assessment: the mode, the `--classicinclude` components and the authentication.
+
+[discovery.csv](../classic/csv-discovery.md) and [aspx.csv](../classic/csv-aspx.md) of the first assessment name those site collections:
+
+- In `discovery.csv`: the `SiteUrl` of `Scope` or `Gap` rows whose `DiscoveryStatus` is `Denied`, `Failed`, `Partial`, `Cancelled` or `Unknown` (excluding metadata-only `FolderIdentityMetadataLookup` / `folder_identity_unavailable` rows), and of `Page` rows whose `AssessmentStatus` is `Failed`.
+- In `aspx.csv`: the `SiteUrl` of `.aspx` rows whose `SourceReadState` is a read failure (`Failed` or `Denied` — not `Available` or intentional `NotRequested`) or whose `RoleReadState` is `Failed` or `Partial` (not `Complete`, and not intentional `NotAttempted` from `--homepageonly` assessments). Persistent conditions such as an unmapped custom page class (`UnmappedHandler`) or an acquired-but-unparseable file (`SourceReadState = Available` with `HandlerResolution = Unresolved`) read the same way on a new run and do not need to be added for retry.
+
+Write each such URL once, one per line, in the sites file. A sample:
+
+Task | CLI
+-----|------
+Assess again the site collections a Classic page assessment could not read completely | microsoft365-assessment.exe start --mode Classic --classicinclude Pages --authmode application <br> --tenant contoso.sharepoint.com --applicationid <application id> <br> --certpath "My&#124;CurrentUser&#124;<certificate thumbprint>" <br> --sitesfile "C:\Microsoft365AssessmentTool\sitesagain.txt"
+
+The new assessment has its own id and its own report; the first assessment and its report are unchanged. A location that throttling or a timeout cut short, and a page whose source or list role could not be read, are read again.
+
 ## Authentication configuration
 
 The main authentication argument to use the `--authmode` argument that allows you to choose how the Microsoft 365 Assessment tool will authenticate to your tenant. Possible values are:

@@ -40,7 +40,7 @@ Stage | What the assessment is doing, or where it stopped. A Classic assessment 
 Progress | How far the current stage is. A Classic assessment counts site collections while finding sites, webs while reading sites (e.g. `312 / 1,480 webs (21%)`) and items while analyzing; a dash marks a stage without a count. Other modes show how many site collections of the total in scope site collections are assessed
 Started at | When was this assessment for the first time started
 Ended at | When was this assessment finished
-Issues | What needs attention: the number of reads that stayed incomplete, the number of items that stayed unassessed and, for a terminated assessment, the reason it stopped. A dash means nothing needs attention
+Issues | What needs attention; a dash means nothing does. `reads incomplete` counts the reads of SharePoint that did not complete, such as a location whose files could not be listed completely or a page whose web parts could not be read. `items not assessed` counts the items the analysis could not decide; for a Classic assessment, each web whose files hold a location that could not be listed completely or a page that could not be classified. A terminated assessment also shows the first line of the reason it stopped. After the export, the `report` command says which locations and how many pages, see [Warnings after the export](assess-report.md#warnings-after-the-export)
 
 ## Getting a live status overview of a running assessment
 
@@ -70,7 +70,7 @@ Progress | How far the current stage is. A Classic assessment counts site collec
 Retries | Whenever a request is queued for retry a counter will increased. Throttled requests are counted in the first section (1 in the screenshot), requests failed due to network issues are listed in the second section (0 in the screenshot). A Classic assessment shows a dash here
 Session start | When was this assessment run started. If you've restarted an assessment the restart time is shown here
 Session duration | How long has the current assessment session been running
-Issues | What needs attention: the number of reads that stayed incomplete, the number of items that stayed unassessed and, for a terminated assessment, the reason it stopped. A dash means nothing needs attention
+Issues | What needs attention; a dash means nothing does. `reads incomplete` counts the reads of SharePoint that did not complete, such as a location whose files could not be listed completely or a page whose web parts could not be read. `items not assessed` counts the items the analysis could not decide; for a Classic assessment, each web whose files hold a location that could not be listed completely or a page that could not be classified. A terminated assessment also shows the first line of the reason it stopped. After the export, the `report` command says which locations and how many pages, see [Warnings after the export](assess-report.md#warnings-after-the-export)
 
 ### I'm scanning a huge number of site collections and the assessment seems to be stuck, what should I do?
 

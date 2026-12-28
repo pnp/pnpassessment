@@ -95,10 +95,11 @@ namespace PnP.Scanning.Core.Tests.Scanners.Pages
                     "Microsoft.SharePoint.WebPartPages.ContentEditorWebPart, Microsoft.SharePoint, Version=16.0.0.0, Culture=neutral, PublicKeyToken=71e9bce111e9429c");
         }
 
-        /// <summary>Verifies get type from xml empty xml returns unknown.</summary>
+        /// <summary>Verifies get type from xml empty or structurally empty xml returns unknown.</summary>
         [Theory]
         [InlineData(null)]
         [InlineData("")]
+        [InlineData("<webParts />")]
         public void GetTypeFromXml_EmptyXml_ReturnsUnknown(string xml)
         {
             PageWebPartProjection.GetTypeFromXml(xml).Should().Be("Unknown");

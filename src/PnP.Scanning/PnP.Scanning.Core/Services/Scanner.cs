@@ -151,53 +151,130 @@ namespace PnP.Scanning.Core.Services
 
                 await responseStream.WriteAsync(new PauseStatus { Status = "Start pausing" });
 
-                // Start the pausing 
-                await scanManager.SetPausingStatusAsync(scanId, request.All, Storage.ScanStatus.Pausing);
+                // Start the pausing and pin the exact scan instances being drained/consolidated/settled
+                var admit = await scanManager.SetPausingStatusWithOutcomeAsync(scanId, request.All, Storage.ScanStatus.Pausing);
+                var pausedTargets = admit.Targets;
+                try
+                {
+                    if (admit.TerminatedCount > 0)
+                    {
+                        await responseStream.WriteAsync(
+                            new PauseStatus
+                            {
+                                Status = $"{admit.TerminatedCount} assessment(s) settled as Terminated instead of Paused",
+                                Type = Constants.MessageWarning,
+                            });
+                    }
 
-                await responseStream.WriteAsync(
-                    new PauseStatus { Status = "Waiting for running web assessments to complete..." });
+                    if (admit.AlreadyPausingCount > 0)
+                    {
+                        await responseStream.WriteAsync(
+                            new PauseStatus
+                            {
+                                Status = $"{admit.AlreadyPausingCount} assessment(s) already have a pause operation in progress",
+                                Type = Constants.MessageWarning,
+                            });
+                    }
 
-                // Wait for running web scans to complete
-                bool waitSucceeded = await scanManager.WaitForPendingWebScansAsync(
-                    scanId,
-                    request.All
+                    if (pausedTargets.Count == 0)
+                    {
+                        if (admit.TerminatedCount == 0 && admit.AlreadyPausingCount == 0)
+                        {
+                            await responseStream.WriteAsync(
+                                new PauseStatus
+                                {
+                                    Status = "No active assessments were eligible to pause",
+                                    Type = Constants.MessageWarning,
+                                });
+                        }
+
+                        return;
+                    }
+
+                    await responseStream.WriteAsync(
+                        new PauseStatus { Status = "Waiting for running web assessments to complete..." });
+
+                    // Wait for running web scans to complete
+                    bool waitSucceeded = await scanManager.WaitForPendingWebScansAsync(
+                        scanId,
+                        request.All
 #if DEBUG
-                    // Don't retry that long in debug mode
-                    , maxChecks: 3
+                        // Don't retry that long in debug mode
+                        , maxChecks: 3
 #endif
-                );
+                        , targets: pausedTargets
+                    );
 
-                if (waitSucceeded)
-                {
-                    // All waiting web scans finished in time, continue with the pasuing
-                    await responseStream.WriteAsync(
-                        new PauseStatus { Status = "Running web assessments have completed" });
+                    if (waitSucceeded)
+                    {
+                        // All waiting web scans finished in time, continue with the pasuing
+                        await responseStream.WriteAsync(
+                            new PauseStatus { Status = "Running web assessments have completed" });
 
-                    await responseStream.WriteAsync(
-                        new PauseStatus { Status = "Implement pausing in assessment database(s)" });
+                        await responseStream.WriteAsync(
+                            new PauseStatus { Status = "Implement pausing in assessment database(s)" });
 
-                    // Update scan database(s)
-                    await scanManager.PrepareDatabaseForPauseAsync(scanId, request.All);
+                        // Update scan database(s)
+                        await scanManager.PrepareDatabaseForPauseAsync(scanId, request.All, pausedTargets);
 
-                    await responseStream.WriteAsync(new PauseStatus { Status = "Assessment database(s) are paused" });
+                        await responseStream.WriteAsync(new PauseStatus { Status = "Assessment database(s) are paused" });
 
-                    // Finalized the pausing 
-                    await scanManager.SetPausingStatusAsync(scanId, request.All, Storage.ScanStatus.Paused);
+                        // Finalized the pausing
+                        var settled = await scanManager.SetPausingStatusWithOutcomeAsync(
+                            scanId,
+                            request.All,
+                            Storage.ScanStatus.Paused,
+                            pausedTargets);
 
-                    await responseStream.WriteAsync(new PauseStatus { Status = "Pausing done" });
+                        if (settled.TerminatedCount > 0)
+                        {
+                            await responseStream.WriteAsync(
+                                new PauseStatus
+                                {
+                                    Status = $"{settled.TerminatedCount} assessment(s) settled as Terminated instead of Paused",
+                                    Type = Constants.MessageWarning,
+                                });
+                        }
+
+                        if (settled.Targets.Count == pausedTargets.Count &&
+                            admit.AlreadyPausingCount == 0 &&
+                            admit.TerminatedCount == 0 &&
+                            settled.TerminatedCount == 0 &&
+                            settled.AlreadySettledCount == 0)
+                        {
+                            await responseStream.WriteAsync(new PauseStatus { Status = "Pausing done" });
+                        }
+                        else
+                        {
+                            await responseStream.WriteAsync(
+                                new PauseStatus
+                                {
+                                    Status = $"Pausing completed partially ({settled.Targets.Count} paused, {admit.TerminatedCount + settled.TerminatedCount} terminated, {admit.AlreadyPausingCount} still pausing)",
+                                    Type = Constants.MessageWarning,
+                                });
+                        }
+                    }
+                    else
+                    {
+                        await responseStream.WriteAsync(
+                            new PauseStatus { Status = "Pausing did not happen timely, marking assessment as terminated" });
+
+                        // Start request cancellation to break out of the possible throttling retry loops
+                        scanManager.CancelScan(scanId, request.All, pausedTargets);
+
+                        // Finalized the pausing
+                        await scanManager.SetPausingStatusWithOutcomeAsync(
+                            scanId,
+                            request.All,
+                            Storage.ScanStatus.Terminated,
+                            pausedTargets);
+
+                        await responseStream.WriteAsync(new PauseStatus { Status = "Assessments was terminated" });
+                    }
                 }
-                else
+                finally
                 {
-                    await responseStream.WriteAsync(
-                        new PauseStatus { Status = "Pausing did not happen timely, marking assessment as terminated" });
-
-                    // Start request cancellation to break out of the possible throttling retry loops
-                    scanManager.CancelScan(scanId, request.All);
-
-                    // Finalized the pausing 
-                    await scanManager.SetPausingStatusAsync(scanId, request.All, Storage.ScanStatus.Terminated);
-
-                    await responseStream.WriteAsync(new PauseStatus { Status = "Assessments was terminated" });
+                    scanManager.ReleasePauseOwnership(pausedTargets);
                 }
 
                 await telemetryManager.LogScanEventAsync(scanId, TelemetryEvent.Pause);
@@ -552,49 +629,91 @@ namespace PnP.Scanning.Core.Services
                     new ReportStatus { Status = $"Exporting report data done", ReportPath = dataExportPath });
                 Log.Information("Report data exported for assessment {ScanId}", scanId);
 
+                long omittedPages = PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection
+                    .ReadOmittedPageCount(dataExportPath, scanId);
+                if (omittedPages > 0)
                 {
-                    long omittedPages = PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection
-                        .ReadOmittedPageCount(dataExportPath, scanId);
-                    if (omittedPages > 0)
-                    {
-                        await responseStream.WriteAsync(
-                            new ReportStatus
-                            {
-                                Status =
-                                    $"{omittedPages} classic page(s) were left out of the report. " +
-                                    PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.OmittedCsv +
-                                    " lists each one with the reason",
-                                Type = Constants.MessageWarning
-                            });
-                        Log.Warning(
-                            "{Count} classic page(s) were left out of the report for assessment {ScanId}",
-                            omittedPages,
-                            scanId);
-                    }
+                    await responseStream.WriteAsync(
+                        new ReportStatus
+                        {
+                            Status =
+                                $"{omittedPages} classic page(s) were left out of the report. " +
+                                PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection.OmittedCsv +
+                                " lists each one with the reason",
+                            Type = Constants.MessageWarning
+                        });
+                    Log.Warning(
+                        "{Count} classic page(s) were left out of the report for assessment {ScanId}",
+                        omittedPages,
+                        scanId);
+                }
 
-                    (string usageStatus, string usageReason) = PnP.Scanning.Core.ClassicPages.Compatibility
-                        .ClassicReportCsvProjection.ReadUsageState(dataExportPath, scanId);
-                    string usageWarning = PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection
-                        .UsageWarning(usageStatus, usageReason);
-                    if (usageWarning != null)
-                    {
-                        await responseStream.WriteAsync(
-                            new ReportStatus { Status = usageWarning, Type = Constants.MessageWarning });
-                        Log.Warning("Usage data is missing or incomplete in the report for assessment {ScanId}", scanId);
-                    }
+                (string usageStatus, string usageReason) = PnP.Scanning.Core.ClassicPages.Compatibility
+                    .ClassicReportCsvProjection.ReadUsageState(dataExportPath, scanId);
+                string usageWarning = PnP.Scanning.Core.ClassicPages.Compatibility.ClassicReportCsvProjection
+                    .UsageWarning(usageStatus, usageReason);
+                if (usageWarning != null)
+                {
+                    await responseStream.WriteAsync(
+                        new ReportStatus { Status = usageWarning, Type = Constants.MessageWarning });
+                    Log.Warning("Usage data is missing or incomplete in the report for assessment {ScanId}", scanId);
+                }
 
-                    ReportManager.IncompleteListings incomplete = await reportManager.CountIncompleteListingsAsync(scanId);
-                    if (incomplete.Message != null)
-                    {
-                        await responseStream.WriteAsync(
-                            new ReportStatus { Status = incomplete.Message, Type = Constants.MessageWarning });
-                        Log.Warning(
-                            "{Locations} location(s) stayed incompletely listed and throttling stopped {Requests} " +
-                            "listing request(s) for assessment {ScanId}",
-                            incomplete.Locations,
-                            incomplete.ThrottledRequests,
-                            scanId);
-                    }
+                long unrecognizedAuditRecords = PnP.Scanning.Core.ClassicPages.Compatibility
+                    .ClassicReportCsvProjection.ReadUnrecognizedAuditRecordCount(dataExportPath, scanId);
+                string unrecognizedAuditWarning = PnP.Scanning.Core.ClassicPages.Compatibility
+                    .ClassicReportCsvProjection.UnrecognizedAuditWarning(unrecognizedAuditRecords);
+                if (unrecognizedAuditWarning != null)
+                {
+                    await responseStream.WriteAsync(
+                        new ReportStatus { Status = unrecognizedAuditWarning, Type = Constants.MessageWarning });
+                    Log.Warning(
+                        "{Count} Purview audit log record(s) could not be recognized or attributed to a page for assessment {ScanId}",
+                        unrecognizedAuditRecords,
+                        scanId);
+                }
+
+                ReportManager.IncompleteListings incomplete = await reportManager.CountIncompleteListingsAsync(scanId);
+                if (incomplete.Message != null)
+                {
+                    await responseStream.WriteAsync(
+                        new ReportStatus { Status = incomplete.Message, Type = Constants.MessageWarning });
+                    Log.Warning(
+                        "{Locations} location(s) stayed incompletely listed and throttling stopped {Requests} " +
+                        "listing request(s) for assessment {ScanId}",
+                        incomplete.Locations,
+                        incomplete.ThrottledRequests,
+                        scanId);
+                }
+
+                // A page the classifier cannot place leaves its web not assessed: say how many, why, and where they
+                // are listed. The export is done by now, so a count that fails only logs.
+                PnP.Scanning.Core.ClassicPages.Analysis.Page.UnclassifiedPages.Counts unclassified = null;
+                try
+                {
+                    unclassified = await reportManager.CountUnclassifiedPagesAsync(scanId);
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    Log.Warning(
+                        error,
+                        "The pages that could not be classified were not counted for assessment {ScanId}",
+                        scanId);
+                }
+
+                if (unclassified?.Warning != null)
+                {
+                    await responseStream.WriteAsync(
+                        new ReportStatus { Status = unclassified.Warning, Type = Constants.MessageWarning });
+                    Log.Warning(
+                        "{Count} page(s) could not be classified for assessment {ScanId}: {NoSource} without a page " +
+                        "source read, {UnparseableSource} with unparseable page source, {NoRole} without a list role " +
+                        "read",
+                        unclassified.Total,
+                        scanId,
+                        unclassified.NoSource,
+                        unclassified.UnparseableSource,
+                        unclassified.NoRole);
                 }
 
                 if (request.Mode == ReportMode.PowerBI.ToString())

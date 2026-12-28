@@ -40,16 +40,15 @@ internal static class PhysicalFileAnalysisRules
                 ? null
                 : evidence?.HandlerResolution;
         string? sha256 = source?.Sha256 ?? evidence?.SourceSha256;
-        AspxPageClassification? classification =
-            file.ServerRelativeUrl?.EndsWith(".aspx", StringComparison.OrdinalIgnoreCase) == true
-                ? AspxPageClassifier.Classify(
-                    handler,
-                    evidence?.ListTemplate,
-                    evidence?.IsListView,
-                    evidence?.IsListForm,
-                    evidence?.IsCatalog,
-                    WebRelativePath(file))
-                : null;
+        AspxPageClassification? classification = ClassifyFile(
+            file.SiteUrl,
+            file.WebUrl,
+            file.ServerRelativeUrl,
+            handler,
+            evidence?.ListTemplate,
+            evidence?.IsListView,
+            evidence?.IsListForm,
+            evidence?.IsCatalog);
         return new(
             file.SiteCollectionId,
             file.FileUniqueId,
@@ -60,6 +59,30 @@ internal static class PhysicalFileAnalysisRules
             resolution,
             sha256);
     }
+
+    /// <summary>Shared ASPX path predicate used identically by file analysis and report unclassified-page counting.</summary>
+    internal static bool IsClassifiableAspxPath(string? serverRelativeUrl) =>
+        serverRelativeUrl?.EndsWith(".aspx", StringComparison.OrdinalIgnoreCase) == true;
+
+    /// <summary>Classifies a stored file path using the exact membership and web-relative path rules of analysis.</summary>
+    internal static AspxPageClassification? ClassifyFile(
+        string? siteUrl,
+        string? webUrl,
+        string? serverRelativeUrl,
+        string? handler,
+        int? listTemplate,
+        bool? isListView,
+        bool? isListForm,
+        bool? isCatalog) =>
+        IsClassifiableAspxPath(serverRelativeUrl)
+            ? AspxPageClassifier.Classify(
+                handler,
+                listTemplate,
+                isListView,
+                isListForm,
+                isCatalog,
+                WebRelativePath(siteUrl, webUrl, serverRelativeUrl))
+            : null;
 
     /// <summary>
     /// Resolves ASPX source bytes into compact parsed metadata with OriginalBytes stripped so reports and SPFiles
@@ -101,17 +124,15 @@ internal static class PhysicalFileAnalysisRules
         return JsonSerializer.Serialize(compact);
     }
 
-    /// <summary>
-    /// Returns a captured file path relative to its owning Web when that relationship is known.
-    /// </summary>
-    private static string? WebRelativePath(PhysicalFileFacts file)
+    /// <summary>Returns a captured file path relative to its owning Web when that relationship is known.</summary>
+    private static string? WebRelativePath(string? siteUrl, string? webUrl, string? serverRelativeUrl)
     {
-        if (file.SiteUrl == null || file.WebUrl == null || file.ServerRelativeUrl == null) return null;
-        string? locator = file.SiteUrl.TrimEnd('/') + (file.WebUrl == "/" ? "" : file.WebUrl);
+        if (siteUrl == null || webUrl == null || serverRelativeUrl == null) return null;
+        string? locator = siteUrl.TrimEnd('/') + (webUrl == "/" ? "" : webUrl);
         if (!Uri.TryCreate(locator, UriKind.Absolute, out Uri? web)) return null;
         string? prefix = Uri.UnescapeDataString(web.AbsolutePath).TrimEnd('/') + "/";
-        return file.ServerRelativeUrl.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-            ? file.ServerRelativeUrl[prefix.Length..]
+        return serverRelativeUrl.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? serverRelativeUrl[prefix.Length..]
             : null;
     }
 }

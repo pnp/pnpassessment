@@ -218,11 +218,17 @@ internal sealed class ClassicContentReader(CollectionContext context, Collection
     /// <summary>
     /// Tells whether the parts of a read that its own connection produced settled without a failure, a denial or an
     /// item that was not returned. Only such a read is accepted from a kept connection. The publishing layout is
-    /// left out because its status is read once per site and shared by every connection.
+    /// left out because its status is read once per site and shared by every connection, and a MetadataState failure
+    /// carried forward from inventory (not produced by the kept connection) does not invalidate a healthy session.
     /// </summary>
-    internal static bool IsAcceptedFromKeptConnection(FilePageEvidence evidence) =>
-        new[] { evidence.MetadataState, evidence.WebPartsState, evidence.HomeFallbackState }
-            .All(state => state.Status is not ("Failed" or "Denied" or "NotReturned"));
+    internal static bool IsAcceptedFromKeptConnection(FilePageEvidence evidence)
+    {
+        bool metadataOk = evidence.MetadataFailureCarriedFromInventory ||
+                          evidence.MetadataState.Status is not ("Failed" or "Denied" or "NotReturned");
+        return metadataOk &&
+               evidence.WebPartsState.Status is not ("Failed" or "Denied" or "NotReturned") &&
+               evidence.HomeFallbackState.Status is not ("Failed" or "Denied" or "NotReturned");
+    }
 
     /// <summary>
     /// Tells whether a connection is kept for the Web's next file: every part of its read, the publishing layout

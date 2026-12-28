@@ -428,6 +428,47 @@ public sealed class ClassicReportCsvProjectionTests
         Assert.DoesNotContain("Reason", ClassicReportCsvProjection.UsageWarning(status, null));
     }
 
+    /// <summary>Unrecognized audit record counts and warnings safely ignore missing, foreign, negative, or corrupt summaries.</summary>
+    [Fact]
+    public void Unrecognized_audit_count_and_warning_follow_the_recorded_summary()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "pnp-unrec-audit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            Guid assessment = Guid.NewGuid();
+            string summary = Path.Combine(directory, ClassicReportCsvProjection.SummaryJson);
+            Assert.Equal(0L, ClassicReportCsvProjection.ReadUnrecognizedAuditRecordCount(directory, assessment));
+            Assert.Null(ClassicReportCsvProjection.UnrecognizedAuditWarning(0));
+            Assert.Null(ClassicReportCsvProjection.UnrecognizedAuditWarning(-3));
+
+            System.IO.File.WriteAllText(
+                summary,
+                JsonSerializer.Serialize(new { ScanId = assessment, UnrecognizedAuditRecordCount = 9 }));
+            Assert.Equal(9L, ClassicReportCsvProjection.ReadUnrecognizedAuditRecordCount(directory, assessment));
+            Assert.Equal(0L, ClassicReportCsvProjection.ReadUnrecognizedAuditRecordCount(directory, Guid.NewGuid()));
+
+            string? warning = ClassicReportCsvProjection.UnrecognizedAuditWarning(9);
+            Assert.NotNull(warning);
+            Assert.Contains("9 Purview audit log record(s)", warning);
+            Assert.Contains("https://github.com/pnp/pnpassessment/issues", warning);
+            Assert.DoesNotContain("[", warning);
+            Assert.DoesNotContain("]", warning);
+
+            System.IO.File.WriteAllText(
+                summary,
+                JsonSerializer.Serialize(new { ScanId = assessment, UnrecognizedAuditRecordCount = -1 }));
+            Assert.Equal(0L, ClassicReportCsvProjection.ReadUnrecognizedAuditRecordCount(directory, assessment));
+
+            System.IO.File.WriteAllText(summary, "not json");
+            Assert.Equal(0L, ClassicReportCsvProjection.ReadUnrecognizedAuditRecordCount(directory, assessment));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
     /// <summary>The usage reason lists each kind of recorded reason once and counts the remaining kinds.</summary>
     [Fact]
     public void Usage_reason_lists_the_recorded_reasons()

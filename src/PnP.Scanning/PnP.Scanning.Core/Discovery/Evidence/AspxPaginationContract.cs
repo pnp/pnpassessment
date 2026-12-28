@@ -2,6 +2,14 @@ namespace PnP.Scanning.Core.Discovery;
 
 internal static class AspxPaginationContract
 {
+    // The codes of a request that ended without an HTTP status: no response was received (a transport failure, or a
+    // timeout before the answer). Such a receipt is the request's evidence, not a broken chain. transport_failure is the
+    // provider's own code for an exception it caught; the others are the REST client's.
+    private static readonly HashSet<string> ResponseFreeFailures = new(StringComparer.Ordinal)
+    {
+        "transport_failure", "json_transport_failure", "json_response_timeout", "json_response_incomplete_stream",
+    };
+
     internal static AspxPaginationValidation Validate(IReadOnlyList<AspxPaginationPageReceipt> pages,
         DiscoveryTerminalOutcome providerOutcome)
     {
@@ -28,7 +36,7 @@ internal static class AspxPaginationContract
                 gaps.Add("pagination_attempt_bound_invalid");
             if (page.ReceivedAtUtc == default) gaps.Add("pagination_received_utc_missing");
             if (string.IsNullOrWhiteSpace(page.ResponseDigest)) gaps.Add("pagination_response_digest_missing");
-            if (page.HttpStatusCode == null && !string.Equals(page.ErrorCode, "transport_failure", StringComparison.Ordinal))
+            if (page.HttpStatusCode == null && (page.ErrorCode == null || !ResponseFreeFailures.Contains(page.ErrorCode)))
                 gaps.Add("pagination_http_status_missing_without_transport_error");
             endpoint ??= page.ActualEndpointHash;
             if (!string.Equals(endpoint, page.ActualEndpointHash, StringComparison.Ordinal))
