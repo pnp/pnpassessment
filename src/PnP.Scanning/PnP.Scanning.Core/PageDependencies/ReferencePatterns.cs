@@ -43,12 +43,13 @@ internal sealed record ReferencePattern(
     /// <summary>Whether a value is a reference of this pattern: always, unless the pattern names the extensions it accepts.</summary>
     internal bool Accepts(string value) => Only is null || EndsInOneOf(value, Only);
 
-    // Whether the path a value names, without what follows a question mark or a hash and without the spaces around it,
-    // ends in one of the extensions.
+    // Whether the path a value names, after unwrapping $SPUrl and without what follows a question mark or a hash and
+    // without the spaces around it, ends in one of the extensions.
     private static bool EndsInOneOf(string value, string extensions)
     {
-        int cut = value.IndexOfAny(['?', '#']);
-        string path = (cut < 0 ? value : value[..cut]).Trim();
+        string unwrapped = PathLocator.UnwrapExpression(value);
+        int cut = unwrapped.IndexOfAny(['?', '#']);
+        string path = (cut < 0 ? unwrapped : unwrapped[..cut]).Trim();
         string leaf = path[(path.LastIndexOf('/') + 1)..];
         int dot = leaf.LastIndexOf('.');
         return dot > 0 && extensions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)

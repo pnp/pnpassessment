@@ -38,9 +38,9 @@ public sealed class PageListTests
         Assert.Throws<FormatException>(() => PageList.Parse(["# nothing yet", ""]));
     }
 
-    /// <summary>The limit counts distinct pages: a page listed twice, also in another case, counts once.</summary>
+    /// <summary>An optional explicit limit counts distinct pages; by default lists of more than 100 pages are accepted.</summary>
     [Fact]
-    public void The_limit_counts_distinct_pages()
+    public void The_limit_counts_distinct_pages_and_default_has_no_100_page_cap()
     {
         PageList list = PageList.Parse([Home, Home.ToUpperInvariant(), About, News], limit: 3);
         Assert.Equal(4, list.Pages.Count);
@@ -49,7 +49,13 @@ public sealed class PageListTests
             [Home, About, News, "https://contoso.sharepoint.com/sites/marketing/SitePages/Team.aspx"],
             limit: 3));
         Assert.Contains("more than 3 pages", error.Message);
-        Assert.Equal(100, PageList.Limit);
+
+        string[] large = Enumerable.Range(1, 250)
+            .Select(i => $"https://contoso.sharepoint.com/sites/marketing/SitePages/Page{i}.aspx")
+            .ToArray();
+        PageList parsedLarge = PageList.Parse(large);
+        Assert.Equal(250, parsedLarge.Pages.Count);
+        Assert.Equal(250, parsedLarge.TotalEntries);
     }
 
     /// <summary>A page list file is read line by line.</summary>

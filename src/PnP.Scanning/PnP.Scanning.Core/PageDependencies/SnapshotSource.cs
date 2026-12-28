@@ -68,6 +68,9 @@ internal interface IReadStore
         string? error,
         byte[] bytes,
         CancellationToken cancellationToken);
+
+    /// <summary>Flushes any buffered writes durably to the underlying snapshot store.</summary>
+    Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 /// <summary>Finds answers in a sealed snapshot. It keeps nothing new.</summary>
@@ -101,13 +104,19 @@ internal sealed class SealedReadStore(ISnapshotReader snapshot) : IReadStore
 /// <remarks>
 /// The identity of an answer is the read and the key, such as <c>FileText|file:contoso.sharepoint.com/...</c>: a file
 /// can be read for its facts and later for its text, and the snapshot keeps both. Webs, lists and site collections are
-/// found through the listed pages that were read, so the pages are read first. One identity is never asked for by two
-/// callers at once: the walk reads in turn, and the listed pages read before it are distinct.
+/// found through the listed pages that were read, so the pages are read first. Concurrent callers requesting the same
+/// identity share one single-flight read.
 /// </remarks>
-internal sealed class SnapshotSource(IReadStore store, ISharePointReads? sharePoint = null) : IDependencySource
+internal sealed class SnapshotSource(
+    IReadStore store,
+    ISharePointReads? sharePoint = null,
+    Func<Exception, CancellationToken, bool>? isAcquisitionFailure = null) : IDependencySource
 {
+    private readonly Func<Exception, CancellationToken, bool> canRecordFailure =
+        isAcquisitionFailure ?? ((_, token) => !token.IsCancellationRequested);
     private readonly ConcurrentDictionary<Guid, string> sites = new();
     private readonly ConcurrentDictionary<(Guid Site, Guid Web), WebLocation> webs = new();
+    private readonly ConcurrentDictionary<string, Lazy<Task<StoredRead>>> inflight = new(StringComparer.Ordinal);
     private int asked;
     private int replayed;
     private long bytesKept;
@@ -124,6 +133,20 @@ internal sealed class SnapshotSource(IReadStore store, ISharePointReads? sharePo
     /// <summary>The identity of the answer to one read of one dependency.</summary>
     internal static string Identity(ReadAs read, DependencyKey key) => $"{read}|{key.Value}";
 
+    /// <summary>Flushes any buffered answers kept in the underlying store.</summary>
+    internal Task FlushAsync(CancellationToken cancellationToken) => store.FlushAsync(cancellationToken);
+
+    /// <summary>Records site and web URLs discovered from a listed page scope so parallel dependency fetches can address them.</summary>
+    internal void RememberScope(PageScope scope)
+    {
+        sites.TryAdd(scope.SiteId, scope.SiteUrl);
+        webs.TryAdd((scope.SiteId, scope.WebId), new WebLocation(scope.SiteUrl, scope.WebUrl));
+    }
+
+    /// <summary>Whether the underlying store already holds an answer for (<paramref name="read"/>, <paramref name="key"/>).</summary>
+    internal Task<bool> ContainsAsync(DependencyKey key, ReadAs read, CancellationToken cancellationToken) =>
+        store.ContainsAsync(Identity(read, key), cancellationToken);
+
     /// <summary>How the pipeline counts an answer. A missing file was read completely: SharePoint said it is not there.</summary>
     internal static AcquisitionStatus Status(ReadState state) => state switch
     {
@@ -138,22 +161,78 @@ internal sealed class SnapshotSource(IReadStore store, ISharePointReads? sharePo
     public async Task<DependencyContent> ReadAsync(DependencyKey key, ReadAs read, CancellationToken cancellationToken) =>
         (await AnswerAsync(key, read, cancellationToken)).ToContent();
 
-    /// <summary>The kept answer to one read, read from SharePoint and kept first when it is not kept yet.</summary>
+    /// <summary>
+    /// The kept answer to one read, read from SharePoint and kept first when it is not kept yet. Concurrent callers
+    /// asking for the same (<paramref name="read"/>, <paramref name="key"/>) share one single-flight fetch.
+    /// </summary>
     internal async Task<StoredRead> AnswerAsync(DependencyKey key, ReadAs read, CancellationToken cancellationToken)
     {
         string identity = Identity(read, key);
+        if (sharePoint is null)
+            return await AnswerCoreAsync(identity, key, read, cancellationToken);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        Lazy<Task<StoredRead>>? mine = null;
+        Lazy<Task<StoredRead>> lazy = inflight.GetOrAdd(
+            identity,
+            id =>
+            {
+                Lazy<Task<StoredRead>> created = new(async () =>
+                {
+                    try
+                    {
+                        return await AnswerCoreAsync(id, key, read, cancellationToken);
+                    }
+                    finally
+                    {
+                        inflight.TryRemove(id, out _);
+                    }
+                });
+                mine = created;
+                return created;
+            });
+        Task<StoredRead> task = lazy.Value;
+        // The caller that owns the single-flight task awaits it directly (its token already drives AnswerCoreAsync)
+        // so cancellation never orphans a finishing read past collection unwinding or store/reader disposal.
+        if (ReferenceEquals(lazy, mine))
+            return await task;
+
+        try
+        {
+            return await task.WaitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            throw;
+        }
+    }
+
+    private async Task<StoredRead> AnswerCoreAsync(
+        string identity,
+        DependencyKey key,
+        ReadAs read,
+        CancellationToken cancellationToken)
+    {
         byte[]? bytes = await store.TryReadAsync(identity, cancellationToken);
         if (bytes is null)
         {
             if (sharePoint is null)
                 return new StoredRead(ReadState.Failed, "The snapshot does not hold this read.");
 
-            StoredRead answer = await AskAsync(sharePoint, key, read, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
+            StoredRead answer = await AskAsync(sharePoint, key, read, cancellationToken);
+            AcquisitionStatus status = Status(answer.State);
+            if (cancellationToken.IsCancellationRequested && status != AcquisitionStatus.Complete)
+                cancellationToken.ThrowIfCancellationRequested();
+
             bytes = CollectionJson.Bytes(answer);
-            await store.KeepAsync(identity, read.ToString(), Status(answer.State), answer.Error, bytes, cancellationToken);
+            // Once SharePoint has returned a complete answer, buffer it even if a concurrent Pause cancelled while
+            // the read finished so unwinding FlushAsync persists it without starting an uncancellable mid-worker flush.
+            await store.KeepAsync(identity, read.ToString(), status, answer.Error, bytes, cancellationToken);
             Interlocked.Increment(ref asked);
             Interlocked.Add(ref bytesKept, bytes.LongLength);
+            cancellationToken.ThrowIfCancellationRequested();
         }
         else
         {
@@ -161,11 +240,8 @@ internal sealed class SnapshotSource(IReadStore store, ISharePointReads? sharePo
         }
 
         StoredRead kept = CollectionJson.Read<StoredRead>(bytes);
-        if (kept.Page?.Scope is PageScope scope)
-        {
-            sites.TryAdd(scope.SiteId, scope.SiteUrl);
-            webs.TryAdd((scope.SiteId, scope.WebId), new WebLocation(scope.SiteUrl, scope.WebUrl));
-        }
+        if (sharePoint is not null && kept.Page?.Scope is PageScope scope)
+            RememberScope(scope);
 
         return kept;
     }
@@ -204,7 +280,7 @@ internal sealed class SnapshotSource(IReadStore store, ISharePointReads? sharePo
                 _ => new StoredRead(ReadState.Failed, "No listed page that was read is in the web or site collection of this read.")
             };
         }
-        catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception error) when (canRecordFailure(error, cancellationToken))
         {
             ReadState state = error is UnauthorizedAccessException ? ReadState.Denied : ReadState.Failed;
             return new StoredRead(state, $"{error.GetType().Name}: {error.Message}");

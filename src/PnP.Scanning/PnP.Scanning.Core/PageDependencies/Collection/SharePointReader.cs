@@ -1,4 +1,5 @@
 #nullable enable
+using System.Collections.Concurrent;
 using Microsoft.SharePoint.Client;
 using PnP.Core.Auth;
 using PnP.Core.Services;
@@ -9,13 +10,15 @@ using PnP.Scanning.Core.ClassicPages.Contracts.Page;
 using PnP.Scanning.Core.ClassicPages.Contracts.Shared;
 using PnP.Scanning.Core.Pipeline.Collection.Module;
 using PnP.Scanning.Core.Pipeline.Collection.Shared;
+using StorageExceptionClassifier = PnP.Scanning.Core.Storage.StorageExceptionClassifier;
 
 namespace PnP.Scanning.Core.PageDependencies.Collection;
 
 /// <summary>
 /// The reads of SharePoint that page analysis makes, over the tool's authentication and connections. Nothing here writes
-/// to SharePoint. A web is opened once and kept for the run; its reads run in turn on its connection. The web that holds
-/// an address is the deepest web at or above the address's folder, found once per folder.
+/// to SharePoint. Open web connections are managed by a ref-counted bounded LRU pool so multi-thousand-web assessments
+/// stay in bounded memory and handle count; reads on any single web run serially on its connection while distinct webs
+/// open and run concurrently.
 /// </summary>
 /// <remarks>
 /// The client collections of SharePoint are also queries (<see cref="IQueryable{T}"/>). What a read loaded is turned into
@@ -24,13 +27,17 @@ namespace PnP.Scanning.Core.PageDependencies.Collection;
 /// </remarks>
 internal sealed class SharePointReader : ISharePointReads
 {
+    private const int DefaultFolderCacheCapacity = 8192;
+    private const int DefaultWebFactsCacheCapacity = 256;
+
     private readonly CollectionContext context;
     private readonly CollectionServices services;
     private readonly CancellationToken run;
     private readonly ExternalAuthenticationProvider authentication;
-    private readonly SemaphoreSlim opening = new(1, 1);
-    private readonly Dictionary<string, Connection> connections = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string?> webOfFolder = new(StringComparer.OrdinalIgnoreCase);
+    private readonly WebConnectionPool<Connection> pool;
+    private readonly BoundedCache<string, string?> webOfFolder = new(DefaultFolderCacheCapacity, StringComparer.OrdinalIgnoreCase);
+    private readonly BoundedCache<string, WebFacts> webFacts = new(DefaultWebFactsCacheCapacity, StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Lazy<Task<string?>>> inflightFolderProbes = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Reads SharePoint for one collection run.</summary>
     /// <param name="context">The collection run.</param>
@@ -42,6 +49,8 @@ internal sealed class SharePointReader : ISharePointReads
         this.services = services;
         this.run = run;
         authentication = new((_, scopes) => services.Authentication.GetAccessTokenAsync(scopes));
+        int maxOpenWebs = Math.Max(32, Math.Max(1, context.Options.Threads) * 4);
+        pool = new WebConnectionPool<Connection>(maxOpenWebs);
     }
 
     /// <summary>Opens the SharePoint reads of a collection run: the run's authentication and services.</summary>
@@ -49,17 +58,17 @@ internal sealed class SharePointReader : ISharePointReads
         new SharePointReader(context, await context.Environment.OpenAsync(context.Options, cancellationToken), cancellationToken);
 
     /// <inheritdoc />
-    public async Task<string?> WebOfPageAsync(string host, string path, CancellationToken cancellationToken) =>
-        (await ConnectionOfAsync(host, PathLocator.Folder(path), cancellationToken))?.WebUrl;
+    public Task<string?> WebOfPageAsync(string host, string path, CancellationToken cancellationToken) =>
+        ResolveWebUrlAsync(host, PathLocator.Folder(path), cancellationToken);
 
     /// <inheritdoc />
     public Task<ReadAnswer<PageRead>> ReadPageAsync(string host, string path, CancellationToken cancellationToken) =>
         AnswerAsync(async () =>
         {
-            Connection? web = await ConnectionOfAsync(host, PathLocator.Folder(path), cancellationToken);
-            return web is null
+            using WebConnectionPool<Connection>.Lease? lease = await LeaseOfAsync(host, PathLocator.Folder(path), cancellationToken);
+            return lease is null
                 ? ReadAnswer<PageRead>.Without(ReadState.Missing, SharePointAnswers.NoWeb)
-                : await web.UseAsync(connection => ReadPageAsync(connection, host, path, cancellationToken), cancellationToken);
+                : await lease.Connection.UseAsync(connection => ReadPageAsync(connection, host, path, cancellationToken), cancellationToken);
         }, cancellationToken);
 
     /// <inheritdoc />
@@ -70,18 +79,18 @@ internal sealed class SharePointReader : ISharePointReads
         CancellationToken cancellationToken) =>
         AnswerAsync(async () =>
         {
-            Connection? web = await ConnectionOfAsync(host, PathLocator.Folder(path), cancellationToken);
-            return web is null
+            using WebConnectionPool<Connection>.Lease? lease = await LeaseOfAsync(host, PathLocator.Folder(path), cancellationToken);
+            return lease is null
                 ? ReadAnswer<FileRead>.Without(ReadState.Missing, SharePointAnswers.NoWeb)
-                : await web.UseAsync(connection => ReadFileAsync(connection, path, text, cancellationToken), cancellationToken);
+                : await lease.Connection.UseAsync(connection => ReadFileAsync(connection, path, text, cancellationToken), cancellationToken);
         }, cancellationToken);
 
     /// <inheritdoc />
     public Task<ReadAnswer<WebRead>> ReadWebAsync(WebLocation web, CancellationToken cancellationToken) =>
         AnswerAsync(async () =>
         {
-            Connection connection = await ConnectionAtAsync(SharePointAnswers.WebAddress(web), cancellationToken);
-            return await connection.UseAsync(open => ReadWebAsync(open, cancellationToken), cancellationToken);
+            using WebConnectionPool<Connection>.Lease lease = await LeaseAtAsync(SharePointAnswers.WebAddress(web), cancellationToken);
+            return await lease.Connection.UseAsync(open => ReadWebAsync(open, cancellationToken), cancellationToken);
         }, cancellationToken);
 
     /// <inheritdoc />
@@ -90,8 +99,8 @@ internal sealed class SharePointReader : ISharePointReads
         CancellationToken cancellationToken) =>
         AnswerAsync(async () =>
         {
-            Connection connection = await ConnectionAtAsync(siteUrl.TrimEnd('/'), cancellationToken);
-            return await connection.UseAsync(open => ReadSiteCollectionAsync(open, cancellationToken), cancellationToken);
+            using WebConnectionPool<Connection>.Lease lease = await LeaseAtAsync(siteUrl.TrimEnd('/'), cancellationToken);
+            return await lease.Connection.UseAsync(open => ReadSiteCollectionAsync(open, cancellationToken), cancellationToken);
         }, cancellationToken);
 
     /// <inheritdoc />
@@ -101,17 +110,14 @@ internal sealed class SharePointReader : ISharePointReads
         CancellationToken cancellationToken) =>
         AnswerAsync(async () =>
         {
-            Connection connection = await ConnectionAtAsync(SharePointAnswers.WebAddress(web), cancellationToken);
-            return await connection.UseAsync(open => ReadListSchemaAsync(open, listId, cancellationToken), cancellationToken);
+            using WebConnectionPool<Connection>.Lease lease = await LeaseAtAsync(SharePointAnswers.WebAddress(web), cancellationToken);
+            return await lease.Connection.UseAsync(open => ReadListSchemaAsync(open, listId, cancellationToken), cancellationToken);
         }, cancellationToken);
 
-    /// <summary>Closes every connection the run opened.</summary>
+    /// <summary>Closes every connection currently held in the pool.</summary>
     public ValueTask DisposeAsync()
     {
-        foreach (Connection connection in connections.Values)
-            connection.Dispose();
-        connections.Clear();
-        opening.Dispose();
+        pool.Dispose();
         return ValueTask.CompletedTask;
     }
 
@@ -555,7 +561,7 @@ internal sealed class SharePointReader : ISharePointReads
             .OrderBy(a => a.Id)
             .ToList();
 
-    // Every outcome is an answer; only cancellation is an exception.
+    // Every SharePoint acquisition outcome is an answer; cancellation and local storage/integrity faults propagate.
     private static async Task<ReadAnswer<T>> AnswerAsync<T>(
         Func<Task<ReadAnswer<T>>> read,
         CancellationToken cancellationToken)
@@ -565,70 +571,106 @@ internal sealed class SharePointReader : ISharePointReads
         {
             return await read();
         }
-        catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception error) when (StorageExceptionClassifier.IsAcquisitionFailure(error, cancellationToken))
         {
             (ReadState state, string reason) = SharePointAnswers.Failure(error);
             return ReadAnswer<T>.Without(state, reason);
         }
     }
 
-    // The connection of the web that holds a folder: the deepest folder at or above it that SharePoint opens as a web.
-    // A folder SharePoint does not find is passed; any other failure ends the search and is the answer. What a search
-    // finds is kept for every folder it passed.
-    private async Task<Connection?> ConnectionOfAsync(string host, string folder, CancellationToken cancellationToken)
+    // Resolves the deepest web URL at or above a folder without serializing unrelated folders behind one global lock.
+    // Concurrent lookups for the exact same folder address share one single-flight probe; successful opens warm the LRU pool.
+    private async Task<string?> ResolveWebUrlAsync(string host, string folder, CancellationToken cancellationToken)
     {
-        await opening.WaitAsync(cancellationToken);
-        try
+        List<string> passed = [];
+        string? foundWebUrl = null;
+        foreach (string candidate in SharePointAnswers.FoldersUp(folder))
         {
-            List<string> passed = [];
-            Connection? found = null;
-            foreach (string candidate in SharePointAnswers.FoldersUp(folder))
+            cancellationToken.ThrowIfCancellationRequested();
+            string address = "https://" + host + (candidate == "/" ? "" : candidate);
+            if (webOfFolder.TryGet(address, out string? known))
             {
-                string address = "https://" + host + (candidate == "/" ? "" : candidate);
-                if (webOfFolder.TryGetValue(address, out string? known))
-                {
-                    found = known is null ? null : connections[known];
-                    break;
-                }
-
-                passed.Add(address);
-                PnPContext? opened = await TryOpenAsync(SharePointAnswers.AddressOf(host, candidate));
-                if (opened is not null)
-                {
-                    found = Keep(opened);
-                    break;
-                }
+                foundWebUrl = known;
+                break;
             }
 
-            foreach (string address in passed)
-                webOfFolder[address] = found?.WebUrl;
-            return found;
+            passed.Add(address);
+            string? probed = await ProbeAddressSingleFlightAsync(host, candidate, address, cancellationToken);
+            if (probed is not null)
+            {
+                foundWebUrl = probed;
+                break;
+            }
         }
-        finally
+
+        foreach (string address in passed)
+            webOfFolder.Set(address, foundWebUrl);
+        return foundWebUrl;
+    }
+
+    private async Task<string?> ProbeAddressSingleFlightAsync(
+        string host,
+        string candidate,
+        string address,
+        CancellationToken cancellationToken)
+    {
+        Lazy<Task<string?>> lazy = inflightFolderProbes.GetOrAdd(
+            address,
+            key => new Lazy<Task<string?>>(async () =>
+            {
+                try
+                {
+                    PnPContext? opened = await TryOpenAsync(SharePointAnswers.AddressOf(host, candidate));
+                    if (opened is null)
+                        return null;
+
+                    string webUrl = opened.Uri.AbsoluteUri.TrimEnd('/');
+                    Connection connection = CreateConnection(webUrl, opened);
+                    using WebConnectionPool<Connection>.Lease warm = pool.AdoptOrLease(webUrl, connection, out _);
+                    webOfFolder.Set(webUrl, webUrl);
+                    webOfFolder.Set(key, webUrl);
+                    return webUrl;
+                }
+                finally
+                {
+                    inflightFolderProbes.TryRemove(key, out _);
+                }
+            }));
+
+        try
         {
-            opening.Release();
+            return await lazy.Value.WaitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _ = lazy.Value.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            throw;
         }
     }
 
-    // The connection of a web by its absolute URL.
-    private async Task<Connection> ConnectionAtAsync(string webUrl, CancellationToken cancellationToken)
+    private async Task<WebConnectionPool<Connection>.Lease?> LeaseOfAsync(
+        string host,
+        string folder,
+        CancellationToken cancellationToken)
     {
-        await opening.WaitAsync(cancellationToken);
-        try
-        {
-            if (connections.TryGetValue(webUrl, out Connection? kept))
-                return kept;
-            if (webOfFolder.TryGetValue(webUrl, out string? known) && known is not null)
-                return connections[known];
+        string? webUrl = await ResolveWebUrlAsync(host, folder, cancellationToken);
+        return webUrl is null ? null : await LeaseAtAsync(webUrl, cancellationToken);
+    }
 
-            Connection opened = Keep(await OpenAsync(new Uri(webUrl + "/")));
-            webOfFolder[webUrl] = opened.WebUrl;
-            return opened;
-        }
-        finally
-        {
-            opening.Release();
-        }
+    private Task<WebConnectionPool<Connection>.Lease> LeaseAtAsync(string webUrl, CancellationToken cancellationToken)
+    {
+        string canonical = webOfFolder.TryGet(webUrl, out string? known) && known is not null ? known : webUrl;
+        return pool.AcquireAsync(
+            canonical,
+            async () =>
+            {
+                PnPContext pnp = await OpenAsync(new Uri(canonical + "/"));
+                string actualWebUrl = pnp.Uri.AbsoluteUri.TrimEnd('/');
+                webOfFolder.Set(canonical, actualWebUrl);
+                webOfFolder.Set(actualWebUrl, actualWebUrl);
+                return CreateConnection(actualWebUrl, pnp);
+            },
+            cancellationToken);
     }
 
     // Opens a web; null when SharePoint does not find one at the address.
@@ -656,16 +698,8 @@ internal sealed class SharePointReader : ISharePointReads
                 Properties = new Dictionary<string, object> { ["PipelineAssessmentId"] = context.AssessmentId }
             });
 
-    // Keeps the connection of an opened web, or the one already kept for it.
-    private Connection Keep(PnPContext pnp)
+    private Connection CreateConnection(string webUrl, PnPContext pnp)
     {
-        string webUrl = pnp.Uri.AbsoluteUri.TrimEnd('/');
-        if (connections.TryGetValue(webUrl, out Connection? kept))
-        {
-            pnp.Dispose();
-            return kept;
-        }
-
         ClassicContentReader.CsomLease csom;
         try
         {
@@ -678,9 +712,7 @@ internal sealed class SharePointReader : ISharePointReads
         }
 
         csom.Context.ClientTag = "SPDev:M365Scanner";
-        Connection connection = new(webUrl, pnp, csom);
-        connections[webUrl] = connection;
-        return connection;
+        return new Connection(webUrl, pnp, csom, webFacts);
     }
 
     // The fields of a file's list item and its id. Null fields when the file has no list item, or when the item is not
@@ -706,7 +738,11 @@ internal sealed class SharePointReader : ISharePointReads
         IReadOnlyList<ListEntry> Lists);
 
     // One opened web: its connections, used by one read at a time.
-    private sealed class Connection(string webUrl, PnPContext pnp, ClassicContentReader.CsomLease csom) : IDisposable
+    private sealed class Connection(
+        string webUrl,
+        PnPContext pnp,
+        ClassicContentReader.CsomLease csom,
+        BoundedCache<string, WebFacts> sharedFacts) : IDisposable
     {
         private readonly SemaphoreSlim gate = new(1, 1);
         private WebFacts? facts;
@@ -736,6 +772,11 @@ internal sealed class SharePointReader : ISharePointReads
         {
             if (facts is not null)
                 return facts;
+            if (sharedFacts.TryGet(WebUrl, out WebFacts cached))
+            {
+                facts = cached;
+                return cached;
+            }
 
             ClientContext context = Csom;
             Site site = context.Site;
@@ -779,6 +820,7 @@ internal sealed class SharePointReader : ISharePointReads
                         new ListEntry(list.Id, list.Title, SharePointAnswers.PathOf(list.RootFolder.ServerRelativeUrl)))
                     .OrderBy(list => list.Id)
                     .ToList());
+            sharedFacts.Set(WebUrl, facts);
             return facts;
         }
 

@@ -138,15 +138,22 @@ internal static class PathLocator
         return ScopeTokenKind.None;
     }
 
+    /// <summary>
+    /// Unwraps a SharePoint <c>&lt;% $SPUrl:... %&gt;</c> expression into its inner URL, or returns the trimmed value.
+    /// </summary>
+    internal static string UnwrapExpression(string value)
+    {
+        string text = value.Trim();
+        Match expression = SiteUrlExpression.Match(text);
+        return expression.Success ? expression.Groups["url"].Value.Trim() : text;
+    }
+
     // The address a value writes, ready to resolve: the URL of a $SPUrl expression, without the query and fragment,
     // and with a scheme when it is protocol-relative. Null when the value names no path wherever it is found: empty,
     // an anchor, an expression, a token SharePoint resolves alone, or a scheme other than http and https.
     private static string? AddressOf(string value)
     {
-        string text = value.Trim();
-        Match expression = SiteUrlExpression.Match(text);
-        if (expression.Success)
-            text = expression.Groups["url"].Value.Trim();
+        string text = UnwrapExpression(value);
 
         if (text.Length == 0 || text[0] == '#' || text.Contains("<%", StringComparison.Ordinal) || text.Contains('{') ||
             text.Contains("~language", StringComparison.OrdinalIgnoreCase))

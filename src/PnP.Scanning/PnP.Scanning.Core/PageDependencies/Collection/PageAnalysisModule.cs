@@ -60,7 +60,10 @@ internal static class PageAnalysisModule
                     Key,
                     RuleVersion,
                     [InputVersion],
-                    () => new PageDependencyAnalysis(rules ?? DependencyRuleSet.None, VersionManager.GetCurrentVersion()),
+                    () => new PageDependencyAnalysis(
+                        rules ?? DependencyRuleSet.None,
+                        VersionManager.GetCurrentVersion(),
+                        patterns => new Export.SqliteWalkStore(patterns)),
                     ValidateAnalysisParameters)
             ],
             new Dictionary<string, string> { [Key] = RuleVersion });

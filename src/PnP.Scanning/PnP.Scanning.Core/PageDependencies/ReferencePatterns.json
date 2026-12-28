@@ -126,6 +126,10 @@
     {"foundIn": "List schema", "on": "Content type", "attribute": "JSLink", "yields": "File", "under": "/_layouts/15", "separator": "|"},
     {"foundIn": "List schema", "on": "Content type", "attribute": "DisplayFormUrl", "yields": "File"},
     {"foundIn": "List schema", "on": "Content type", "attribute": "EditFormUrl", "yields": "File"},
-    {"foundIn": "List schema", "on": "Content type", "attribute": "NewFormUrl", "yields": "File"}
+    {"foundIn": "List schema", "on": "Content type", "attribute": "NewFormUrl", "yields": "File"},
+    {"foundIn": "Control attribute", "on": "HyperLink", "attribute": "NavigateUrl", "yields": "Link", "only": ".aspx"},
+    {"foundIn": "Web part property", "on": "*", "attribute": "TitleUrl", "yields": "Link", "only": ".aspx"},
+    {"foundIn": "Web part property", "on": "*", "attribute": "DetailLink", "yields": "Link", "only": ".aspx"},
+    {"foundIn": "Web part property", "on": "SummaryLinkWebPart", "attribute": "SummaryLinkStore", "yields": "HTML content"}
   ]
 }

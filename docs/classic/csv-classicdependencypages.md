@@ -37,5 +37,3 @@ A page that was read in part keeps what was read:
 - When the page file is over 4 MiB, the page is `TooLarge`. Its text is not read, so `DependencyCount` counts where the page is stored and what its fields name.
 
 The page type is the one the `PageType` column of [classicpages.csv](csv-classicpages.md) gives the page: the type its page handler names. When the page file was not read, or its page handler names none of these types, the page type comes from the page's list item, or for a page without one from the template SharePoint created it from.
-
-A page list holds up to 100 pages.

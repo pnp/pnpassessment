@@ -65,27 +65,7 @@ internal static class DependencyReportRows
         string depsTable = TableOf(DependencyTables.DependenciesFile);
         for (int i = 0; i < graph.Dependencies.Count; i++)
         {
-            Dependency dependency = graph.Dependencies[i];
-            DependencyRow row = new(
-                scanId,
-                dependency.Key.Value,
-                dependency.Group,
-                dependency.Type,
-                dependency.TypeDetail,
-                dependency.Origin,
-                dependency.ContainerKey?.Value ?? "",
-                dependency.Name,
-                dependency.DisplayName,
-                dependency.ReadState,
-                dependency.CustomizedPageStatus,
-                dependency.Length,
-                dependency.SourceSha256,
-                dependency.WhereItLives.SiteUrl,
-                dependency.WhereItLives.WebUrl,
-                dependency.WhereItLives.Location,
-                dependency.WhereItLives.Item,
-                dependency.WhereItLives.Part,
-                dependency.Url ?? "");
+            DependencyRow row = ToDependencyRow(scanId, graph.Dependencies[i]);
             yield return new AnalysisReportRow(depsTable, row.DependencyKey, i, VersionedJson.From(row));
         }
 
@@ -123,6 +103,85 @@ internal static class DependencyReportRows
             yield return new AnalysisReportRow(pageDepsTable, row.PageKey + "|" + row.DependencyKey, i, VersionedJson.From(row));
         }
 
+        foreach (AnalysisReportRow row in TrailingRows(scanId, run, graph.PatternVersion, graph.Pages.Count, findings))
+            yield return row;
+    }
+
+    /// <summary>
+    /// Streams all report rows directly from a disk-backed <see cref="WalkSession"/> in O(1) RAM without ever
+    /// materializing a whole-run <see cref="DependencyGraph"/> or <see cref="DependencyTableSet"/>.
+    /// </summary>
+    internal static IEnumerable<AnalysisReportRow> From(
+        Guid scanId,
+        WalkSession session,
+        DependencyRunFacts run,
+        IReadOnlyList<DependencyFindingRow>? findings = null)
+    {
+        string pagesTable = TableOf(DependencyTables.PagesFile);
+        int i = 0;
+        foreach (DependencyPageRow row in session.StreamPageRows(scanId))
+            yield return new AnalysisReportRow(pagesTable, row.PageKey, i++, VersionedJson.From(row));
+
+        string depsTable = TableOf(DependencyTables.DependenciesFile);
+        i = 0;
+        foreach (Dependency dependency in session.StreamDependencies())
+        {
+            DependencyRow row = ToDependencyRow(scanId, dependency);
+            yield return new AnalysisReportRow(depsTable, row.DependencyKey, i++, VersionedJson.From(row));
+        }
+
+        string refsTable = TableOf(DependencyTables.ReferencesFile);
+        i = 0;
+        foreach (DependencyReferenceRow row in session.StreamReferenceRows(scanId))
+            yield return new AnalysisReportRow(refsTable, row.ReferenceKey, i++, VersionedJson.From(row));
+
+        string pageDepsTable = TableOf(DependencyTables.PageDependenciesFile);
+        i = 0;
+        foreach (PageDependency item in session.StreamPageDependencies())
+        {
+            PageDependencyRow row = new(
+                scanId,
+                item.PageKey.Value,
+                item.DependencyKey.Value,
+                item.Depth,
+                item.AppliesThrough,
+                item.ParentKey?.Value ?? item.PageKey.Value);
+            yield return new AnalysisReportRow(pageDepsTable, row.PageKey + "|" + row.DependencyKey, i++, VersionedJson.From(row));
+        }
+
+        foreach (AnalysisReportRow row in TrailingRows(scanId, run, session.PatternVersion, session.ListedPageCount, findings))
+            yield return row;
+    }
+
+    private static DependencyRow ToDependencyRow(Guid scanId, Dependency dependency) =>
+        new(
+            scanId,
+            dependency.Key.Value,
+            dependency.Group,
+            dependency.Type,
+            dependency.TypeDetail,
+            dependency.Origin,
+            dependency.ContainerKey?.Value ?? "",
+            dependency.Name,
+            dependency.DisplayName,
+            dependency.ReadState,
+            dependency.CustomizedPageStatus,
+            dependency.Length,
+            dependency.SourceSha256,
+            dependency.WhereItLives.SiteUrl,
+            dependency.WhereItLives.WebUrl,
+            dependency.WhereItLives.Location,
+            dependency.WhereItLives.Item,
+            dependency.WhereItLives.Part,
+            dependency.Url ?? "");
+
+    private static IEnumerable<AnalysisReportRow> TrailingRows(
+        Guid scanId,
+        DependencyRunFacts run,
+        int patternVersion,
+        int listedPages,
+        IReadOnlyList<DependencyFindingRow>? findings)
+    {
         string groupsTable = TableOf(DependencyTables.GroupsFile);
         for (int i = 0; i < DependencyTables.Groups.Count; i++)
         {
@@ -135,11 +194,11 @@ internal static class DependencyReportRows
             run.SnapshotId,
             run.InputVersion,
             run.AnalysisVersion,
-            graph.PatternVersion,
+            patternVersion,
             run.RulePackVersion,
             run.ToolVersion,
             run.CollectedAtUtc,
-            graph.Pages.Count);
+            listedPages);
         yield return new AnalysisReportRow(
             TableOf(DependencyTables.RunFile), runRow.SnapshotId.ToString("D"), 0, VersionedJson.From(runRow));
 

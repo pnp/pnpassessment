@@ -705,6 +705,7 @@ internal sealed class PipelineCoordinator : IHostedService
                     }
                     finally
                     {
+                        (module as IDisposable)?.Dispose();
                         (resultReader as IDisposable)?.Dispose();
                         (resultWriter as IDisposable)?.Dispose();
                         (snapshotReader as IDisposable)?.Dispose();

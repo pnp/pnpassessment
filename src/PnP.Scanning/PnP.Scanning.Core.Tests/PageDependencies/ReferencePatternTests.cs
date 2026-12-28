@@ -22,7 +22,7 @@ public sealed class ReferencePatternTests
         ReferencePatterns patterns = ReferencePatterns.Embedded;
 
         Assert.Equal(1, patterns.Version);
-        Assert.Equal(126, patterns.All.Count);
+        Assert.Equal(130, patterns.All.Count);
         Assert.All(patterns.All, pattern =>
         {
             Assert.Contains(pattern.FoundIn, FoundInValues.Matched);
@@ -49,7 +49,9 @@ public sealed class ReferencePatternTests
             pattern => pattern.Yields == DependencyTypes.Link && pattern.FoundIn == FoundInValues.HtmlAttribute);
         Assert.Equal(("HTML attribute", "a", "href", ".aspx"), (link.FoundIn, link.On, link.Attribute, link.Only));
         Assert.True(link.Accepts("Other.aspx?x=1"));
+        Assert.True(link.Accepts("<% $SPUrl:~site/Pages/Target.aspx?id=2#top %>"));
         Assert.False(link.Accepts("Guide.pdf"));
+        Assert.False(link.Accepts("<% $SPUrl:~site/docs/Guide.pdf %>"));
     }
 
     /// <summary>The pattern file and the vocabulary carry no word of the prototype the patterns came from.</summary>

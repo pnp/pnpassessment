@@ -2,6 +2,8 @@
 using System.IO.Compression;
 using System.Text;
 using PnP.Scanning.Core.PageDependencies;
+using PnP.Scanning.Core.PageDependencies.Collection;
+using PnP.Scanning.Core.Pipeline.Collection.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
 using Xunit;
@@ -198,6 +200,80 @@ public sealed class SnapshotSourceTests
         Assert.Empty(store.Kept);
     }
 
+    /// <summary>
+    /// A read that completes (Complete or Missing) right as cancellation arrives is kept before AnswerAsync unwinds so
+    /// completed network work is never lost or orphaned behind an unwinding collection.
+    /// </summary>
+    [Theory]
+    [InlineData("Complete")]
+    [InlineData("Missing")]
+    public async Task A_read_that_completes_as_cancellation_arrives_is_kept(string stateName)
+    {
+        ReadState state = Enum.Parse<ReadState>(stateName);
+        MemoryReadStore store = new();
+        using CancellationTokenSource stop = new();
+        ReadAnswer<FileRead> answer = state == ReadState.Complete
+            ? ReadAnswer<FileRead>.Complete(new FileRead(null, 42, null, "None"))
+            : ReadAnswer<FileRead>.Without(ReadState.Missing);
+        CancelMidReadFake sharePoint = new(stop, answer);
+        SnapshotSource source = new(store, sharePoint);
+        string identity = SnapshotSource.Identity(ReadAs.FileFacts, Key(PageAnalysisSamples.Css));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            source.AnswerAsync(Key(PageAnalysisSamples.Css), ReadAs.FileFacts, stop.Token));
+
+        Assert.True(store.Kept.TryGetValue(identity, out var kept));
+        Assert.Equal(AcquisitionStatus.Complete, kept.Status);
+        Assert.Equal(state, CollectionJson.Read<StoredRead>(kept.Bytes).State);
+    }
+
+    /// <summary>
+    /// A non-complete read (Failed, Denied, or TooLarge) returning after cancellation was requested is not kept, so
+    /// cancellation-induced failures never permanently poison the snapshot.
+    /// </summary>
+    [Theory]
+    [InlineData("Failed")]
+    [InlineData("Denied")]
+    [InlineData("TooLarge")]
+    public async Task A_non_complete_read_as_cancellation_arrives_is_not_kept(string stateName)
+    {
+        ReadState state = Enum.Parse<ReadState>(stateName);
+        MemoryReadStore store = new();
+        using CancellationTokenSource stop = new();
+        CancelMidReadFake sharePoint = new(stop, ReadAnswer<FileRead>.Without(state, "raced with cancel"));
+        SnapshotSource source = new(store, sharePoint);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            source.AnswerAsync(Key(PageAnalysisSamples.Css), ReadAs.FileFacts, stop.Token));
+
+        Assert.Empty(store.Kept);
+    }
+
+    /// <summary>
+    /// When a read completes as cancellation arrives and reaches the journal batch threshold, KeepAsync buffers it
+    /// without starting an uncancellable mid-worker commit; the unwinding FlushAsync(CancellationToken.None) persists it.
+    /// </summary>
+    [Fact]
+    public async Task A_completed_read_on_cancellation_buffers_without_flushing_until_unwinding_flush()
+    {
+        RecordingJournal journal = new();
+        JournalReadStore store = new(journal, Guid.NewGuid(), maxBatchCount: 1);
+        using CancellationTokenSource stop = new();
+        CancelMidReadFake sharePoint = new(stop, ReadAnswer<FileRead>.Complete(new FileRead(null, 42, null, "None")));
+        SnapshotSource source = new(store, sharePoint);
+        string identity = SnapshotSource.Identity(ReadAs.FileFacts, Key(PageAnalysisSamples.Css));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            source.AnswerAsync(Key(PageAnalysisSamples.Css), ReadAs.FileFacts, stop.Token));
+
+        Assert.Equal(0, journal.BatchCalls);
+        Assert.True(await store.ContainsAsync(identity, CancellationToken.None));
+
+        await store.FlushAsync(CancellationToken.None);
+        Assert.Equal(1, journal.BatchCalls);
+        Assert.Equal(1, journal.CommittedCount);
+    }
+
     /// <summary>Without SharePoint, a read the snapshot does not hold is Failed, and nothing is kept.</summary>
     [Fact]
     public async Task Without_SharePoint_a_read_the_snapshot_does_not_hold_is_failed()
@@ -237,5 +313,91 @@ public sealed class SnapshotSourceTests
         Assert.Equal(answer, decoded);
         Assert.Equal(ReadState.TooLarge, decoded.ToContent().State);
         Assert.Equal(5_000_000L, decoded.ToContent().Facts.Length);
+    }
+
+    private sealed class CancelMidReadFake(CancellationTokenSource stop, ReadAnswer<FileRead> answer) : ISharePointReads
+    {
+        public Task<string?> WebOfPageAsync(string host, string path, CancellationToken cancellationToken) =>
+            Task.FromResult<string?>(SiteUrl);
+
+        public Task<ReadAnswer<PageRead>> ReadPageAsync(string host, string path, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public async Task<ReadAnswer<FileRead>> ReadFileAsync(
+            string host,
+            string path,
+            bool text,
+            CancellationToken cancellationToken)
+        {
+            stop.Cancel();
+            await Task.Delay(20, CancellationToken.None);
+            return answer;
+        }
+
+        public Task<ReadAnswer<WebRead>> ReadWebAsync(WebLocation web, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<ReadAnswer<SiteCollectionRead>> ReadSiteCollectionAsync(string siteUrl, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<ReadAnswer<ListSchemaRead>> ReadListSchemaAsync(WebLocation web, Guid listId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class RecordingJournal : ICollectionJournal
+    {
+        private readonly Dictionary<string, CollectedObservation> rows = new(StringComparer.Ordinal);
+        internal int BatchCalls { get; private set; }
+        internal int CommittedCount => rows.Count;
+
+        public Task CommitAsync(CollectionRecord record, CancellationToken cancellationToken)
+        {
+            if (record.Observation is { } obs)
+                rows[obs.SourceIdentity] = obs;
+            return Task.CompletedTask;
+        }
+
+        public Task CommitBatchAsync(IReadOnlyList<CollectionRecord> records, CancellationToken cancellationToken)
+        {
+            BatchCalls++;
+            foreach (CollectionRecord record in records)
+            {
+                if (record.Observation is { } obs)
+                    rows[obs.SourceIdentity] = obs;
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<CollectedObservation>> ReadCommittedAsync(CancellationToken cancellationToken, bool metadataOnly = false) =>
+            Task.FromResult<IReadOnlyList<CollectedObservation>>(rows.Values.ToArray());
+
+        public Task<CollectedObservation> ReadAsync(Guid observationId, CancellationToken cancellationToken) =>
+            Task.FromResult(rows.Values.Single(o => o.ObservationId == observationId));
+
+        public Task<bool> ContainsIdentityAsync(string sourceIdentity, CancellationToken cancellationToken) =>
+            Task.FromResult(rows.ContainsKey(sourceIdentity));
+
+        public Task<CollectedObservation?> TryReadByIdentityAsync(string sourceIdentity, CancellationToken cancellationToken) =>
+            Task.FromResult(rows.TryGetValue(sourceIdentity, out CollectedObservation? obs) ? obs : null);
+
+        public async IAsyncEnumerable<CollectedObservation> ReadByPrefixAsync(
+            string identityPrefix,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            foreach (CollectedObservation obs in rows.Values.Where(o => o.SourceIdentity.StartsWith(identityPrefix, StringComparison.Ordinal)))
+                yield return obs;
+            await Task.CompletedTask;
+        }
+
+        public async IAsyncEnumerable<ObservationHeader> StreamHeadersAsync(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            foreach (CollectedObservation obs in rows.Values)
+                yield return new ObservationHeader(obs.ObservationId, obs.SourceIdentity, obs.AcquisitionStatus, "Read");
+            await Task.CompletedTask;
+        }
     }
 }

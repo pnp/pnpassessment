@@ -76,9 +76,52 @@ internal static class DependencyRules
     /// <param name="sources">The kept answers the rules may read.</param>
     /// <param name="cancellationToken">Cancels the rules.</param>
     /// <exception cref="InvalidOperationException">Two rules share an id, or a rule has none.</exception>
-    internal static async Task<IReadOnlyList<DependencyFindingRow>> FindAsync(
+    internal static Task<IReadOnlyList<DependencyFindingRow>> FindAsync(
         Guid scanId,
         DependencyGraph graph,
+        DependencyRuleSet rules,
+        IKeptSources sources,
+        CancellationToken cancellationToken)
+    {
+        if (rules.Rules.Count == 0)
+            return Task.FromResult<IReadOnlyList<DependencyFindingRow>>(Array.Empty<DependencyFindingRow>());
+
+        ILookup<DependencyKey, Reference> referencedBy = graph.References.ToLookup(reference => reference.ToKey);
+        ILookup<DependencyKey, Reference> holds = graph.References.ToLookup(reference => reference.FromKey);
+        return FindCoreAsync(
+            scanId,
+            graph.Dependencies,
+            key => referencedBy[key].ToList(),
+            key => holds[key].ToList(),
+            rules,
+            sources,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Streaming overload over a disk-backed <see cref="WalkSession"/> so rule evaluation runs in O(1) RAM using
+    /// indexed SQLite reference lookups instead of whole-run in-memory lookups.
+    /// </summary>
+    internal static Task<IReadOnlyList<DependencyFindingRow>> FindAsync(
+        Guid scanId,
+        WalkSession session,
+        DependencyRuleSet rules,
+        IKeptSources sources,
+        CancellationToken cancellationToken) =>
+        FindCoreAsync(
+            scanId,
+            session.StreamDependencies(),
+            session.GetReferencesTo,
+            session.GetReferencesFrom,
+            rules,
+            sources,
+            cancellationToken);
+
+    private static async Task<IReadOnlyList<DependencyFindingRow>> FindCoreAsync(
+        Guid scanId,
+        IEnumerable<Dependency> dependencies,
+        Func<DependencyKey, IReadOnlyList<Reference>> referencesTo,
+        Func<DependencyKey, IReadOnlyList<Reference>> referencesFrom,
         DependencyRuleSet rules,
         IKeptSources sources,
         CancellationToken cancellationToken)
@@ -91,15 +134,13 @@ internal static class DependencyRules
             ordered.Select(rule => rule.RuleId).Distinct(StringComparer.Ordinal).Count() != ordered.Length)
             throw new InvalidOperationException("Every rule needs an id of its own.");
 
-        ILookup<DependencyKey, Reference> referencedBy = graph.References.ToLookup(reference => reference.ToKey);
-        ILookup<DependencyKey, Reference> holds = graph.References.ToLookup(reference => reference.FromKey);
         Dictionary<string, DependencyFindingRow> findings = new(StringComparer.Ordinal);
-        foreach (Dependency dependency in graph.Dependencies)
+        foreach (Dependency dependency in dependencies)
         {
             RuleInput input = new(
                 dependency,
-                referencedBy[dependency.Key].ToList(),
-                holds[dependency.Key].ToList(),
+                referencesTo(dependency.Key),
+                referencesFrom(dependency.Key),
                 sources);
             foreach (IDependencyRule rule in ordered)
             {

@@ -355,7 +355,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                     .And.Contain($"Columns={columns.Length},")
                     .And.Contain("Encoding=65001");
                 source.Should().MatchRegex(@"QuoteStyle\s*=\s*QuoteStyle\.Csv");
-                if (file == DependencyTables.PageDependenciesFile)
+                if (file == DependencyTables.PageDependenciesFile || file == DependencyTables.PagesFile)
                 {
                     csvLines.Should().HaveCount(3);
                     foreach (var aux in csvLines)
@@ -374,7 +374,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                         }
                     }
                 }
-                else if (file == DependencyTables.DependenciesFile || file == DependencyTables.PagesFile)
+                else if (file == DependencyTables.DependenciesFile)
                 {
                     csvLines.Should().HaveCount(2);
                     foreach (var aux in csvLines)
@@ -416,7 +416,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                     : file == DependencyTables.PageDependenciesFile
                         ? columns.Concat(new[] { "AppliesThroughOrder", "TreeOrder", "TreeNode", "TreeParentKey", "TreeParentName", "TreePath" })
                         : file == DependencyTables.PagesFile
-                            ? columns.Concat(new[] { "PageDisplay", "PageReadStatusDisplay", "PageWebUrl" })
+                            ? columns.Concat(new[] { "PageDisplay", "PageReadStatusDisplay", "PageWebUrl", "InboundLinkPages" })
                             : columns;
                 table.GetProperty("columns").EnumerateArray()
                     .Select(column => column.GetProperty("sourceColumn").GetString())
@@ -621,7 +621,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .GroupBy(type => type)
                 .ToDictionary(group => group.Key, group => group.Count())
                 .Should()
-                .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 5, ["slicer"] = 5, ["tableEx"] = 2 });
+                .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 6, ["slicer"] = 5, ["tableEx"] = 2 });
 
             var text1 = VisualsOfType(visuals1, "textbox").Single().GetRawText();
             text1.Should()
@@ -634,6 +634,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .Equal(
                     "classicdependencypages.Selected page type",
                     "classicdependencypages.Selected page read state",
+                    "classicdependencypages.Inbound .aspx links",
                     "classicdependencies.Dependencies",
                     "classicdependencies.Shared dependencies",
                     "classicdependencies.Incomplete reads");

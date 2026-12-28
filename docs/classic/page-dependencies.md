@@ -22,9 +22,9 @@ For each listed page the tool reads, from the page and from what the page names:
 
 Each dependency is listed once, however many listed pages use it. Anything the tool could not read keeps its row, with a read state that says why (see [Read states](#read-states)).
 
-The tool only reads; it writes nothing to SharePoint. Of a list it reads the structure (columns, views and content types), not the items, apart from the item of each listed page; it does not look up people. A link to another page is listed as a link; the tool does not follow it. One run reads at most 100 pages. A file over 4 MiB is listed without its text, and a page that reaches more than 2,000 dependencies, 5,000 references, or 512 KiB of reference text is listed as `TooLarge`.
+The tool only reads; it writes nothing to SharePoint. Of a list it reads the structure (columns, views and content types), not the items, apart from the item of each listed page; it does not look up people. A link to another page is listed as a link; the tool does not follow it. A file over 4 MiB is listed without its text, and a page that reaches more than 2,000 dependencies, 5,000 references, or 512 KiB of reference text is listed as `TooLarge`.
 
-As a guide, a run on a test site took about 2.3 seconds and about 250 KiB of assessment database for each listed page, so 100 pages take about 4 minutes.
+As a guide, a run on a test site took about 2.3 seconds and about 250 KiB of assessment database for each listed page (shared webs, master pages, and list schemas are read and stored once per run).
 
 ## Requirements
 
@@ -43,7 +43,7 @@ https://contoso.sharepoint.com/sites/marketing/news/SitePages/Archive.aspx
 
 - Blank lines and lines starting with `#` are left out.
 - A page listed twice, also in another case, counts once.
-- The list holds at most 100 pages. A longer list, an empty list or a line that is not an absolute page URL ends the assessment with an error that names the problem, such as the numbers of the lines that are not page URLs.
+- An empty list or a line that is not an absolute page URL ends the assessment with an error that names the problem, such as the numbers of the lines that are not page URLs. Large lists are chunked inside the snapshot and processed in site-collection waves with bounded memory and open web connections.
 - The pages can be in several site collections and webs. The tool finds the web of each page from its URL.
 
 The list is read once, when the assessment starts, and kept with the assessment.
