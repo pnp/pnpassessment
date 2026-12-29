@@ -523,17 +523,29 @@ namespace PnP.Scanning.Core.Tests.Storage
                 }
             }
 
-            // Ensure no measure in any table carries dataCategory (e.g. WebUrl on measures fails PBIT load)
+            // Only Matrix URL carries dataCategory = WebUrl (renders clickable urlIcon in Tab 1 Matrix); no other measure sets dataCategory
+            var sawMatrixUrl = false;
             foreach (var modelTable in document.RootElement.GetProperty("model").GetProperty("tables").EnumerateArray())
             {
                 if (!modelTable.TryGetProperty("measures", out var tableMeasures))
                     continue;
+                var tblName = modelTable.GetProperty("name").GetString();
                 foreach (var measure in tableMeasures.EnumerateArray())
                 {
-                    measure.TryGetProperty("dataCategory", out _).Should().BeFalse(
-                        $"measure {modelTable.GetProperty("name").GetString()}.{measure.GetProperty("name").GetString()} must not set dataCategory");
+                    var mName = measure.GetProperty("name").GetString();
+                    if (tblName == "classicpagedependencies" && mName == "Matrix URL")
+                    {
+                        measure.GetProperty("dataCategory").GetString().Should().Be("WebUrl");
+                        sawMatrixUrl = true;
+                    }
+                    else
+                    {
+                        measure.TryGetProperty("dataCategory", out _).Should().BeFalse(
+                            $"measure {tblName}.{mName} must not set dataCategory");
+                    }
                 }
             }
+            sawMatrixUrl.Should().BeTrue();
         }
 
         /// <summary>The number columns of the Page dependencies tables are whole numbers, and an empty value is a blank.</summary>
@@ -795,7 +807,17 @@ namespace PnP.Scanning.Core.Tests.Storage
                     "classicpagedependencies.Matrix role",
                     "classicpagedependencies.Matrix read status",
                     "classicpagedependencies.Matrix pages using",
+                    "classicpagedependencies.Matrix URL",
                     "classicpagedependencies.Matrix dependency ID");
+            Literal(treeMatrix.GetProperty("objects").GetProperty("values")[0].GetProperty("properties").GetProperty("urlIcon"))
+                .Should()
+                .Be("true");
+            treeMatrix.GetProperty("columnProperties")
+                .GetProperty("classicpagedependencies.Matrix URL")
+                .GetProperty("displayName")
+                .GetString()
+                .Should()
+                .Be("URL");
             var rowHeaders = treeMatrix.GetProperty("objects").GetProperty("rowHeaders")[0].GetProperty("properties");
             Literal(rowHeaders.GetProperty("stepped")).Should().Be("true");
             Literal(rowHeaders.GetProperty("expandCollapseIcons")).Should().Be("true");
@@ -807,11 +829,11 @@ namespace PnP.Scanning.Core.Tests.Storage
             Literal(treeTooltip.GetProperty("type")).Should().Be("'Canvas'");
             Literal(treeTooltip.GetProperty("section")).Should().Be("'ReportSectionCompositionTooltip'");
 
-            // Verify SQLBI ragged-hierarchy guard (BrowseDepth <= MaxNodeDepth) on all 5 Matrix measures and valid XML in docProps/custom.xml
+            // Verify SQLBI ragged-hierarchy guard (BrowseDepth <= MaxNodeDepth) on all 6 Matrix measures and valid XML in docProps/custom.xml
             using (var modelDoc = ReadEmbeddedPageDependenciesTemplate())
             {
                 var pdTable = GetClassicTable(modelDoc, "classicpagedependencies");
-                foreach (var measureName in new[] { "Matrix order", "Matrix role", "Matrix read status", "Matrix pages using", "Matrix dependency ID" })
+                foreach (var measureName in new[] { "Matrix order", "Matrix role", "Matrix read status", "Matrix pages using", "Matrix URL", "Matrix dependency ID" })
                 {
                     var expr = pdTable.GetProperty("measures").EnumerateArray()
                         .Single(m => m.GetProperty("name").GetString() == measureName)
@@ -825,6 +847,16 @@ namespace PnP.Scanning.Core.Tests.Storage
                         expr.Should()
                             .Contain("12, MIN ( classicpagedependencies[L12Role] )")
                             .And.Contain("13, MIN ( classicpagedependencies[L13Role] )");
+                    }
+                    else if (measureName == "Matrix URL")
+                    {
+                        expr.Should()
+                            .Contain("classicdependencies[Url]")
+                            .And.Contain("classicdependencies[DependencyKey] = exactKey")
+                            .And.Contain("\"https://\"")
+                            .And.Contain("\"http://\"")
+                            .And.Contain("LEN ( cleanUrl ) > 8")
+                            .And.Contain("LEN ( cleanUrl ) > 7");
                     }
                 }
 
@@ -1064,6 +1096,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                 "Matrix role",
                 "Matrix read status",
                 "Matrix pages using",
+                "Matrix URL",
                 "Matrix dependency ID",
                 "Used by",
                 "Page applies through",
