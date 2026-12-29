@@ -414,8 +414,8 @@ namespace PnP.Scanning.Core.Tests.Storage
                         "SnapshotScopeOrder",
                     })
                     : file == DependencyTables.PageDependenciesFile
-                        ? columns.Concat(new[] { "AppliesThroughOrder", "TreeOrder", "TreeNode", "TreeParentKey", "TreeParentName", "TreePath", "NodeDepth", "NodeRole" })
-                            .Concat(Enumerable.Range(1, 11).SelectMany(i => new[] { $"L{i}", $"L{i}Sort", $"L{i}Role" }))
+                        ? columns.Concat(new[] { "AppliesThroughOrder", "TreeOrder", "TreeOrderSearch", "TreeNode", "TreeParentKey", "TreeParentName", "TreePath", "NodeDepth", "NodeRole" })
+                            .Concat(Enumerable.Range(1, 13).SelectMany(i => new[] { $"L{i}", $"L{i}Sort", $"L{i}Role" }))
                         : file == DependencyTables.PagesFile
                             ? columns.Concat(new[] { "PageDisplay", "PageReadStatusDisplay", "PageWebUrl", "InboundLinkPages" })
                             : columns;
@@ -426,6 +426,9 @@ namespace PnP.Scanning.Core.Tests.Storage
                 if (file == DependencyTables.DependenciesFile)
                 {
                     var depCols = table.GetProperty("columns").EnumerateArray().ToArray();
+                    table.GetProperty("measures").EnumerateArray()
+                        .Single(measure => measure.GetProperty("name").GetString() == "Selected dependency key")
+                        .GetProperty("isHidden").GetBoolean().Should().BeTrue();
                     depCols.Single(column => column.GetProperty("name").GetString() == "Url")
                         .GetProperty("isHidden").GetBoolean().Should().BeTrue();
                     depCols.Single(column => column.GetProperty("name").GetString() == "TreeItem")
@@ -462,11 +465,13 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .GetProperty("sortByColumn").GetString().Should().Be("AppliesThroughOrder");
                     pdCols.Single(column => column.GetProperty("name").GetString() == "AppliesThroughOrder")
                         .GetProperty("isHidden").GetBoolean().Should().BeTrue();
+                    pdCols.Single(column => column.GetProperty("name").GetString() == "TreeOrderSearch")
+                        .GetProperty("sortByColumn").GetString().Should().Be("TreeOrder");
                     pdCols.Single(column => column.GetProperty("name").GetString() == "NodeDepth")
                         .GetProperty("isHidden").GetBoolean().Should().BeTrue();
                     pdCols.Single(column => column.GetProperty("name").GetString() == "NodeRole")
                         .GetProperty("isHidden").GetBoolean().Should().BeTrue();
-                    for (int lvl = 1; lvl <= 11; lvl++)
+                    for (int lvl = 1; lvl <= 13; lvl++)
                     {
                         pdCols.Single(column => column.GetProperty("name").GetString() == $"L{lvl}")
                             .GetProperty("sortByColumn").GetString().Should().Be($"L{lvl}Sort");
@@ -487,6 +492,17 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .Contain("Ghosted")
                         .And.Contain("Unghosted")
                         .And.Contain("Uploaded")
+                        .And.Contain("searchLeaf")
+                        .And.Contain("Text.Trim(pName) & \" (\" & finalLeaf & \")\"")
+                        .And.Contain("Root SPWeb")
+                        .And.Contain("Master Page Gallery")
+                        .And.Contain("Data SPList")
+                        .And.Contain("Hosting SPList")
+                        .And.Contain("ASPX Page")
+                        .And.Contain("SPFile")
+                        .And.Contain("SPListItem")
+                        .And.Contain("Rich Content")
+                        .And.Contain("ASP.NET Runtime")
                         .And.Contain("Master Page Reference")
                         .And.Contain("Page Layout Reference")
                         .And.Contain("addLevelSort")
@@ -495,7 +511,15 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .And.Contain("sibKeyOf")
                         .And.Contain("r[Depth] ?? 1")
                         .And.Contain("Text.Upper(Text.Trim([L]))")
-                        .And.Contain("Text.Upper");
+                        .And.Contain("Text.Upper")
+                        .And.NotContain("middot")
+                        .And.NotContain("\u00b7")
+                        .And.NotContain("Character.FromNumber(183)")
+                        .And.NotContain("Target SPList")
+                        .And.NotContain("Holding Library Schema")
+                        .And.NotContain("ASP.NET Page Handler")
+                        .And.NotContain("ASPX Body File")
+                        .And.NotContain("External File References");
                 }
             }
 
@@ -601,10 +625,11 @@ namespace PnP.Scanning.Core.Tests.Storage
         [InlineData("classicdependencies", "Dependencies", "COUNTROWS ( classicdependencies ) + 0", "0")]
         [InlineData("classicdependencies", "Shared dependencies", "COUNTROWS ( FILTER ( classicdependencies, [Used by] >= 2 ) ) + 0", "0")]
         [InlineData("classicdependencies", "Incomplete reads", "COUNTROWS ( FILTER ( classicdependencies, classicdependencies[ReadState] IN { \"Missing\", \"Denied\", \"Failed\", \"TooLarge\" } ) ) + 0", "0")]
-        [InlineData("classicdependencies", "One dependency selected", "CALCULATE ( HASONEVALUE ( classicdependencies[DependencyKey] ), REMOVEFILTERS ( classicdependencypages ), REMOVEFILTERS ( classicpagedependencies[PageKey], classicpagedependencies[AppliesThrough], classicpagedependencies[AppliesThroughOrder], classicpagedependencies[Depth], classicpagedependencies[ParentKey], classicpagedependencies[TreeOrder], classicpagedependencies[TreeNode], classicpagedependencies[TreeParentKey], classicpagedependencies[TreeParentName], classicpagedependencies[TreePath], classicpagedependencies[NodeDepth], classicpagedependencies[NodeRole], classicpagedependencies[L1], classicpagedependencies[L1Sort], classicpagedependencies[L1Role], classicpagedependencies[L2], classicpagedependencies[L2Sort], classicpagedependencies[L2Role], classicpagedependencies[L3], classicpagedependencies[L3Sort], classicpagedependencies[L3Role], classicpagedependencies[L4], classicpagedependencies[L4Sort], classicpagedependencies[L4Role], classicpagedependencies[L5], classicpagedependencies[L5Sort], classicpagedependencies[L5Role], classicpagedependencies[L6], classicpagedependencies[L6Sort], classicpagedependencies[L6Role], classicpagedependencies[L7], classicpagedependencies[L7Sort], classicpagedependencies[L7Role], classicpagedependencies[L8], classicpagedependencies[L8Sort], classicpagedependencies[L8Role], classicpagedependencies[L9], classicpagedependencies[L9Sort], classicpagedependencies[L9Role], classicpagedependencies[L10], classicpagedependencies[L10Sort], classicpagedependencies[L10Role], classicpagedependencies[L11], classicpagedependencies[L11Sort], classicpagedependencies[L11Role] ), REMOVEFILTERS ( classicdependencyreferences[ReferenceKey], classicdependencyreferences[FromKey], classicdependencyreferences[FromName], classicdependencyreferences[FoundIn], classicdependencyreferences[Attribute], classicdependencyreferences[ReferenceAsWritten], classicdependencyreferences[Line] ) )", null)]
-        [InlineData("classicpagedependencies", "Used by", "IF ( COUNTROWS ( classicdependencies ) > 0, CALCULATE ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ), REMOVEFILTERS ( classicdependencypages ), REMOVEFILTERS ( classicpagedependencies[AppliesThrough], classicpagedependencies[AppliesThroughOrder], classicpagedependencies[Depth], classicpagedependencies[ParentKey], classicpagedependencies[TreeOrder], classicpagedependencies[TreeNode], classicpagedependencies[TreeParentKey], classicpagedependencies[TreeParentName], classicpagedependencies[TreePath], classicpagedependencies[NodeDepth], classicpagedependencies[NodeRole], classicpagedependencies[L1], classicpagedependencies[L1Sort], classicpagedependencies[L1Role], classicpagedependencies[L2], classicpagedependencies[L2Sort], classicpagedependencies[L2Role], classicpagedependencies[L3], classicpagedependencies[L3Sort], classicpagedependencies[L3Role], classicpagedependencies[L4], classicpagedependencies[L4Sort], classicpagedependencies[L4Role], classicpagedependencies[L5], classicpagedependencies[L5Sort], classicpagedependencies[L5Role], classicpagedependencies[L6], classicpagedependencies[L6Sort], classicpagedependencies[L6Role], classicpagedependencies[L7], classicpagedependencies[L7Sort], classicpagedependencies[L7Role], classicpagedependencies[L8], classicpagedependencies[L8Sort], classicpagedependencies[L8Role], classicpagedependencies[L9], classicpagedependencies[L9Sort], classicpagedependencies[L9Role], classicpagedependencies[L10], classicpagedependencies[L10Sort], classicpagedependencies[L10Role], classicpagedependencies[L11], classicpagedependencies[L11Sort], classicpagedependencies[L11Role] ) ) + 0 )", "0")]
+        [InlineData("classicdependencies", "Selected dependency key", "CALCULATE ( SELECTEDVALUE ( classicdependencies[DependencyKey] ), REMOVEFILTERS ( classicdependencypages ), REMOVEFILTERS ( classicpagedependencies[PageKey], classicpagedependencies[AppliesThrough], classicpagedependencies[AppliesThroughOrder], classicpagedependencies[Depth] ), REMOVEFILTERS ( classicdependencyreferences[ReferenceKey], classicdependencyreferences[FromKey], classicdependencyreferences[FromName], classicdependencyreferences[FoundIn], classicdependencyreferences[Attribute], classicdependencyreferences[ReferenceAsWritten], classicdependencyreferences[Line] ) )", null)]
+        [InlineData("classicdependencies", "One dependency selected", "NOT ISBLANK ( [Selected dependency key] )", null)]
+        [InlineData("classicpagedependencies", "Used by", "IF ( COUNTROWS ( classicdependencies ) > 0, VAR depKeys = VALUES ( classicdependencies[DependencyKey] ) RETURN CALCULATE ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ), REMOVEFILTERS ( classicpagedependencies ), classicpagedependencies[DependencyKey] IN depKeys ) + 0 )", "0")]
         [InlineData("classicpagedependencies", "Composition node", "IF ( COUNTROWS ( classicpagedependencies ) > 0, VAR baseNode = SELECTEDVALUE ( classicpagedependencies[TreeNode] ) VAR pKey = SELECTEDVALUE ( classicpagedependencies[TreeParentKey] ) VAR pName = SELECTEDVALUE ( classicpagedependencies[TreeParentName] ) VAR visibleKeys = CALCULATETABLE ( VALUES ( classicpagedependencies[DependencyKey] ), ALLSELECTED () ) VAR parentVisible = ISBLANK ( pKey ) || pKey IN visibleKeys RETURN IF ( parentVisible || ISBLANK ( pName ), baseNode, baseNode & \" (via \" & pName & \")\" ) )", null)]
-        [InlineData("classicpagedependencies", "Pages using selected", "IF ( [One dependency selected], FORMAT ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ) + 0, \"#,0\" ), \"–\" )", null)]
+        [InlineData("classicpagedependencies", "Pages using selected", "VAR selectedDep = [Selected dependency key] RETURN IF ( NOT ISBLANK ( selectedDep ), FORMAT ( CALCULATE ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ), REMOVEFILTERS ( classicpagedependencies ), classicpagedependencies[DependencyKey] = selectedDep ) + 0, \"#,0\" ), \"–\" )", null)]
         [InlineData("classicpagedependencies", "Page items", "IF ( COUNTROWS ( classicpagedependencies ) > 0, DISTINCTCOUNT ( classicpagedependencies[DependencyKey] ) )", "0")]
         [InlineData("classicpagedependencies", "Item type", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[TypeDisplay] ) ) )", null)]
         [InlineData("classicpagedependencies", "Item location", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[DependencyLocation] ) ) )", null)]
@@ -612,10 +637,11 @@ namespace PnP.Scanning.Core.Tests.Storage
         [InlineData("classicpagedependencies", "Item read state", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[ReadStatusDisplay] ) ) )", null)]
         [InlineData("classicpagedependencies", "Item used by", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), [Used by] ) )", "0")]
         [InlineData("classicpagedependencies", "Item ID", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[DependencyKey] ) ) )", null)]
-        [InlineData("classicpagedependencies", "Page depth", "IF ( COUNTROWS ( classicpagedependencies ) > 0, IF ( [One dependency selected], MIN ( classicpagedependencies[Depth] ) ) )", "0")]
+        [InlineData("classicpagedependencies", "Page applies through", "IF ( COUNTROWS ( classicdependencypages ) > 0, VAR selectedDep = [Selected dependency key] RETURN IF ( NOT ISBLANK ( selectedDep ), VAR rowPageKeys = VALUES ( classicdependencypages[PageKey] ) RETURN CALCULATE ( IF ( NOT ISEMPTY ( classicpagedependencies ), COALESCE ( CONCATENATEX ( FILTER ( VALUES ( classicpagedependencies[AppliesThrough] ), NOT ISBLANK ( classicpagedependencies[AppliesThrough] ) && classicpagedependencies[AppliesThrough] <> \"\" ), classicpagedependencies[AppliesThrough], \", \", classicpagedependencies[AppliesThrough], ASC ), \"–\" ) ), REMOVEFILTERS ( classicpagedependencies ), classicpagedependencies[PageKey] IN rowPageKeys, classicpagedependencies[DependencyKey] = selectedDep ) ) )", null)]
+        [InlineData("classicpagedependencies", "Page depth", "IF ( COUNTROWS ( classicdependencypages ) > 0, VAR selectedDep = [Selected dependency key] RETURN IF ( NOT ISBLANK ( selectedDep ), VAR rowPageKeys = VALUES ( classicdependencypages[PageKey] ) RETURN CALCULATE ( MIN ( classicpagedependencies[Depth] ), REMOVEFILTERS ( classicpagedependencies ), classicpagedependencies[PageKey] IN rowPageKeys, classicpagedependencies[DependencyKey] = selectedDep ) ) )", "0")]
         [InlineData("classicdependencyreferences", "References", "IF ( COUNTROWS ( classicdependencyreferences ) > 0, COUNTROWS ( classicdependencyreferences ) )", "0")]
         [InlineData("classicdependencyreferences", "Selected references", "IF ( COUNTROWS ( classicdependencyreferences ) > 0, IF ( [One dependency selected], COUNTROWS ( classicdependencyreferences ) ) )", "0")]
-        [InlineData("classicdependencyreferences", "References to selected", "IF ( [One dependency selected], FORMAT ( COUNTROWS ( classicdependencyreferences ) + 0, \"#,0\" ), \"–\" )", null)]
+        [InlineData("classicdependencyreferences", "References to selected", "VAR selectedDep = [Selected dependency key] RETURN IF ( NOT ISBLANK ( selectedDep ), FORMAT ( CALCULATE ( COUNTROWS ( classicdependencyreferences ), REMOVEFILTERS ( classicpagedependencies ), classicdependencyreferences[ToKey] = selectedDep ) + 0, \"#,0\" ), \"–\" )", null)]
         public void ClassicTemplate_PageDependencies_Measures(string tableName, string measureName, string expression, string expectedFormat)
         {
             using var document = ReadEmbeddedPageDependenciesTemplate();
@@ -761,7 +787,7 @@ namespace PnP.Scanning.Core.Tests.Storage
             Title(treeMatrix).Should().Be("'Page composition'");
             Projections(treeMatrix, "Rows")
                 .Should()
-                .Equal(Enumerable.Range(1, 11).Select(i => $"classicpagedependencies.L{i}"));
+                .Equal(Enumerable.Range(1, 13).Select(i => $"classicpagedependencies.L{i}"));
             Projections(treeMatrix, "Values")
                 .Should()
                 .Equal(
@@ -793,7 +819,13 @@ namespace PnP.Scanning.Core.Tests.Storage
                     expr.Should()
                         .Contain("BrowseDepth <= MaxNodeDepth")
                         .And.Contain("ISINSCOPE ( classicpagedependencies[L1] )")
-                        .And.Contain("ISINSCOPE ( classicpagedependencies[L11] )");
+                        .And.Contain("ISINSCOPE ( classicpagedependencies[L13] )");
+                    if (measureName == "Matrix role")
+                    {
+                        expr.Should()
+                            .Contain("12, MIN ( classicpagedependencies[L12Role] )")
+                            .And.Contain("13, MIN ( classicpagedependencies[L13Role] )");
+                    }
                 }
 
                 foreach (var measureName in new[] { "Tooltip heading", "Tooltip badge", "Tooltip description", "Tooltip scope and group", "Tooltip footer" })
@@ -803,8 +835,30 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .GetProperty("expression").GetString();
                     expr.Should()
                         .Contain("BrowseDepth <= MaxNodeDepth")
+                        .And.Contain("ISINSCOPE ( classicpagedependencies[L13] )")
                         .And.Contain("BrowseDepth = 0 && ( ISFILTERED ( classicdependencies[DependencyKey] )");
+                    if (measureName is "Tooltip heading" or "Tooltip description")
+                    {
+                        expr.Should()
+                            .Contain("12, SELECTEDVALUE ( classicpagedependencies[L12] )")
+                            .And.Contain("13, SELECTEDVALUE ( classicpagedependencies[L13] )");
+                    }
                 }
+
+                var ttDesc = pdTable.GetProperty("measures").EnumerateArray()
+                    .Single(m => m.GetProperty("name").GetString() == "Tooltip description")
+                    .GetProperty("expression").GetString();
+                ttDesc.Should()
+                    .Contain("\"Root SPWeb\"")
+                    .And.Contain("\"Master Page Gallery\"")
+                    .And.Contain("\"Data SPList\"")
+                    .And.Contain("\"Hosting SPList\"")
+                    .And.Contain("\"ASPX Page\"")
+                    .And.Contain("\"SPFile\"")
+                    .And.Contain("\"SPListItem\"")
+                    .And.Contain("\"Rich Content\"")
+                    .And.Contain("\"ASP.NET Runtime\"")
+                    .And.NotContain("\u00b7");
             }
 
             using (var stream = typeof(ReportManager).Assembly.GetManifestResourceStream("PnP.Scanning.Core.Scanners.Classic.PageDependenciesReport.pbit"))
@@ -836,20 +890,44 @@ namespace PnP.Scanning.Core.Tests.Storage
             dtPod.GetProperty("type").GetInt32().Should().Be(1);
             JsonDocument.Parse(dtPod.GetProperty("config").GetString()).RootElement
                 .GetProperty("acceptsFilterContext").GetInt32().Should().Be(1);
-            var dtParam = JsonDocument.Parse(dtPod.GetProperty("parameters").GetString()).RootElement.EnumerateArray().Single();
-            dtParam.GetProperty("boundFilter").GetString().Should().Be("FilterDrillthroughDependencyKey");
-            dtParam.GetProperty("fieldExpr").GetProperty("Column").GetProperty("Property").GetString().Should().Be("DependencyKey");
+            var dtParams = JsonDocument.Parse(dtPod.GetProperty("parameters").GetString()).RootElement.EnumerateArray().ToArray();
+            var expectedDtFilters = new[] { "FilterDrillthroughDependencyKey" }
+                .Concat(Enumerable.Range(1, 13).Select(lvl => $"FilterDrillthroughL{lvl}"))
+                .ToArray();
+            var expectedDtProps = new[] { "DependencyKey" }
+                .Concat(Enumerable.Range(1, 13).Select(lvl => $"L{lvl}"))
+                .ToArray();
+            dtParams.Select(p => p.GetProperty("boundFilter").GetString()).Should().Equal(expectedDtFilters);
+            dtParams.Select(p => p.GetProperty("fieldExpr").GetProperty("Column").GetProperty("Property").GetString())
+                .Should()
+                .Equal(expectedDtProps);
 
             var tab2Cfg = JsonDocument.Parse(tab2.GetProperty("config").GetString()).RootElement;
             tab2Cfg.GetProperty("type").GetInt32().Should().Be(2);
-            tab2Cfg.GetProperty("relationships").EnumerateArray().Should().ContainSingle(rel =>
+            var tab2Rels = tab2Cfg.GetProperty("relationships").EnumerateArray().ToArray();
+            tab2Rels.Should().ContainSingle(rel =>
                 rel.GetProperty("source").GetString() == "bd48470f16ef5dfd8888" &&
                 rel.GetProperty("target").GetString() == "aeaf8b7de66851428639" &&
                 rel.GetProperty("type").GetInt32() == 3);
+            foreach (var target in new[]
+                     {
+                         "2903983492f95fe5a32f",
+                         "aeaf8b7de66851428639",
+                         "f2c5c44914665614bdc2",
+                         "bd48470f16ef5dfd8888",
+                         "2903d7fc3ba05f26be42",
+                     })
+            {
+                tab2Rels.Should().ContainSingle(rel =>
+                    rel.GetProperty("source").GetString() == "c2535d2bfeb557a6a1cd" &&
+                    rel.GetProperty("target").GetString() == target &&
+                    rel.GetProperty("type").GetInt32() == 3);
+            }
             var tab2Filters = JsonDocument.Parse(tab2.GetProperty("filters").GetString()).RootElement.EnumerateArray().ToArray();
-            tab2Filters.Should().ContainSingle(flt =>
-                flt.GetProperty("name").GetString() == "FilterDrillthroughDependencyKey" &&
-                flt.GetProperty("howCreated").GetInt32() == 5);
+            tab2Filters.Where(flt => flt.GetProperty("howCreated").GetInt32() == 5)
+                .Select(flt => flt.GetProperty("name").GetString())
+                .Should()
+                .Equal(expectedDtFilters);
 
             var visuals2 = ReadEmbeddedPageDependenciesTabVisuals(DependencyDetailsTab, out _);
             visuals2.Select(visual => visual.GetProperty("visualType").GetString())
@@ -870,10 +948,13 @@ namespace PnP.Scanning.Core.Tests.Storage
             slicers2.Select(slicer => string.Join("|", Projections(slicer, "Values")))
                 .Should()
                 .Equal(
-                    "classicdependencies.TreeItem",
+                    "classicpagedependencies.TreeOrderSearch",
                     "classicdependencies.DependencyKey",
                     "classicdependencygroups.DependencyGroup",
                     "classicdependencies.DependencyLocation");
+            Literal(slicers2[0].GetProperty("objects").GetProperty("header")[0].GetProperty("properties").GetProperty("text"))
+                .Should()
+                .Be("'# (search)'");
             Literal(slicers2[0].GetProperty("objects").GetProperty("general")[0].GetProperty("properties").GetProperty("selfFilterEnabled"))
                 .Should()
                 .Be("true");
@@ -912,7 +993,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .Equal(
                     "classicdependencypages.PageDisplay",
                     "classicdependencypages.PageType",
-                    "classicpagedependencies.AppliesThrough",
+                    "classicpagedependencies.Page applies through",
                     "classicpagedependencies.Page depth");
             Literal(tables2[1].GetProperty("objects").GetProperty("values")[0].GetProperty("properties").GetProperty("wordWrap"))
                 .Should()
@@ -985,6 +1066,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                 "Matrix pages using",
                 "Matrix dependency ID",
                 "Used by",
+                "Page applies through",
                 "Page depth",
                 "Selected references");
         }
