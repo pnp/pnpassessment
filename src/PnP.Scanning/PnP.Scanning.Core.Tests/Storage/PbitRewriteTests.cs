@@ -414,7 +414,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                         "SnapshotScopeOrder",
                     })
                     : file == DependencyTables.PageDependenciesFile
-                        ? columns.Concat(new[] { "AppliesThroughOrder", "TreeOrder", "TreeOrderSearch", "TreeNode", "TreeParentKey", "TreeParentName", "TreePath", "NodeDepth", "NodeRole" })
+                        ? columns.Concat(new[] { "AppliesThroughOrder", "TreeOrder", "TreeNode", "TreeParentKey", "TreeParentName", "TreePath", "NodeDepth", "NodeRole" })
                             .Concat(Enumerable.Range(1, 13).SelectMany(i => new[] { $"L{i}", $"L{i}Sort", $"L{i}Role" }))
                         : file == DependencyTables.PagesFile
                             ? columns.Concat(new[] { "PageDisplay", "PageReadStatusDisplay", "PageWebUrl", "InboundLinkPages" })
@@ -465,8 +465,6 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .GetProperty("sortByColumn").GetString().Should().Be("AppliesThroughOrder");
                     pdCols.Single(column => column.GetProperty("name").GetString() == "AppliesThroughOrder")
                         .GetProperty("isHidden").GetBoolean().Should().BeTrue();
-                    pdCols.Single(column => column.GetProperty("name").GetString() == "TreeOrderSearch")
-                        .GetProperty("sortByColumn").GetString().Should().Be("TreeOrder");
                     pdCols.Single(column => column.GetProperty("name").GetString() == "NodeDepth")
                         .GetProperty("isHidden").GetBoolean().Should().BeTrue();
                     pdCols.Single(column => column.GetProperty("name").GetString() == "NodeRole")
@@ -492,8 +490,6 @@ namespace PnP.Scanning.Core.Tests.Storage
                         .Contain("Ghosted")
                         .And.Contain("Unghosted")
                         .And.Contain("Uploaded")
-                        .And.Contain("searchLeaf")
-                        .And.Contain("Text.Trim(pName) & \" (\" & finalLeaf & \")\"")
                         .And.Contain("Root SPWeb")
                         .And.Contain("Master Page Gallery")
                         .And.Contain("Data SPList")
@@ -718,8 +714,10 @@ namespace PnP.Scanning.Core.Tests.Storage
             var text1 = VisualsOfType(visuals1, "textbox").Single().GetRawText();
             text1.Should()
                 .Contain(PageDependenciesTab)
-                .And.Contain("SharePoint composition tree for one listed page")
-                .And.Contain("Hides Container background & 1P platform by default");
+                .And.Contain("See what a classic SharePoint page is built from and what it depends on.")
+                .And.Contain("Hides built-in platform and background items by default; use slicers to show all.")
+                .And.NotContain("1P")
+                .And.NotContain("SPOM");
 
             VisualsOfType(visuals1, "card").SelectMany(card => Projections(card, "Values"))
                 .Should()
@@ -797,13 +795,17 @@ namespace PnP.Scanning.Core.Tests.Storage
 
             var treeMatrix = VisualsOfType(visuals1, "pivotTable").Single();
             Title(treeMatrix).Should().Be("'Page composition'");
+            Literal(treeMatrix.GetProperty("vcObjects").GetProperty("subTitle")[0].GetProperty("properties").GetProperty("text"))
+                .Should()
+                .Contain("Click +/- to expand components")
+                .And.NotContain("SPOM")
+                .And.NotContain("true-containment");
             Projections(treeMatrix, "Rows")
                 .Should()
                 .Equal(Enumerable.Range(1, 13).Select(i => $"classicpagedependencies.L{i}"));
             Projections(treeMatrix, "Values")
                 .Should()
                 .Equal(
-                    "classicpagedependencies.Matrix order",
                     "classicpagedependencies.Matrix role",
                     "classicpagedependencies.Matrix read status",
                     "classicpagedependencies.Matrix pages using",
@@ -829,15 +831,18 @@ namespace PnP.Scanning.Core.Tests.Storage
             Literal(treeTooltip.GetProperty("type")).Should().Be("'Canvas'");
             Literal(treeTooltip.GetProperty("section")).Should().Be("'ReportSectionCompositionTooltip'");
 
-            // Verify SQLBI ragged-hierarchy guard (BrowseDepth <= MaxNodeDepth) on all 6 Matrix measures and valid XML in docProps/custom.xml
+            // Verify SQLBI ragged-hierarchy guard (BrowseDepth <= MaxNodeDepth) on all 5 Matrix measures and valid XML in docProps/custom.xml
             using (var modelDoc = ReadEmbeddedPageDependenciesTemplate())
             {
-                var pdTable = GetClassicTable(modelDoc, "classicpagedependencies");
-                foreach (var measureName in new[] { "Matrix order", "Matrix role", "Matrix read status", "Matrix pages using", "Matrix URL", "Matrix dependency ID" })
+                var pdMeasures = GetClassicTable(modelDoc, "classicpagedependencies")
+                    .GetProperty("measures")
+                    .EnumerateArray()
+                    .ToDictionary(m => m.GetProperty("name").GetString(), m => m.GetProperty("expression").GetString());
+                pdMeasures.Should().NotContainKey("Matrix order");
+
+                foreach (var measureName in new[] { "Matrix role", "Matrix read status", "Matrix pages using", "Matrix URL", "Matrix dependency ID" })
                 {
-                    var expr = pdTable.GetProperty("measures").EnumerateArray()
-                        .Single(m => m.GetProperty("name").GetString() == measureName)
-                        .GetProperty("expression").GetString();
+                    var expr = pdMeasures[measureName];
                     expr.Should()
                         .Contain("BrowseDepth <= MaxNodeDepth")
                         .And.Contain("ISINSCOPE ( classicpagedependencies[L1] )")
@@ -862,9 +867,7 @@ namespace PnP.Scanning.Core.Tests.Storage
 
                 foreach (var measureName in new[] { "Tooltip heading", "Tooltip badge", "Tooltip description", "Tooltip scope and group", "Tooltip footer" })
                 {
-                    var expr = pdTable.GetProperty("measures").EnumerateArray()
-                        .Single(m => m.GetProperty("name").GetString() == measureName)
-                        .GetProperty("expression").GetString();
+                    var expr = pdMeasures[measureName];
                     expr.Should()
                         .Contain("BrowseDepth <= MaxNodeDepth")
                         .And.Contain("ISINSCOPE ( classicpagedependencies[L13] )")
@@ -877,10 +880,9 @@ namespace PnP.Scanning.Core.Tests.Storage
                     }
                 }
 
-                var ttDesc = pdTable.GetProperty("measures").EnumerateArray()
-                    .Single(m => m.GetProperty("name").GetString() == "Tooltip description")
-                    .GetProperty("expression").GetString();
-                ttDesc.Should()
+                pdMeasures["Tooltip badge"].Should()
+                    .Contain("Hover any tree level or dependency for its definition");
+                pdMeasures["Tooltip description"].Should()
                     .Contain("\"Root SPWeb\"")
                     .And.Contain("\"Master Page Gallery\"")
                     .And.Contain("\"Data SPList\"")
@@ -890,6 +892,7 @@ namespace PnP.Scanning.Core.Tests.Storage
                     .And.Contain("\"SPListItem\"")
                     .And.Contain("\"Rich Content\"")
                     .And.Contain("\"ASP.NET Runtime\"")
+                    .And.Contain("Hover any group or dependency row for its SharePoint definition.")
                     .And.NotContain("\u00b7");
             }
 
@@ -968,6 +971,12 @@ namespace PnP.Scanning.Core.Tests.Storage
                 .Should()
                 .BeEquivalentTo(new Dictionary<string, int> { ["textbox"] = 1, ["card"] = 4, ["slicer"] = 4, ["tableEx"] = 3 });
 
+            var text2 = VisualsOfType(visuals2, "textbox").Single().GetRawText();
+            text2.Should()
+                .Contain(DependencyDetailsTab)
+                .And.Contain("Browse below, search by name or Dependency ID, or drill through from Page dependencies.")
+                .And.NotContain("search by #");
+
             VisualsOfType(visuals2, "card").SelectMany(card => Projections(card, "Values"))
                 .Should()
                 .Equal(
@@ -980,13 +989,13 @@ namespace PnP.Scanning.Core.Tests.Storage
             slicers2.Select(slicer => string.Join("|", Projections(slicer, "Values")))
                 .Should()
                 .Equal(
-                    "classicpagedependencies.TreeOrderSearch",
+                    "classicdependencies.TreeItem",
                     "classicdependencies.DependencyKey",
                     "classicdependencygroups.DependencyGroup",
                     "classicdependencies.DependencyLocation");
             Literal(slicers2[0].GetProperty("objects").GetProperty("header")[0].GetProperty("properties").GetProperty("text"))
                 .Should()
-                .Be("'# (search)'");
+                .Be("'Name (search)'");
             Literal(slicers2[0].GetProperty("objects").GetProperty("general")[0].GetProperty("properties").GetProperty("selfFilterEnabled"))
                 .Should()
                 .Be("true");
@@ -1092,7 +1101,6 @@ namespace PnP.Scanning.Core.Tests.Storage
             }
 
             measures.Should().Equal(
-                "Matrix order",
                 "Matrix role",
                 "Matrix read status",
                 "Matrix pages using",
@@ -1122,7 +1130,8 @@ namespace PnP.Scanning.Core.Tests.Storage
 
             tooltipMeasures.Should().Contain("Microsoft Learn");
             (configs1 + "\n" + configs2 + "\n" + configsTip + "\n" + tooltipMeasures).Should()
-                .NotMatchRegex(@"(?i)\b(blocked|unsupported|supported|risky|risk|deprecated|ready|verdict|finding)\b");
+                .NotMatchRegex(@"(?i)\b(blocked|unsupported|supported|risky|risk|deprecated|ready|verdict|finding)\b")
+                .And.NotMatchRegex(@"(?i)\b(SPOM|1P)\b|true-containment");
         }
 
         /// <summary>Both authoring copies (Classic and PageDependencies) match their embedded shipped templates byte for byte.</summary>
