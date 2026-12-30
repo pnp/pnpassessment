@@ -1169,6 +1169,12 @@ internal sealed partial class PipelineStore
             store.CommitObservationAsync(assessmentId, snapshotId, runId, record, cancellationToken);
 
         /// <summary>
+        /// Commits a batch of receipts and checkpoints in a single bound collection transaction.
+        /// </summary>
+        public Task CommitBatchAsync(IReadOnlyList<CollectionRecord> records, CancellationToken cancellationToken) =>
+            store.CommitObservationsBatchAsync(assessmentId, snapshotId, runId, records, cancellationToken);
+
+        /// <summary>
         /// Returns bound committed receipts with optional BLOB omission for restart indexing.
         /// </summary>
         public async Task<IReadOnlyList<CollectedObservation>> ReadCommittedAsync(

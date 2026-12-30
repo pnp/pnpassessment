@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using PnP.Scanning.Core.Authentication;
+using PnP.Scanning.Core.PageDependencies.Collection;
 using PnP.Scanning.Core.Pipeline.Orchestration;
 using Serilog;
 using System.Runtime.InteropServices;
@@ -438,6 +439,33 @@ namespace PnP.Scanning.Core.Services
                 Log.Information("Starting Microsoft 365 Assessment");
                 await responseStream.WriteAsync(new StartStatus { Status = "Starting the Microsoft 365 Assessment" });
 
+                if (PageAnalysisModule.Handles(request))
+                {
+                    // Page analysis is its own run over the listed pages: collection, then analysis of the sealed snapshot.
+                    PhaseReply ticket = await pipeline.StartPipelineAsync(
+                        new StartPipelineRequest
+                        {
+                            Collection = new CollectRequest
+                            {
+                                Module = PageAnalysisModule.Key, CollectionOptions = request
+                            },
+                        },
+                        context.CancellationToken);
+                    await responseStream.WriteAsync(
+                        new StartStatus
+                        {
+                            Status = $"The listed pages are queued up for page analysis. Assessment id = {ticket.AssessmentId}. " +
+                                     $"Source snapshot = {ticket.SnapshotId}. Analysis run = {ticket.AnalysisRunId}",
+                        });
+                    if (Guid.TryParse(ticket.AssessmentId, out Guid pageAnalysisId))
+                    {
+                        await SendTelemetryAsync(telemetry =>
+                            telemetry.LogScanEventAsync(pageAnalysisId, TelemetryEvent.Start));
+                    }
+
+                    return;
+                }
+
                 if (ClassicPageModule.Handles(request))
                 {
                     PhaseReply ticket = await pipeline.StartPipelineAsync(
@@ -520,7 +548,8 @@ namespace PnP.Scanning.Core.Services
         }
 
         /// <summary>
-        /// Validates and exports existing report contracts from completed assessment results without alternate report selectors.
+        /// Validates and exports existing report contracts from completed assessment results, or compounds compatible
+        /// PageAnalysis assessments into the dedicated PageDependenciesReport template when Mode is PageAnalysis.
         /// </summary>
         public async override Task Report(
             ReportRequest request,
@@ -529,7 +558,35 @@ namespace PnP.Scanning.Core.Services
         {
             try
             {
-                if (!Guid.TryParse(request.Id, out Guid scanId))
+                if (string.Equals(request.Mode, ReportMode.PageAnalysis.ToString(), StringComparison.OrdinalIgnoreCase))
+                {
+                    Guid? targetId = null;
+                    if (!string.IsNullOrEmpty(request.Id))
+                    {
+                        if (!Guid.TryParse(request.Id, out Guid parsed) || parsed == Guid.Empty)
+                        {
+                            await responseStream.WriteAsync(
+                                new ReportStatus
+                                {
+                                    Status = $"Passed assessment id {request.Id} is invalid",
+                                    Type = Constants.MessageError
+                                });
+                            return;
+                        }
+
+                        targetId = parsed;
+                    }
+
+                    await ExportPageAnalysisReportStreamAsync(
+                        targetId,
+                        request,
+                        includePowerBi: true,
+                        responseStream,
+                        context.CancellationToken);
+                    return;
+                }
+
+                if (!Guid.TryParse(request.Id, out Guid scanId) || scanId == Guid.Empty)
                 {
                     await responseStream.WriteAsync(
                         new ReportStatus
@@ -540,12 +597,30 @@ namespace PnP.Scanning.Core.Services
                     return;
                 }
 
+                if (await pipeline.OwnsAssessmentAsync(scanId, context.CancellationToken))
+                    await pipeline.EnsureReportReadyAsync(scanId, context.CancellationToken);
+
+                bool isPageAnalysis;
+                await using (Storage.ScanContext checkDb = await Storage.StorageManager.GetScanContextForDataExportAsync(scanId))
+                {
+                    isPageAnalysis = await ReportManager.IsPageAnalysisAssessmentAsync(checkDb, scanId);
+                }
+
+                if (isPageAnalysis)
+                {
+                    bool includePowerBi = string.Equals(request.Mode, ReportMode.PowerBI.ToString(), StringComparison.OrdinalIgnoreCase);
+                    await ExportPageAnalysisReportStreamAsync(
+                        scanId,
+                        request,
+                        includePowerBi,
+                        responseStream,
+                        context.CancellationToken);
+                    return;
+                }
+
                 await responseStream.WriteAsync(new ReportStatus { Status = $"Exporting report data started" });
 
                 Log.Information("Report data export started for assessment {ScanId}", scanId);
-
-                if (await pipeline.OwnsAssessmentAsync(scanId, context.CancellationToken))
-                    await pipeline.EnsureReportReadyAsync(scanId, context.CancellationToken);
 
                 string dataExportPath =
                     await reportManager.ExportReportDataAsync(scanId, request.Path, request.Delimiter);
@@ -684,6 +759,76 @@ namespace PnP.Scanning.Core.Services
                         Type = Constants.MessageError
                     });
             }
+        }
+
+        private async Task ExportPageAnalysisReportStreamAsync(
+            Guid? targetId,
+            ReportRequest request,
+            bool includePowerBi,
+            IServerStreamWriter<ReportStatus> responseStream,
+            CancellationToken cancellationToken)
+        {
+            await responseStream.WriteAsync(new ReportStatus
+            {
+                Status = targetId.HasValue
+                    ? $"Exporting PageAnalysis report data for assessment {targetId.Value} started"
+                    : "Exporting compounded PageAnalysis report data started"
+            });
+
+            if (targetId.HasValue && await pipeline.OwnsAssessmentAsync(targetId.Value, cancellationToken))
+                await pipeline.EnsureReportReadyAsync(targetId.Value, cancellationToken);
+
+            bool buildPbit = includePowerBi && RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            ReportManager.PageAnalysisExportSummary summary =
+                await ReportManager.ExportPageAnalysisReportAsync(
+                    targetId,
+                    pipeline.Store,
+                    request.Path,
+                    request.Delimiter,
+                    cancellationToken,
+                    includePowerBiReport: buildPbit);
+
+            string supersededNote = summary.SupersededPages > 0
+                ? $" ({summary.SupersededPages} earlier page re-scan(s) superseded by newer runs)"
+                : "";
+            await responseStream.WriteAsync(new ReportStatus
+            {
+                Status =
+                    $"Exported {summary.ListedPages} page(s) and {summary.Dependencies} dependency item(s) " +
+                    $"from {summary.IncludedRuns} compatible PageAnalysis run(s){supersededNote}",
+                ReportPath = summary.ExportPath
+            });
+
+            foreach (var skip in summary.Skipped)
+            {
+                await responseStream.WriteAsync(new ReportStatus
+                {
+                    Status = skip.Reason ?? $"Skipped assessment {skip.AssessmentId} ({skip.Readiness})",
+                    Type = Constants.MessageWarning
+                });
+            }
+
+            if (includePowerBi)
+            {
+                if (buildPbit && !string.IsNullOrEmpty(summary.ReportFilePath))
+                {
+                    await responseStream.WriteAsync(new ReportStatus
+                    {
+                        Status = "Building Power BI report done",
+                        ReportPath = summary.ReportFilePath
+                    });
+                }
+                else
+                {
+                    await responseStream.WriteAsync(new ReportStatus
+                    {
+                        Status = "Building Power BI report skipped, this requires a Microsoft Windows OS"
+                    });
+                }
+            }
+
+            if (targetId.HasValue)
+                await SendTelemetryAsync(telemetry => telemetry.LogScanEventAsync(targetId.Value, TelemetryEvent.Report));
         }
     }
 }

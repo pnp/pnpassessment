@@ -45,6 +45,15 @@ internal interface ICollectionJournal
     Task CommitAsync(CollectionRecord record, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Atomically commits a batch of observations and collector checkpoints in one transaction.
+    /// </summary>
+    async Task CommitBatchAsync(IReadOnlyList<CollectionRecord> records, CancellationToken cancellationToken)
+    {
+        foreach (CollectionRecord record in records)
+            await CommitAsync(record, cancellationToken);
+    }
+
+    /// <summary>
     /// Returns committed receipts, optionally omitting BLOBs for bounded replay indexing.
     /// </summary>
     Task<IReadOnlyList<CollectedObservation>> ReadCommittedAsync(

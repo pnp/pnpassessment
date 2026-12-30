@@ -6,6 +6,8 @@
   href: assess.md
 - name: Report
   href: report-intro.md
+- name: Page dependencies (preview)
+  href: page-dependencies.md
 - name: Migrate to modern
   href: migrate-minimal-permissions.md
 - name: CSV files
@@ -28,3 +30,21 @@
       href: csv-classicsitesummaries.md
     - name: classicpublishingsitesummaries.csv
       href: csv-classicpublishingsitesummaries.md
+    - name: Page dependencies (preview)
+      items:
+        - name: classicdependencypages.csv
+          href: csv-classicdependencypages.md
+        - name: classicdependencies.csv
+          href: csv-classicdependencies.md
+        - name: classicdependencyreferences.csv
+          href: csv-classicdependencyreferences.md
+        - name: classicpagedependencies.csv
+          href: csv-classicpagedependencies.md
+        - name: classicdependencygroups.csv
+          href: csv-classicdependencygroups.md
+        - name: classicdependencyrun.csv
+          href: csv-classicdependencyrun.md
+        - name: classicdependencyrules.csv
+          href: csv-classicdependencyrules.md
+        - name: classicdependencyfindings.csv
+          href: csv-classicdependencyfindings.md

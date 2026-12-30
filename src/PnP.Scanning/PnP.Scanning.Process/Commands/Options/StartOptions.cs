@@ -44,6 +44,9 @@ namespace PnP.Scanning.Process.Commands
 
         public string ExcludeSiteTemplates { get; set; }
 
+        /// <summary>The page list file of page analysis (--classicinclude PageAnalysis).</summary>
+        public FileInfo PagesFile { get; set; }
+
 
         public int AuditLogWindowDays { get; set; } = 14;
 

@@ -19,7 +19,23 @@ internal sealed partial class PipelineStore
         Guid runId,
         CollectionRecord record,
         CancellationToken token) =>
-        WriteAsync(
+        CommitObservationsBatchAsync(assessmentId, snapshotId, runId, [record], token);
+
+    /// <summary>
+    /// Commits a batch of original source observations and checkpoints inside one SQLite transaction, accepting only
+    /// identical replay for any already-committed observation ID.
+    /// </summary>
+    private Task<bool> CommitObservationsBatchAsync(
+        Guid assessmentId,
+        Guid snapshotId,
+        Guid runId,
+        IReadOnlyList<CollectionRecord> records,
+        CancellationToken token)
+    {
+        if (records.Count == 0)
+            return Task.FromResult(true);
+
+        return WriteAsync(
             assessmentId,
             async db =>
             {
@@ -44,71 +60,93 @@ internal sealed partial class PipelineStore
                     throw new SnapshotIntegrityException("Invalid snapshot identity or unsupported format version.");
                 PhaseRunRow? run = await db.PhaseRuns.SingleAsync(x => x.RunId == runId, token);
                 if (snapshot.IsSealed || run.SnapshotId != snapshotId || run.Kind != PhaseKind.Collection ||
-                    run.Status != ScanStatus.Running)
+                    run.Status is not (ScanStatus.Running or ScanStatus.Pausing))
                     throw new InvalidOperationException(
                         "The writer requires its bound, running collection and an unsealed snapshot.");
-                CollectedObservation? item = record.Observation;
-                if (item != null)
+
+                List<Guid> candidateIds = records
+                    .Select(r => r.Observation?.ObservationId)
+                    .OfType<Guid>()
+                    .Where(id => id != Guid.Empty)
+                    .Distinct()
+                    .ToList();
+                Dictionary<Guid, SourceObservationRow> existingById = new(candidateIds.Count);
+                const int lookupChunkSize = 500;
+                for (int offset = 0; offset < candidateIds.Count; offset += lookupChunkSize)
                 {
-                    if (item.ObservationId == Guid.Empty || string.IsNullOrWhiteSpace(item.SourceIdentity) ||
-                        !Enum.IsDefined(item.AcquisitionStatus))
-                        throw new ArgumentException(
-                            "A source observation requires an ID, identity and acquisition status.");
-                    byte[]? bytes = item.RawBytes?.ToArray();
-                    SourceObservationRow? row = new SourceObservationRow
+                    List<Guid> slice = candidateIds.GetRange(offset, Math.Min(lookupChunkSize, candidateIds.Count - offset));
+                    List<SourceObservationRow> existingRows = await db.SourceObservations.AsNoTracking()
+                        .Where(x => slice.Contains(x.ObservationId))
+                        .ToListAsync(token);
+                    foreach (SourceObservationRow existingRow in existingRows)
+                        existingById[existingRow.ObservationId] = existingRow;
+                }
+
+                foreach (CollectionRecord record in records)
+                {
+                    CollectedObservation? item = record.Observation;
+                    if (item != null)
                     {
-                        ObservationId = item.ObservationId,
-                        SnapshotId = snapshotId,
-                        SourceIdentity = item.SourceIdentity,
-                        SourceRevision = item.SourceRevision,
-                        AcquisitionStatus = item.AcquisitionStatus,
-                        MetadataJson = item.Metadata.Json,
-                        AcquisitionError = item.AcquisitionError,
-                        RawBytes = bytes,
-                        Length = bytes?.LongLength,
-                        Sha256 = bytes == null ? null : SnapshotManifest.Digest(bytes),
-                    };
-                    SnapshotManifest.ValidateContent(row);
-                    SourceObservationRow? previous = await db.SourceObservations.SingleOrDefaultAsync(
-                        x => x.ObservationId == item.ObservationId,
-                        token);
-                    if (previous != null)
-                    {
-                        SnapshotManifest.ValidateContent(previous);
-                        if (previous.SnapshotId != row.SnapshotId || previous.SourceIdentity != row.SourceIdentity ||
-                            previous.SourceRevision != row.SourceRevision ||
-                            previous.AcquisitionStatus != row.AcquisitionStatus ||
-                            previous.MetadataJson != row.MetadataJson ||
-                            previous.AcquisitionError != row.AcquisitionError || previous.Length != row.Length ||
-                            previous.Sha256 != row.Sha256)
-                            throw new SnapshotIntegrityException(
-                                "Replay attempted to replace an existing source observation.");
-                    }
-                    else
-                    {
-                        db.SourceObservations.Add(row);
-                        run.CompletedRecords++;
-                        if (item.AcquisitionStatus != AcquisitionStatus.Complete)
+                        if (item.ObservationId == Guid.Empty || string.IsNullOrWhiteSpace(item.SourceIdentity) ||
+                            !Enum.IsDefined(item.AcquisitionStatus))
+                            throw new ArgumentException(
+                                "A source observation requires an ID, identity and acquisition status.");
+                        byte[]? bytes = item.RawBytes?.ToArray();
+                        SourceObservationRow row = new()
                         {
-                            run.ErrorCount++;
-                            run.LastError = BoundDiagnosticText(
-                                $"{item.AcquisitionStatus}: {item.AcquisitionError ?? "Content acquisition was not complete."}");
+                            ObservationId = item.ObservationId,
+                            SnapshotId = snapshotId,
+                            SourceIdentity = item.SourceIdentity,
+                            SourceRevision = item.SourceRevision,
+                            AcquisitionStatus = item.AcquisitionStatus,
+                            MetadataJson = item.Metadata.Json,
+                            AcquisitionError = item.AcquisitionError,
+                            RawBytes = bytes,
+                            Length = bytes?.LongLength,
+                            Sha256 = bytes == null ? null : SnapshotManifest.Digest(bytes),
+                        };
+                        SnapshotManifest.ValidateContent(row);
+                        if (existingById.TryGetValue(item.ObservationId, out SourceObservationRow? previous))
+                        {
+                            SnapshotManifest.ValidateContent(previous);
+                            if (previous.SnapshotId != row.SnapshotId || previous.SourceIdentity != row.SourceIdentity ||
+                                previous.SourceRevision != row.SourceRevision ||
+                                previous.AcquisitionStatus != row.AcquisitionStatus ||
+                                previous.MetadataJson != row.MetadataJson ||
+                                previous.AcquisitionError != row.AcquisitionError || previous.Length != row.Length ||
+                                previous.Sha256 != row.Sha256)
+                                throw new SnapshotIntegrityException(
+                                    "Replay attempted to replace an existing source observation.");
+                        }
+                        else
+                        {
+                            db.SourceObservations.Add(row);
+                            existingById[item.ObservationId] = row;
+                            run.CompletedRecords++;
+                            if (item.AcquisitionStatus != AcquisitionStatus.Complete)
+                            {
+                                run.ErrorCount++;
+                                run.LastError = BoundDiagnosticText(
+                                    $"{item.AcquisitionStatus}: {item.AcquisitionError ?? "Content acquisition was not complete."}");
+                            }
                         }
                     }
+
+                    if (record.ExpectedRecords is int expected)
+                    {
+                        if (expected < run.CompletedRecords)
+                            throw new ArgumentException("Expected records are less than committed records.");
+                        run.TotalRecords = expected;
+                    }
+
+                    run.CheckpointJson = record.Checkpoint.Json;
                 }
 
-                if (record.ExpectedRecords is int expected)
-                {
-                    if (expected < run.CompletedRecords)
-                        throw new ArgumentException("Expected records are less than committed records.");
-                    run.TotalRecords = expected;
-                }
-
-                run.CheckpointJson = record.Checkpoint.Json;
                 await UpdateParentAsync(db, run, token);
                 return true;
             },
             token);
+    }
 
     /// <summary>
     /// Validates source membership and content before atomically sealing collection and advancing its parent.

@@ -73,8 +73,10 @@ namespace PnP.Scanning.Process.Commands
             cmd.SetHandler(async context =>
             {
                 System.CommandLine.Parsing.ParseResult result = context.ParseResult;
+                bool scanIdSpecified = result.FindResultFor(scanIdOption) is { IsImplicit: false };
                 context.ExitCode = await HandleStartAsync(
                     result.GetValueForOption(scanIdOption),
+                    scanIdSpecified,
                     result.GetValueForOption(modeOption),
                     result.GetValueForOption(delimiterOption),
                     result.GetValueForOption(exportPathOption),
@@ -89,6 +91,7 @@ namespace PnP.Scanning.Process.Commands
         /// </summary>
         private async Task<int> HandleStartAsync(
             Guid scanId,
+            bool scanIdSpecified,
             ReportMode mode,
             Delimiter delimiter,
             string path,
@@ -110,33 +113,42 @@ namespace PnP.Scanning.Process.Commands
                             delimChar = ";";
                         }
 
-                        // Start the pausing work
+                        string resolvedPath = string.IsNullOrWhiteSpace(path) ? "" : Path.GetFullPath(path);
+                        // Send empty string only when --id was omitted; preserve explicit 00000000-... so the
+                        // server rejects an explicitly supplied empty GUID instead of compounding every run.
+                        string requestId = scanIdSpecified ? scanId.ToString() : "";
+
+                        // Start the report work
                         AsyncServerStreamingCall<ReportStatus> call = client.Report(
                             new Core.Services.ReportRequest
                             {
-                                Id = scanId.ToString(), Mode = mode.ToString(), Delimiter = delimChar, Path = path
+                                Id = requestId, Mode = mode.ToString(), Delimiter = delimChar, Path = resolvedPath
                             });
 
                         string finalReportPath = "";
 
                         await foreach (ReportStatus message in call.ResponseStream.ReadAllAsync())
                         {
+                            string safeStatus = Markup.Escape(message.Status ?? "");
                             if (message.Type == Constants.MessageError)
                             {
                                 exitCode = 1;
-                                AnsiConsole.MarkupLine($"[red]{message.Status}[/]");
+                                AnsiConsole.MarkupLine($"[red]{safeStatus}[/]");
                             }
                             else if (message.Type == Constants.MessageWarning)
                             {
-                                AnsiConsole.MarkupLine($"[orange3]{message.Status}[/]");
+                                AnsiConsole.MarkupLine($"[orange3]{safeStatus}[/]");
                             }
                             else
                             {
-                                AnsiConsole.MarkupLine($"[gray]{message.Status}[/]");
+                                AnsiConsole.MarkupLine($"[gray]{safeStatus}[/]");
                             }
 
-                            // Add delay for an improved "visual" experience
-                            await Task.Delay(TimeSpan.FromMilliseconds(500));
+                            // Add delay for normal progress steps only (never stall on warnings/errors)
+                            if (message.Type != Constants.MessageWarning && message.Type != Constants.MessageError)
+                            {
+                                await Task.Delay(TimeSpan.FromMilliseconds(500));
+                            }
 
                             if (!string.IsNullOrEmpty(message.ReportPath))
                             {
@@ -146,11 +158,16 @@ namespace PnP.Scanning.Process.Commands
 
                         AnsiConsole.WriteLine();
 
-                        if (exitCode == 0 && !string.IsNullOrEmpty(finalReportPath) && open)
+                        if (exitCode == 0 && !string.IsNullOrEmpty(finalReportPath))
                         {
-                            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                            string outputDirectory = Directory.Exists(finalReportPath)
+                                ? finalReportPath
+                                : Path.GetDirectoryName(finalReportPath) ?? finalReportPath;
+
+                            if (open && RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                             {
-                                if (mode == ReportMode.PowerBI)
+                                if ((mode == ReportMode.PowerBI || mode == ReportMode.PageAnalysis) &&
+                                    finalReportPath.EndsWith(".pbit", StringComparison.OrdinalIgnoreCase))
                                 {
                                     // Open the PowerBI Desktop client
                                     System.Diagnostics.Process powerBiDesktop =
@@ -163,7 +180,7 @@ namespace PnP.Scanning.Process.Commands
                                     {
                                         _ = System.Diagnostics.Process.Start(
                                             "explorer.exe",
-                                            string.Format("\"{0}\"", finalReportPath));
+                                            string.Format("\"{0}\"", outputDirectory));
                                     }
                                     catch (Win32Exception win32Exception)
                                     {
@@ -174,7 +191,7 @@ namespace PnP.Scanning.Process.Commands
                             else
                             {
                                 AnsiConsole.MarkupLine(
-                                    $"[green]Report output is available in folder {Path.GetDirectoryName(finalReportPath)}[/]");
+                                    $"[green]Report output is available in folder {Markup.Escape(outputDirectory)}[/]");
                             }
                         }
                     });

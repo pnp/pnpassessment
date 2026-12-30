@@ -29,6 +29,14 @@ See the [requirements](requirements.md) page for the full list of classic page-s
 
 `--homepageonly` applies to both discovery and page assessment. The tool resolves each web's configured welcome page directly and assesses that physical file, without enumerating every list, folder, form and view in the web. Omit `--homepageonly` when the report must include the complete physical ASPX inventory for the selected tenant or sites.
 
+### Analyze a list of pages (preview)
+
+To see what a set of classic pages is built from, list the pages in a text file and run the `PageAnalysis` component with `--pagesfile`. The report then fills the **Page dependencies (preview)** tab. `PageAnalysis` is a preview and runs on its own; [Page dependencies (preview)](page-dependencies.md) describes the page list, the run and the tab.
+
+Task | CLI
+-----|------
+Analyze the pages in a page list (preview) | microsoft365-assessment.exe start --mode Classic --classicinclude PageAnalysis --pagesfile "c:\assessment\pages.txt" <br> --authmode application --tenant bertonline.sharepoint.com --applicationid c545f9ce-1c11-440b-812b-0b35217d9e83 <br> --certpath "My&#124;CurrentUser&#124;b133d1cb4d19ce539986c7ac67de005481084c84"
+
 ### Live status updates
 
 Once an assessment is launched you'd typically followup on it's status via the `Status` action. Below is a quick start, more details can be found in the [Microsoft 365 Assessment tool operations documentation](../using-the-assessment-tool/assess-operations.md#getting-a-live-status-overview-of-a-running-assessment).

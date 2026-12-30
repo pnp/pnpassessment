@@ -1,0 +1,2 @@
+ScanId,SnapshotId,InputVersion,AnalysisVersion,PatternVersion,RulePackVersion,ToolVersion,CollectedAtUtc,ListedPages
+3f2b8c1e-5a4d-4e8f-9b7a-2c6d1e0f9a31,7d4e2a90-1b3c-4f5d-8e6a-0b9c8d7e6f51,page-dependencies-v1,page-dependencies-analysis-v1,1,,1.17.1,12/17/2026 04:30:00,4

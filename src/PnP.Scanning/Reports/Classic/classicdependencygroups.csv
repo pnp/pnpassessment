@@ -1,0 +1,11 @@
+DependencyGroup,SortOrder,Description
+Page,1,The listed pages themselves.
+Web parts,2,"Web parts and web part zones of the pages, their page layouts and master pages."
+Lists and views,3,"Lists and libraries that the pages show or are stored in, with their views and content types."
+Columns,4,"Columns that a page, its page layout or a web part names."
+Web settings and navigation,5,"The webs and site collections that hold the pages, their settings and navigation menus."
+Server controls,6,"Page handlers, assemblies and user controls that the markup names."
+Master pages and page layouts,7,Master pages and page layouts that the pages use.
+Page content and files,8,"HTML content of the pages, and the files and links that the pages and their parts name."
+Features,9,Features activated on the webs and site collections that hold the pages.
+Custom actions,10,"User custom actions of the webs, site collections and lists that hold or show the pages."

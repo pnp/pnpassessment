@@ -1,0 +1,5 @@
+ScanId,PageKey,SiteUrl,WebUrl,PageUrl,PageType,ReadState,DependencyCount
+3f2b8c1e-5a4d-4e8f-9b7a-2c6d1e0f9a31,file:contoso.sharepoint.com/sites/marketing/pages/news.aspx,https://contoso.sharepoint.com/sites/marketing,/,/sites/marketing/Pages/News.aspx,PublishingPage,Complete,40
+3f2b8c1e-5a4d-4e8f-9b7a-2c6d1e0f9a31,file:contoso.sharepoint.com/sites/marketing/sitepages/about.aspx,https://contoso.sharepoint.com/sites/marketing,/,/sites/marketing/SitePages/About.aspx,WikiPage,Complete,32
+3f2b8c1e-5a4d-4e8f-9b7a-2c6d1e0f9a31,file:contoso.sharepoint.com/sites/marketing/sitepages/dashboard.aspx,https://contoso.sharepoint.com/sites/marketing,/,/sites/marketing/SitePages/Dashboard.aspx,WebPartPage,Complete,48
+3f2b8c1e-5a4d-4e8f-9b7a-2c6d1e0f9a31,file:contoso.sharepoint.com/sites/marketing/sitepages/home.aspx,https://contoso.sharepoint.com/sites/marketing,/,/sites/marketing/SitePages/Home.aspx,WikiPage,Complete,34
