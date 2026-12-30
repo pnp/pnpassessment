@@ -86,11 +86,12 @@ Card | What it shows
 -----|--------------
 Page type | The selected page's type (`WikiPage`, `WebPartPage`, `PublishingPage`, `ASPXPage`, and so on)
 Page read status | Whether the selected page was read completely (`Complete`, `Denied`, `Missing`, `Failed`, `Size limit exceeded`)
+Inbound .aspx links | Other analyzed classic pages that link to the selected page
 Dependencies shown | The dependencies of the selected page matching the current filters
 Shared (2+ pages) | The shown dependencies of the selected page that two or more of your listed pages use
 Incomplete reads | The shown dependencies that could not be read completely (`Missing`, `Denied`, `Failed`, `Size limit exceeded`; excludes intentionally unrequested platform or external references)
 
-The slicers narrow the view by **Dependency group** (ordered as in [classicdependencygroups.csv](csv-classicdependencygroups.md), excluding `Features` by default), **Dependency location** (`On a listed page`, `SharePoint site`, `External host`, `SharePoint platform` — excluding `SharePoint platform` by default so custom page and site components stay in focus), and **Dependency read status** (see [Read states](#read-states)). Select `Features` or `SharePoint platform` in those slicers whenever you want to inspect the full list.
+The slicers narrow the view by **Dependency group** (ordered as in [classicdependencygroups.csv](csv-classicdependencygroups.md)), **Dependency location** (`On a listed page`, `SharePoint site`, `External host`, `SharePoint platform` — excluding `SharePoint platform` by default so custom page and site components stay in focus), **Snapshot scope** (`Page & custom` vs `Container background` — excluding `Container background` features and uncustomized built-in content types and list views by default), and **Dependency read status** (see [Read states](#read-states)). Select `SharePoint platform` or `Container background` in those slicers whenever you want to inspect the full list.
 
 The full-width **Page composition** tree nests the selected page's dependencies by actual SharePoint ownership and reference chains (`Site collection` → `Web` → `Master page` / `Holding library` → `[Page]` direct page components → `Web parts` → `Lists & views` → `Files`). If a filter hides a component's parent, the row notes `(via <parent>)` so parent–child relationships remain clear. Hover over any row to see a Microsoft Learn–based definition explaining the component type, group, scope, and full tree path. Each row also shows **Role**, **Read status**, **Pages using** (how many of your listed pages share it), a clickable **URL** icon (for dependencies with a navigable URL), and its **Dependency ID**. Right-click any row to **Drill through** directly to **Dependency details (preview)** (or copy its **Dependency ID**).
 
@@ -106,6 +107,52 @@ Drill through from any row on **Page dependencies (preview)** or switch directly
 A user custom action of a web or site collection applies to a page without the page naming it. It is a dependency of the page all the same, and **References to this dependency** shows the web or site collection that holds it.
 
 A single-run report (`report --id <id>` or `report --mode PageAnalysis --id <id>`) also uses `PageDependenciesReport.pbit` for that assessment. Standard Classic tenant reports (`ClassicAssessmentReport.pbit`) remain untouched.
+
+## End-to-end example: Classic portal to SPFx
+
+To illustrate what `PageAnalysis` surfaces on a realistic classic customization — and how teams can use that inventory when prototyping a modern replacement — this walkthrough traces **Contoso Connect**, a sample classic Publishing Portal home page (`Contoso-Home.aspx`), from discovery to a running [SPFx (SharePoint Framework)](https://learn.microsoft.com/en-us/sharepoint/dev/spfx/sharepoint-framework-overview) React web part.
+
+The sample portal combines the typical building blocks of a customized classic intranet:
+
+- **Master page and layout:** Custom master page (`contoso-portal.master`) and a custom 3-column page layout (`ContosoPortalHomeLayout.aspx`) defining 4 web part zones (`ContosoHero`, `ContosoLeft`, `ContosoCenter`, `ContosoRight`).
+- **Styling, scripts, and media:** Custom CSS theme (`contoso-portal.css`), 4 modular JavaScript widgets (hero carousel, news category filter tabs, global clocks and quick search, and an interactive pulse poll), and 8 branded images.
+- **Classic web parts and backing lists:** 5 `ScriptEditorWebPart`, 1 `ContentEditorWebPart`, and 3 `XsltListViewWebPart` web parts backed by SharePoint lists (`Contoso Announcements`, `Contoso Upcoming Events`, and `Contoso Policy Updates`).
+
+### 1. Classic page ("Before")
+
+Rendered in classic SharePoint, `Contoso-Home.aspx` displays the branded header with live world clocks and navigation bar, a scrolling ticker, an interactive hero carousel, category-filtered news cards, operational KPIs with a live countdown, an employee pulse poll, and classic list views fed by SharePoint lists:
+
+![Contoso Connect classic SharePoint Publishing Portal home page before modernization](../images/page-dependencies-example-before-classic.png)
+
+### 2. Analyze page composition with `PageAnalysis`
+
+Add the target page URL to a page list file (for example, `https://contoso.sharepoint.com/sites/contoso-portal/Pages/Contoso-Home.aspx` in `c:\assessment\pages.txt`), run the `PageAnalysis` assessment, and export the CSV files and dedicated Power BI report (`PageDependenciesReport.pbit`):
+
+```console
+microsoft365-assessment.exe start --mode Classic --classicinclude PageAnalysis --pagesfile "c:\assessment\pages.txt" --authmode application --tenant contoso.sharepoint.com --applicationid 26ff597b-03bf-401a-9f4f-bb3ee8b82478 --certpath "My|CurrentUser|A1FCF8AFC6E7421CCB2FA2877743E74C6CE80ABD"
+microsoft365-assessment.exe report --mode PageAnalysis --path "c:\assessment\page-report"
+```
+
+Across this single page, the analysis surfaced **146 total dependencies** and **201 references** with **0 incomplete reads** (`Complete` page read status). In the default **Page dependencies (preview)** view — which focuses on custom and site components by hiding `SharePoint platform` and `Container background` items (features and uncustomized built-in content types and list views) — **51 dependencies** appear in the hierarchical composition tree, tracing `contoso-portal.master`, `ContosoPortalHomeLayout.aspx`, `contoso-portal.css`, all 4 scripts, all 8 images, all 9 web parts, and the 3 backing lists:
+
+![Page dependencies Power BI report tab showing 51 custom and site dependencies in the Page composition tree for Contoso-Home.aspx](../images/page-dependencies-example-report-composition.png)
+
+Switching to **Dependency details (preview)** (or drilling through from any row) exposes all **146 dependencies** in the inventory and shows exact source references. Selecting `contoso-portal.master`, for example, shows **1** page using it and **2** exact references: the page directive (`~masterurl/custom.master` on line 1 of `Contoso-Home.aspx`) and the web's `CustomMasterUrl` setting:
+
+![Dependency details Power BI report tab showing 146 total dependencies and exact page directive and web setting references for contoso-portal.master](../images/page-dependencies-example-report-details.png)
+
+### 3. Experiment with a coding agent to reproduce in SPFx ("After")
+
+Power users who have access to modern coding agents and a business need to move customized classic pages into modern SharePoint can feed the exported CSV files, the Power BI report, and the inventoried classic assets directly to a coding agent to prototype an SPFx React solution. Because the dependency report enumerates every master page, layout, stylesheet, script, image, web part, and backing list with exact reference lines, the agent starts from a complete bill of materials instead of guessing what the page loads.
+
+> [!NOTE]
+> Modern coding agents are effective at reusing generic web assets (such as `.jpg`, `.png`, `.mp4`, and `.css`) and translating classic SharePoint assets (`.master` files, page layouts, `.js` widgets, classic web part markup, and list views) into React and SPFx components. However, they **will not automatically refresh the visual experience in a new design language**: as shown below, the agent faithfully reproduces the classic layout and interactive behavior inside modern SharePoint unless you explicitly direct it to redesign the user experience.
+
+After deploying the generated SPFx React web part to a modern SharePoint page and connecting it to the live SharePoint lists, the portal runs natively inside modern SharePoint while preserving its interactive carousel, category tabs, countdown, pulse poll, and live list data:
+
+![Contoso Connect portal running as a deployed SPFx React web part on a modern SharePoint page with live SharePoint list data](../images/page-dependencies-example-after-spfx.png)
+
+For overall tenant-wide or site-level classic page estimation, continue using the latest stable release of the Microsoft 365 Assessment tool. Meanwhile, the product team is continuing to identify modern target patterns, analyze classic-to-modern gaps, and build generic modernization solutions. If you have feedback or scenarios for target modern experiences, please share them in [GitHub Issues](https://github.com/pnp/pnpassessment/issues).
 
 ## Read states
 
