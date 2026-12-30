@@ -1,0 +1,310 @@
+﻿<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html lang="en">
+  
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+    <title>Page dependencies (preview) | Microsoft 365 Assessment Tool </title>
+    <meta name="viewport" content="width=device-width">
+    <meta name="title" content="Page dependencies (preview) | Microsoft 365 Assessment Tool ">
+    <meta name="generator" content="docfx 2.56.5.0">
+    <meta name="description" content="The Microsoft 365 SharePoint Assessment tool is enabling various deprecation and adoption scenarios by enabling you to assess your tenant.">
+    <link rel="shortcut icon" href="https://c.s-microsoft.com/favicon.ico?v2">
+    <link rel="stylesheet" href="../styles/docfx.vendor.css">
+    <link rel="stylesheet" href="../styles/docfx.css">
+    <link rel="stylesheet" href="../styles/main.css">
+    <link href="https://fonts.googleapis.com/css?family=Roboto" rel="stylesheet"> 
+    <meta property="docfx:navrel" content="../toc.html">
+    <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    <meta property="docfx:newtab" content="true">
+  </head>  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+        
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+              <!--
+        <a class="navbar-brand" href="../index.html">
+          <img id="logo" class="svg" src="../logo.svg" alt="" >
+        </a>
+        -->
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <label class="glyphicon glyphicon-search" for="search-query"></label>
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>      </header>
+      <div class="container body-content">
+        
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first="First" data-prev="Previous" data-next="Next" data-last="Last"></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+        
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="">
+                  <div class="contribution-panel mobile-hide pull-right">
+                      <a href="https://github.com/pnp/pnpassessment/blob/main/docs/classic/page-dependencies.md/#L1" title="Improve this Doc" class="improve-doc-lg"><i class="glyphicon glyphicon-pencil"></i></a>
+                  </div>
+                    <h1 id="page-dependencies-preview">Page dependencies (preview)</h1>
+
+<p>Page dependencies shows what a list of classic pages is built from. You give the tool the pages you care about; it reads each page and everything the page is built from, and shows the result in the <strong>Page dependencies (preview)</strong> tab of the Classic report: what each page depends on, where each dependency lives, and how many of your listed pages use it.</p>
+<div class="NOTE">
+<h5>Note</h5>
+<p>Page dependencies is a <strong>preview</strong>, in the releases after version 1.17.1 of the Microsoft 365 Assessment tool. The preview writes its versions into <a href="csv-classicdependencyrun.html">classicdependencyrun.csv</a>: input version <code>page-dependencies-v1</code>, analysis version <code>page-dependencies-analysis-v1</code> and pattern version <code>1</code>, with the version of the tool that collected the pages.</p>
+</div>
+<p>The tab states facts: what is there, where it lives and which pages use it. It does not say whether a page or a dependency is fit for anything.</p>
+<h2 id="what-is-read">What is read</h2>
+<p>For each listed page the tool reads, from the page and from what the page names:</p>
+<ul>
+<li>master pages and page layouts;</li>
+<li>web parts and web part zones;</li>
+<li>lists and libraries, their visible views and content types, and the columns a page or web part names;</li>
+<li>the web and site collection that hold the page, their settings and navigation menus;</li>
+<li>page handlers, assemblies and user controls the markup names;</li>
+<li>the HTML content of the page, and the files and links it and its web parts name;</li>
+<li>the features activated on the web and site collection;</li>
+<li>the user custom actions of the web, the site collection and the lists.</li>
+</ul>
+<p>Each dependency is listed once, however many listed pages use it. Anything the tool could not read keeps its row, with a read state that says why (see <a href="#read-states">Read states</a>).</p>
+<p>The tool only reads; it writes nothing to SharePoint. Of a list it reads the structure (columns, views and content types), not the items, apart from the item of each listed page; it does not look up people. A link to another page is listed as a link; the tool does not follow it. A file over 4 MiB is listed without its text, and a page that reaches more than 2,000 dependencies, 5,000 references, or 512 KiB of reference text is listed as <code>TooLarge</code>.</p>
+<p>As a guide, a run on a test site took about 2.3 seconds and about 250 KiB of assessment database for each listed page (shared webs, master pages, and list schemas are read and stored once per run).</p>
+<h2 id="requirements">Requirements</h2>
+<p>Page dependencies uses the Entra application and permissions of the classic pages assessment: see <a href="requirements.html">Requirements</a>. Reading the web parts of a page needs <code>Sites.FullControl.All</code>, as it does for the classic pages assessment. It does not use the audit log.</p>
+<h2 id="the-page-list">The page list</h2>
+<p>The page list is a text file with one absolute page URL per line:</p>
+<pre><code class="lang-text"># Pages to analyze
+https://contoso.sharepoint.com/sites/marketing/SitePages/Home.aspx
+https://contoso.sharepoint.com/sites/marketing/Pages/News.aspx
+https://contoso.sharepoint.com/sites/marketing/news/SitePages/Archive.aspx
+</code></pre>
+<ul>
+<li>Blank lines and lines starting with <code>#</code> are left out.</li>
+<li>A page listed twice, also in another case, counts once.</li>
+<li>An empty list or a line that is not an absolute page URL ends the assessment with an error that names the problem, such as the numbers of the lines that are not page URLs. Large lists are chunked inside the snapshot and processed in site-collection waves with bounded memory and open web connections.</li>
+<li>The pages can be in several site collections and webs. The tool finds the web of each page from its URL.</li>
+</ul>
+<p>The list is read once, when the assessment starts, and kept with the assessment.</p>
+<h2 id="run-the-analysis">Run the analysis</h2>
+<p>Page analysis is the <code>PageAnalysis</code> component of a Classic assessment, with the page list in <code>--pagesfile</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Task</th>
+<th>CLI</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Analyze the pages in a page list (application permissions)</td>
+<td>microsoft365-assessment.exe start --mode Classic --classicinclude PageAnalysis --pagesfile &quot;c:\assessment\pages.txt&quot; <br> --authmode application --tenant contoso.sharepoint.com --applicationid 26ff597b-03bf-401a-9f4f-bb3ee8b82478 <br> --certpath &quot;My|CurrentUser|A1FCF8AFC6E7421CCB2FA2877743E74C6CE80ABD&quot;</td>
+</tr>
+<tr>
+<td>Follow the assessment</td>
+<td>microsoft365-assessment.exe status</td>
+</tr>
+<tr>
+<td>Export all compatible analyzed pages into the dedicated Power BI report</td>
+<td>microsoft365-assessment.exe report --mode PageAnalysis --path &quot;c:\assessment\page-report&quot;</td>
+</tr>
+<tr>
+<td>Export a single assessment into the dedicated Power BI report</td>
+<td>microsoft365-assessment.exe report --mode PageAnalysis --id 22989c75-f08f-4af9-8857-6f19e333d6d3</td>
+</tr>
+</tbody>
+</table>
+<p><code>PageAnalysis</code> runs on its own:</p>
+<ul>
+<li>It is a component of a Classic assessment: it cannot be used with another <code>--mode</code>.</li>
+<li>It is not included when <code>--classicinclude</code> is omitted, and it cannot be combined with other classic components.</li>
+<li><code>--siteslist</code> and <code>--sitesfile</code> cannot be used with it: the page list says what to read.</li>
+<li>The page-scan arguments of the classic pages assessment (<code>--homepageonly</code>, <code>--skipusageinformation</code>, <code>--auditlogwindowdays</code>, <code>--skipuserinformation</code>, <code>--exportwebpartproperties</code>, <code>--excludesitetemplates</code>) cannot be used with it.</li>
+</ul>
+<p>The assessment first reads the listed pages and what they are built from, and keeps what it read. It then analyzes what it kept without reading SharePoint again, and the report shows that analysis.</p>
+<p>The path of the page list file stays on your machine: it is kept with the assessment so that a paused assessment can restart, and it is neither written to the report's <code>properties.csv</code> nor sent with the tool's telemetry. Unless <a href="../using-the-assessment-tool/configuration.html#disabling-telemetry">telemetry is turned off</a>, the event the tool sends when the assessment finishes adds counts of the analysis: the numbers of listed pages, dependencies, page dependencies and references, by read state, page type, where they come from and group. Like every assessment event of the tool, it also carries the tool version, the assessment mode, the tenant id and the assessment id. It carries no URL, path, title, key or page text.</p>
+<div class="NOTE">
+<h5>Note</h5>
+<p>The value for the <code>id</code> parameter is the id of your assessment. You can get this by running the <code>list</code> command.</p>
+</div>
+<h2 id="the-dedicated-pagedependenciesreport-power-bi-report">The dedicated PageDependenciesReport Power BI report</h2>
+<p>Page analysis exports into its own lightweight, dedicated template (<strong><code>PageDependenciesReport.pbit</code></strong>) rather than embedding inside <code>ClassicAssessmentReport.pbit</code>. Running <code>microsoft365-assessment.exe report --mode PageAnalysis --path &lt;folder&gt;</code> compounds <strong>every compatible finished PageAnalysis assessment</strong> on disk into <code>&lt;folder&gt;</code> (latest compatible run wins per page when a page is re-analyzed; incompatible versions or unfinished runs are skipped with a warning). Re-running the export into the same <code>&lt;folder&gt;</code> updates the CSVs atomically so clicking <strong>Refresh</strong> in Power BI Desktop pulls newly analyzed pages right in.</p>
+<p>Two visible tabs are included (plus a hidden Microsoft Learn hover tooltip page), each focused on one workflow:</p>
+<h3 id="1-page-dependencies-preview--break-down-one-page">1. Page dependencies (preview) — break down one page</h3>
+<p>Select <strong>one listed page</strong> at a time in the <strong>Page URL</strong> drop-down. The cards at the top summarize that page:</p>
+<table>
+<thead>
+<tr>
+<th>Card</th>
+<th>What it shows</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Page type</td>
+<td>The selected page's type (<code>WikiPage</code>, <code>WebPartPage</code>, <code>PublishingPage</code>, <code>ASPXPage</code>, and so on)</td>
+</tr>
+<tr>
+<td>Page read status</td>
+<td>Whether the selected page was read completely (<code>Complete</code>, <code>Denied</code>, <code>Missing</code>, <code>Failed</code>, <code>Size limit exceeded</code>)</td>
+</tr>
+<tr>
+<td>Dependencies shown</td>
+<td>The dependencies of the selected page matching the current filters</td>
+</tr>
+<tr>
+<td>Shared (2+ pages)</td>
+<td>The shown dependencies of the selected page that two or more of your listed pages use</td>
+</tr>
+<tr>
+<td>Incomplete reads</td>
+<td>The shown dependencies that could not be read completely (<code>Missing</code>, <code>Denied</code>, <code>Failed</code>, <code>Size limit exceeded</code>; excludes intentionally unrequested platform or external references)</td>
+</tr>
+</tbody>
+</table>
+<p>The slicers narrow the view by <strong>Dependency group</strong> (ordered as in <a href="csv-classicdependencygroups.html">classicdependencygroups.csv</a>, excluding <code>Features</code> by default), <strong>Dependency location</strong> (<code>On a listed page</code>, <code>SharePoint site</code>, <code>External host</code>, <code>SharePoint platform</code> — excluding <code>SharePoint platform</code> by default so custom page and site components stay in focus), and <strong>Dependency read status</strong> (see <a href="#read-states">Read states</a>). Select <code>Features</code> or <code>SharePoint platform</code> in those slicers whenever you want to inspect the full list.</p>
+<p>The full-width <strong>Page composition</strong> tree nests the selected page's dependencies by actual SharePoint ownership and reference chains (<code>Site collection</code> → <code>Web</code> → <code>Master page</code> / <code>Holding library</code> → <code>[Page]</code> direct page components → <code>Web parts</code> → <code>Lists &amp; views</code> → <code>Files</code>). If a filter hides a component's parent, the row notes <code>(via &lt;parent&gt;)</code> so parent–child relationships remain clear. Hover over any row to see a Microsoft Learn–based definition explaining the component type, group, scope, and full tree path. Each row also shows <strong>Role</strong>, <strong>Read status</strong>, <strong>Pages using</strong> (how many of your listed pages share it), a clickable <strong>URL</strong> icon (for dependencies with a navigable URL), and its <strong>Dependency ID</strong>. Right-click any row to <strong>Drill through</strong> directly to <strong>Dependency details (preview)</strong> (or copy its <strong>Dependency ID</strong>).</p>
+<h3 id="2-dependency-details-preview--inspect-one-dependency">2. Dependency details (preview) — inspect one dependency</h3>
+<p>Drill through from any row on <strong>Page dependencies (preview)</strong> or switch directly to <strong>Dependency details (preview)</strong> to inspect a single dependency across all listed pages:</p>
+<ul>
+<li>Browse <strong>Dependency inventory</strong> (ordered page and site components first, then most-used first), search by <strong>Name (search)</strong>, or paste a <strong>Dependency ID</strong> into <strong>Dependency ID (search or paste)</strong>. All <strong>Dependency location</strong> values including <code>SharePoint platform</code> are visible by default so drilled-through or pasted platform items are always found.</li>
+<li>The top cards show <strong>Listed pages</strong>, <strong>Dependencies shown</strong> (matching the current slicers), <strong>Pages using selected</strong>, and <strong>References to selected</strong> (<code>–</code> until one dependency is selected).</li>
+<li><strong>Dependency inventory</strong> shows each dependency's <strong>Name</strong>, <strong>Pages using</strong>, <strong>Type</strong>, <strong>Dependency location</strong>, <strong>Read status</strong>, <strong>File customization</strong>, server-relative <strong>Location path</strong>, clickable <strong>URL</strong> icon (for site, web, list, page, file, link and page-hosted items), and <strong>Dependency ID</strong>.</li>
+<li>Select one dependency row (or drill through from Tab 1) to populate <strong>Pages using this dependency</strong> (full wrapped <strong>Page URL</strong>, <strong>Page type</strong>, <strong>Applies through</strong>, and <strong>Depth</strong>) and <strong>References to this dependency</strong> (<strong>Source</strong>, <strong>Found in</strong>, <strong>Attribute</strong>, <strong>References</strong>, <strong>Line</strong>, and <strong>Reference text</strong>).</li>
+</ul>
+<p>A user custom action of a web or site collection applies to a page without the page naming it. It is a dependency of the page all the same, and <strong>References to this dependency</strong> shows the web or site collection that holds it.</p>
+<p>A single-run report (<code>report --id &lt;id&gt;</code> or <code>report --mode PageAnalysis --id &lt;id&gt;</code>) also uses <code>PageDependenciesReport.pbit</code> for that assessment. Standard Classic tenant reports (<code>ClassicAssessmentReport.pbit</code>) remain untouched.</p>
+<h2 id="read-states">Read states</h2>
+<p>Every listed page and every dependency has a read state:</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Complete</code></td>
+<td>Read completely</td>
+</tr>
+<tr>
+<td><code>Missing</code></td>
+<td>It does not exist</td>
+</tr>
+<tr>
+<td><code>Denied</code></td>
+<td>The account running the assessment may not read it</td>
+</tr>
+<tr>
+<td><code>TooLarge</code></td>
+<td>Over the size limit (4 MiB per file, 2,000 dependencies, 5,000 references, or 512 KiB of reference text per page)</td>
+</tr>
+<tr>
+<td><code>Failed</code></td>
+<td>The read failed for another reason</td>
+</tr>
+<tr>
+<td><code>NotRequested</code></td>
+<td>Recorded but not read on purpose: SharePoint's own files, other hosts, and pages that a listed page links to</td>
+</tr>
+</tbody>
+</table>
+<p>A listed page read in part keeps what was read, with the state of the part that was not. When its list item cannot be read, its file is still read and its dependencies are listed, its web parts are not read, and its state is <code>Denied</code> or <code>Failed</code>. When its web parts cannot be read, what its file and list item name is listed, and its state is <code>Denied</code> or <code>Failed</code>.</p>
+<h2 id="csv-files">CSV files</h2>
+<p>Every Classic report writes the eight files of the tab, with their header only when the assessment did not run <code>PageAnalysis</code>:</p>
+<table>
+<thead>
+<tr>
+<th>File</th>
+<th>Content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="csv-classicdependencypages.html">classicdependencypages.csv</a></td>
+<td>One row per listed page</td>
+</tr>
+<tr>
+<td><a href="csv-classicdependencies.html">classicdependencies.csv</a></td>
+<td>One row per dependency</td>
+</tr>
+<tr>
+<td><a href="csv-classicdependencyreferences.html">classicdependencyreferences.csv</a></td>
+<td>One row per reference, as written in its source</td>
+</tr>
+<tr>
+<td><a href="csv-classicpagedependencies.html">classicpagedependencies.csv</a></td>
+<td>One row per listed page and dependency it reaches</td>
+</tr>
+<tr>
+<td><a href="csv-classicdependencygroups.html">classicdependencygroups.csv</a></td>
+<td>The groups, in their order</td>
+</tr>
+<tr>
+<td><a href="csv-classicdependencyrun.html">classicdependencyrun.csv</a></td>
+<td>The run: its versions, when the pages were collected and how many were listed</td>
+</tr>
+<tr>
+<td><a href="csv-classicdependencyrules.html">classicdependencyrules.csv</a></td>
+<td>Reserved for a later release; header only</td>
+</tr>
+<tr>
+<td><a href="csv-classicdependencyfindings.html">classicdependencyfindings.csv</a></td>
+<td>Reserved for a later release; header only</td>
+</tr>
+</tbody>
+</table>
+</article>
+          </div>
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+              </nav>
+            </div>
+          </div>        </div>
+      </div>
+      
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+            <span>Microsoft 365 Assessment Tool<br>Generated by <strong><a href='https://dotnet.github.io/docfx' alt='Doc FX Website'>DocFX</a></strong> with <strong><a href='https://ovasquez.github.io/docfx-material' alt='DocFx Material Theme'>Material UI</a></strong></span>
+            
+          </div>
+        </div>
+      </footer>    </div>
+    
+    <script type="text/javascript" src="../styles/docfx.vendor.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>  </body>
+</html>

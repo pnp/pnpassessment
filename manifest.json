@@ -426,7 +426,7 @@
       "output": {
         ".html": {
           "relative_path": "classic/assess.html",
-          "hash": "H37Ebq+ncOC5pEIXvC1RnA=="
+          "hash": "LWD4rCTTILWpSRRIutPTOg=="
         }
       },
       "is_incremental": false,
@@ -446,11 +446,107 @@
     },
     {
       "type": "Conceptual",
+      "source_relative_path": "classic/csv-classicdependencies.md",
+      "output": {
+        ".html": {
+          "relative_path": "classic/csv-classicdependencies.html",
+          "hash": "fWGqSBlsAAIA3FG53LgAnw=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
+      "source_relative_path": "classic/csv-classicdependencyfindings.md",
+      "output": {
+        ".html": {
+          "relative_path": "classic/csv-classicdependencyfindings.html",
+          "hash": "3au5YMWARulx5zKN9e39sw=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
+      "source_relative_path": "classic/csv-classicdependencygroups.md",
+      "output": {
+        ".html": {
+          "relative_path": "classic/csv-classicdependencygroups.html",
+          "hash": "9LnU6yGqPDt3x1/q9fE+SA=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
+      "source_relative_path": "classic/csv-classicdependencypages.md",
+      "output": {
+        ".html": {
+          "relative_path": "classic/csv-classicdependencypages.html",
+          "hash": "2G1l+YPqeGY7Zcjq3ILoIg=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
+      "source_relative_path": "classic/csv-classicdependencyreferences.md",
+      "output": {
+        ".html": {
+          "relative_path": "classic/csv-classicdependencyreferences.html",
+          "hash": "qxRamSxCWhpcephieZCQKQ=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
+      "source_relative_path": "classic/csv-classicdependencyrules.md",
+      "output": {
+        ".html": {
+          "relative_path": "classic/csv-classicdependencyrules.html",
+          "hash": "Ya223HFs0as8pRGhSx6B5Q=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
+      "source_relative_path": "classic/csv-classicdependencyrun.md",
+      "output": {
+        ".html": {
+          "relative_path": "classic/csv-classicdependencyrun.html",
+          "hash": "UEgbkw1gqmMYiuM8y1lmjw=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
       "source_relative_path": "classic/csv-classicpageauditusage.md",
       "output": {
         ".html": {
           "relative_path": "classic/csv-classicpageauditusage.html",
           "hash": "mHdPFCSMcEH2GGZe7uG0LA=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
+      "source_relative_path": "classic/csv-classicpagedependencies.md",
+      "output": {
+        ".html": {
+          "relative_path": "classic/csv-classicpagedependencies.html",
+          "hash": "2937AehgcPbD0EEo31Hr/g=="
         }
       },
       "is_incremental": false,
@@ -554,6 +650,18 @@
     },
     {
       "type": "Conceptual",
+      "source_relative_path": "classic/page-dependencies.md",
+      "output": {
+        ".html": {
+          "relative_path": "classic/page-dependencies.html",
+          "hash": "nUt+flQyCSbNREo4j6LoCw=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
       "source_relative_path": "classic/readme.md",
       "output": {
         ".html": {
@@ -570,7 +678,7 @@
       "output": {
         ".html": {
           "relative_path": "classic/report-intro.html",
-          "hash": "iD33oPBXuJPORtsAkmp9Ow=="
+          "hash": "C7BTutdKghHs97E9+egbgw=="
         }
       },
       "is_incremental": false,
@@ -582,7 +690,7 @@
       "output": {
         ".html": {
           "relative_path": "classic/requirements.html",
-          "hash": "RzfMUCEefPtOVu3z+bcllg=="
+          "hash": "7PGobPiwg+ja5EIz0vCVpQ=="
         }
       },
       "is_incremental": false,
@@ -594,7 +702,19 @@
       "output": {
         ".html": {
           "relative_path": "classic/toc.html",
-          "hash": "xNslgXxfKsPTLku4twKbDA=="
+          "hash": "bR4QHDep8Ue96sjYskNHpw=="
+        }
+      },
+      "is_incremental": false,
+      "version": ""
+    },
+    {
+      "type": "Conceptual",
+      "source_relative_path": "contributing/page-dependencies-power-bi-sheet.md",
+      "output": {
+        ".html": {
+          "relative_path": "contributing/page-dependencies-power-bi-sheet.html",
+          "hash": "bdxCjOI23zKxtozt2rbyvA=="
         }
       },
       "is_incremental": false,
@@ -1749,7 +1869,7 @@
         "ConceptualDocumentProcessor": {
           "can_incremental": false,
           "incrementalPhase": "build",
-          "total_file_count": 97,
+          "total_file_count": 107,
           "skipped_file_count": 0
         },
         "ResourceDocumentProcessor": {

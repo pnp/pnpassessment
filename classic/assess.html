@@ -111,6 +111,22 @@
 </table>
 <p>See the <a href="requirements.html">requirements</a> page for the full list of classic page-scan arguments (<code>--exportwebpartproperties</code>, <code>--skipusageinformation</code>, <code>--auditlogwindowdays</code>, <code>--skipuserinformation</code>, <code>--homepageonly</code>, <code>--excludesitetemplates</code>).</p>
 <p><code>--homepageonly</code> applies to both discovery and page assessment. The tool resolves each web's configured welcome page directly and assesses that physical file, without enumerating every list, folder, form and view in the web. Omit <code>--homepageonly</code> when the report must include the complete physical ASPX inventory for the selected tenant or sites.</p>
+<h3 id="analyze-a-list-of-pages-preview">Analyze a list of pages (preview)</h3>
+<p>To see what a set of classic pages is built from, list the pages in a text file and run the <code>PageAnalysis</code> component with <code>--pagesfile</code>. The report then fills the <strong>Page dependencies (preview)</strong> tab. <code>PageAnalysis</code> is a preview and runs on its own; <a href="page-dependencies.html">Page dependencies (preview)</a> describes the page list, the run and the tab.</p>
+<table>
+<thead>
+<tr>
+<th>Task</th>
+<th>CLI</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Analyze the pages in a page list (preview)</td>
+<td>microsoft365-assessment.exe start --mode Classic --classicinclude PageAnalysis --pagesfile &quot;c:\assessment\pages.txt&quot; <br> --authmode application --tenant bertonline.sharepoint.com --applicationid c545f9ce-1c11-440b-812b-0b35217d9e83 <br> --certpath &quot;My|CurrentUser|b133d1cb4d19ce539986c7ac67de005481084c84&quot;</td>
+</tr>
+</tbody>
+</table>
 <h3 id="live-status-updates">Live status updates</h3>
 <p>Once an assessment is launched you'd typically followup on it's status via the <code>Status</code> action. Below is a quick start, more details can be found in the <a href="../using-the-assessment-tool/assess-operations.html#getting-a-live-status-overview-of-a-running-assessment">Microsoft 365 Assessment tool operations documentation</a>.</p>
 <table>

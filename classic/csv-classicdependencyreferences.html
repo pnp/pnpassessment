@@ -1,0 +1,210 @@
+﻿<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html lang="en">
+  
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+    <title>classicdependencyreferences.csv file details | Microsoft 365 Assessment Tool </title>
+    <meta name="viewport" content="width=device-width">
+    <meta name="title" content="classicdependencyreferences.csv file details | Microsoft 365 Assessment Tool ">
+    <meta name="generator" content="docfx 2.56.5.0">
+    <meta name="description" content="The Microsoft 365 SharePoint Assessment tool is enabling various deprecation and adoption scenarios by enabling you to assess your tenant.">
+    <link rel="shortcut icon" href="https://c.s-microsoft.com/favicon.ico?v2">
+    <link rel="stylesheet" href="../styles/docfx.vendor.css">
+    <link rel="stylesheet" href="../styles/docfx.css">
+    <link rel="stylesheet" href="../styles/main.css">
+    <link href="https://fonts.googleapis.com/css?family=Roboto" rel="stylesheet"> 
+    <meta property="docfx:navrel" content="../toc.html">
+    <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    <meta property="docfx:newtab" content="true">
+  </head>  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+        
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+              <!--
+        <a class="navbar-brand" href="../index.html">
+          <img id="logo" class="svg" src="../logo.svg" alt="" >
+        </a>
+        -->
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <label class="glyphicon glyphicon-search" for="search-query"></label>
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>      </header>
+      <div class="container body-content">
+        
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first="First" data-prev="Previous" data-next="Next" data-last="Last"></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+        
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="">
+                  <div class="contribution-panel mobile-hide pull-right">
+                      <a href="https://github.com/pnp/pnpassessment/blob/main/docs/classic/csv-classicdependencyreferences.md/#L1" title="Improve this Doc" class="improve-doc-lg"><i class="glyphicon glyphicon-pencil"></i></a>
+                  </div>
+                    <h1 id="classicdependencyreferencescsv-file-details">classicdependencyreferences.csv file details</h1>
+
+<h2 id="summary">Summary</h2>
+<p>This csv file contains one row per reference: each time one dependency names another, as it is written in the source. A dependency named twice has two references, also when both are written alike on one line. It is one of the files of the <strong>Page dependencies (preview)</strong> tab of the Classic report, where it fills the &quot;How it is referenced&quot; table.</p>
+<p>Every Classic report writes this file. When the assessment did not run <code>PageAnalysis</code>, the file holds its header and no rows.</p>
+<p>A setting of a web or site collection can apply to a page without the page naming it. Those references are found in <code>Stored in</code> and <code>Web setting</code>.</p>
+<h2 id="columns">Columns</h2>
+<table>
+<thead>
+<tr>
+<th>Column</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ScanId</td>
+<td>Id of the assessment</td>
+</tr>
+<tr>
+<td>ReferenceKey</td>
+<td>Key of the reference. The same reference gets the same key in every assessment</td>
+</tr>
+<tr>
+<td>FromKey</td>
+<td>Key of the dependency that holds the reference, a row of <a href="csv-classicdependencies.html">classicdependencies.csv</a></td>
+</tr>
+<tr>
+<td>ToKey</td>
+<td>Key of the dependency it names, a row of <a href="csv-classicdependencies.html">classicdependencies.csv</a></td>
+</tr>
+<tr>
+<td>FoundIn</td>
+<td>Where the reference was found. See <a href="#found-in">Found in</a></td>
+</tr>
+<tr>
+<td>Attribute</td>
+<td>The attribute, field or property that holds the reference. Empty when SharePoint itself gave the reference</td>
+</tr>
+<tr>
+<td>ReferenceAsWritten</td>
+<td>The reference as it stands in the source</td>
+</tr>
+<tr>
+<td>Line</td>
+<td>The line in the markup, counted from 1. Empty when the reference is not in markup</td>
+</tr>
+<tr>
+<td>FromName</td>
+<td>Display name of the dependency that holds the reference</td>
+</tr>
+<tr>
+<td>ToName</td>
+<td>Display name of the dependency it names</td>
+</tr>
+</tbody>
+</table>
+<h2 id="found-in">Found in</h2>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Where the reference was found</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Page directive</code></td>
+<td>An attribute of a directive at the top of the markup, such as the master page or the class a page inherits from</td>
+</tr>
+<tr>
+<td><code>Control attribute</code></td>
+<td>An attribute of a server control in the markup</td>
+</tr>
+<tr>
+<td><code>HTML attribute</code></td>
+<td>An attribute of an HTML tag in the markup</td>
+</tr>
+<tr>
+<td><code>Page field</code></td>
+<td>A field of the page's list item</td>
+</tr>
+<tr>
+<td><code>Web parts of the page</code></td>
+<td>The web parts SharePoint stores for the page</td>
+</tr>
+<tr>
+<td><code>Web part property</code></td>
+<td>A property of a web part</td>
+</tr>
+<tr>
+<td><code>Web setting</code></td>
+<td>A setting of a web or site collection, and the features and custom actions they hold</td>
+</tr>
+<tr>
+<td><code>Custom action</code></td>
+<td>A property of a custom action</td>
+</tr>
+<tr>
+<td><code>List schema</code></td>
+<td>The views, content types and custom actions of a list, and the properties of its views, columns and content types</td>
+</tr>
+<tr>
+<td><code>Stored in</code></td>
+<td>From a page to the library, web and site collection that store it, and from a web to its site collection</td>
+</tr>
+</tbody>
+</table>
+</article>
+          </div>
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+              </nav>
+            </div>
+          </div>        </div>
+      </div>
+      
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+            <span>Microsoft 365 Assessment Tool<br>Generated by <strong><a href='https://dotnet.github.io/docfx' alt='Doc FX Website'>DocFX</a></strong> with <strong><a href='https://ovasquez.github.io/docfx-material' alt='DocFx Material Theme'>Material UI</a></strong></span>
+            
+          </div>
+        </div>
+      </footer>    </div>
+    
+    <script type="text/javascript" src="../styles/docfx.vendor.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>  </body>
+</html>

@@ -1,0 +1,414 @@
+﻿<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html lang="en">
+  
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+    <title>classicdependencies.csv file details | Microsoft 365 Assessment Tool </title>
+    <meta name="viewport" content="width=device-width">
+    <meta name="title" content="classicdependencies.csv file details | Microsoft 365 Assessment Tool ">
+    <meta name="generator" content="docfx 2.56.5.0">
+    <meta name="description" content="The Microsoft 365 SharePoint Assessment tool is enabling various deprecation and adoption scenarios by enabling you to assess your tenant.">
+    <link rel="shortcut icon" href="https://c.s-microsoft.com/favicon.ico?v2">
+    <link rel="stylesheet" href="../styles/docfx.vendor.css">
+    <link rel="stylesheet" href="../styles/docfx.css">
+    <link rel="stylesheet" href="../styles/main.css">
+    <link href="https://fonts.googleapis.com/css?family=Roboto" rel="stylesheet"> 
+    <meta property="docfx:navrel" content="../toc.html">
+    <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    <meta property="docfx:newtab" content="true">
+  </head>  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+        
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+              <!--
+        <a class="navbar-brand" href="../index.html">
+          <img id="logo" class="svg" src="../logo.svg" alt="" >
+        </a>
+        -->
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <label class="glyphicon glyphicon-search" for="search-query"></label>
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>      </header>
+      <div class="container body-content">
+        
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first="First" data-prev="Previous" data-next="Next" data-last="Last"></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+        
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="">
+                  <div class="contribution-panel mobile-hide pull-right">
+                      <a href="https://github.com/pnp/pnpassessment/blob/main/docs/classic/csv-classicdependencies.md/#L1" title="Improve this Doc" class="improve-doc-lg"><i class="glyphicon glyphicon-pencil"></i></a>
+                  </div>
+                    <h1 id="classicdependenciescsv-file-details">classicdependencies.csv file details</h1>
+
+<h2 id="summary">Summary</h2>
+<p>This csv file contains one row per dependency of the listed pages: everything the pages are built from, and everything on the site collection and web that applies to them. A dependency is one row however many listed pages use it; <a href="csv-classicpagedependencies.html">classicpagedependencies.csv</a> says which pages use it. The listed pages themselves are rows of the group <code>Page</code>, so that their parts have a dependency to belong to. It is one of the files of the <strong>Page dependencies (preview)</strong> tab of the Classic report.</p>
+<p>Every Classic report writes this file. When the assessment did not run <code>PageAnalysis</code>, the file holds its header and no rows.</p>
+<p>The file holds facts only: what a dependency is, where it lives and how far it was read. It holds no markup, script, property values or column content; those stay in the assessment's stored snapshot. Anything that could not be read keeps its row with a <code>ReadState</code> other than <code>Complete</code>.</p>
+<h2 id="columns">Columns</h2>
+<table>
+<thead>
+<tr>
+<th>Column</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ScanId</td>
+<td>Id of the assessment</td>
+</tr>
+<tr>
+<td>DependencyKey</td>
+<td>Key of the dependency. <a href="csv-classicpagedependencies.html">classicpagedependencies.csv</a> and <a href="csv-classicdependencyreferences.html">classicdependencyreferences.csv</a> use it</td>
+</tr>
+<tr>
+<td>DependencyGroup</td>
+<td>The group of the dependency, as <a href="csv-classicdependencygroups.html">classicdependencygroups.csv</a> lists them</td>
+</tr>
+<tr>
+<td>DependencyType</td>
+<td>The type of the dependency. See <a href="#types">Types</a></td>
+</tr>
+<tr>
+<td>TypeDetail</td>
+<td>More about the type, such as the page type, the web part type or the type of file. See <a href="#types">Types</a></td>
+</tr>
+<tr>
+<td>Origin</td>
+<td>Where the dependency comes from. See <a href="#origin">Origin</a></td>
+</tr>
+<tr>
+<td>ContainerKey</td>
+<td>Key of the dependency that stores this one, such as the page that holds a web part or the list that holds a view. Empty when there is none</td>
+</tr>
+<tr>
+<td>Name</td>
+<td>The path, address or internal name of the dependency</td>
+</tr>
+<tr>
+<td>DisplayName</td>
+<td>The title a person would recognise, such as the file name or the title of a web part</td>
+</tr>
+<tr>
+<td>ReadState</td>
+<td>How far the dependency was read. See <a href="#read-states">Read states</a></td>
+</tr>
+<tr>
+<td>CustomizedPageStatus</td>
+<td>SharePoint's own customization status of a file (<code>None</code>, <code>Uncustomized</code> or <code>Customized</code>), when SharePoint gave one</td>
+</tr>
+<tr>
+<td>Length</td>
+<td>Length in bytes of a file that was read</td>
+</tr>
+<tr>
+<td>SourceSha256</td>
+<td>SHA-256 of a file that was read</td>
+</tr>
+<tr>
+<td>SiteUrl</td>
+<td>Where it lives, level 1: the fully qualified site collection URL. See <a href="#where-it-lives">Where it lives</a></td>
+</tr>
+<tr>
+<td>WebUrl</td>
+<td>Where it lives, level 2: the relative URL of the web</td>
+</tr>
+<tr>
+<td>Location</td>
+<td>Where it lives, level 3: the list or library, or a fixed entry</td>
+</tr>
+<tr>
+<td>Item</td>
+<td>Where it lives, level 4: the file with its folder path, or the column, view, feature, custom action or setting</td>
+</tr>
+<tr>
+<td>Part</td>
+<td>Where it lives, level 5: a part inside an item, such as a web part zone, web part or control</td>
+</tr>
+<tr>
+<td>Url</td>
+<td>Canonical clickable HTTP(S) URL for the dependency (direct file, page, site, web, list, view, or SharePoint settings URL with RFC-3986 path escaping), or empty when the dependency has no navigable URL (such as SharePoint platform files, page handlers or assemblies)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="types">Types</h2>
+<table>
+<thead>
+<tr>
+<th>DependencyType</th>
+<th>DependencyGroup</th>
+<th>TypeDetail holds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Page</code></td>
+<td>Page</td>
+<td>The page type</td>
+</tr>
+<tr>
+<td><code>Master page</code></td>
+<td>Master pages and page layouts</td>
+<td></td>
+</tr>
+<tr>
+<td><code>Page layout</code></td>
+<td>Master pages and page layouts</td>
+<td></td>
+</tr>
+<tr>
+<td><code>User control</code></td>
+<td>Server controls</td>
+<td></td>
+</tr>
+<tr>
+<td><code>Page handler</code></td>
+<td>Server controls</td>
+<td>The class name</td>
+</tr>
+<tr>
+<td><code>Assembly</code></td>
+<td>Server controls</td>
+<td></td>
+</tr>
+<tr>
+<td><code>Web part zone</code></td>
+<td>Web parts</td>
+<td></td>
+</tr>
+<tr>
+<td><code>Web part</code></td>
+<td>Web parts</td>
+<td>The short web part type. Only the web parts SharePoint stores for the page are rows of this type</td>
+</tr>
+<tr>
+<td><code>HTML content</code></td>
+<td>Page content and files</td>
+<td>Where the content is held: <code>Page body</code>, or the web part that holds it</td>
+</tr>
+<tr>
+<td><code>File</code></td>
+<td>Page content and files</td>
+<td><code>Script</code>, <code>Style sheet</code>, <code>Image</code>, <code>XSL</code> or <code>Other</code></td>
+</tr>
+<tr>
+<td><code>Link</code></td>
+<td>Page content and files</td>
+<td></td>
+</tr>
+<tr>
+<td><code>List or library</code></td>
+<td>Lists and views</td>
+<td>The list template</td>
+</tr>
+<tr>
+<td><code>List view</code></td>
+<td>Lists and views</td>
+<td></td>
+</tr>
+<tr>
+<td><code>Content type</code></td>
+<td>Lists and views</td>
+<td></td>
+</tr>
+<tr>
+<td><code>Column</code></td>
+<td>Columns</td>
+<td>The column type</td>
+</tr>
+<tr>
+<td><code>Web</code></td>
+<td>Web settings and navigation</td>
+<td>The web template</td>
+</tr>
+<tr>
+<td><code>Site collection</code></td>
+<td>Web settings and navigation</td>
+<td></td>
+</tr>
+<tr>
+<td><code>Web setting</code></td>
+<td>Web settings and navigation</td>
+<td>The name of the setting</td>
+</tr>
+<tr>
+<td><code>Navigation menu</code></td>
+<td>Web settings and navigation</td>
+<td></td>
+</tr>
+<tr>
+<td><code>Feature</code></td>
+<td>Features</td>
+<td><code>Web</code> or <code>Site collection</code>: where the feature is activated</td>
+</tr>
+<tr>
+<td><code>Custom action</code></td>
+<td>Custom actions</td>
+<td>The location of the custom action</td>
+</tr>
+</tbody>
+</table>
+<p>A wiki page's text blocks and the images and embedded frames in its wiki content are not web parts here. The <code>WebPartCount</code> of <a href="csv-classicpages.html">classicpages.csv</a> counts them as parts of the page; this file lists the wiki content as <code>HTML content</code> and the files it names as <code>File</code>.</p>
+<h2 id="origin">Origin</h2>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Page</code></td>
+<td>Held inside a listed page: its web parts, web part zones and HTML content</td>
+</tr>
+<tr>
+<td><code>Site</code></td>
+<td>Stored in the customer's site collections: files, lists, webs and their settings</td>
+</tr>
+<tr>
+<td><code>SharePoint</code></td>
+<td>Part of SharePoint itself, such as files under <code>_layouts</code> and the code that pages run on. Recorded, not read</td>
+</tr>
+<tr>
+<td><code>External</code></td>
+<td>On another host. Recorded, not read</td>
+</tr>
+</tbody>
+</table>
+<h2 id="read-states">Read states</h2>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Complete</code></td>
+<td>Read completely</td>
+</tr>
+<tr>
+<td><code>Missing</code></td>
+<td>It does not exist at the address it is named by</td>
+</tr>
+<tr>
+<td><code>Denied</code></td>
+<td>The account running the assessment may not read it</td>
+</tr>
+<tr>
+<td><code>TooLarge</code></td>
+<td>A file over the size limit of 4 MiB. Nothing is read in part</td>
+</tr>
+<tr>
+<td><code>Failed</code></td>
+<td>The read failed for another reason</td>
+</tr>
+<tr>
+<td><code>NotRequested</code></td>
+<td>Recorded but not read on purpose: SharePoint's own files, other hosts, and pages that a listed page links to</td>
+</tr>
+</tbody>
+</table>
+<h2 id="where-it-lives">Where it lives</h2>
+<p>Each dependency sits where it is stored, not under the page that reached it, as five levels: <code>SiteUrl</code>, <code>WebUrl</code>, <code>Location</code>, <code>Item</code> and <code>Part</code>. A level that does not apply holds <code>–</code>; no level is empty.</p>
+<p><code>Location</code> holds the title of a list or library, or one of these fixed entries:</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Holds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Web settings</code></td>
+<td>The settings of a web</td>
+</tr>
+<tr>
+<td><code>Features</code></td>
+<td>The features of a web or site collection</td>
+</tr>
+<tr>
+<td><code>Custom actions</code></td>
+<td>The custom actions of a web or site collection. A custom action of a list sits under the list</td>
+</tr>
+<tr>
+<td><code>Navigation</code></td>
+<td>The navigation menus of a web</td>
+</tr>
+<tr>
+<td><code>SharePoint</code></td>
+<td>Files and code that are part of SharePoint itself</td>
+</tr>
+<tr>
+<td><code>Other hosts</code></td>
+<td>Everything on another host</td>
+</tr>
+</tbody>
+</table>
+<p>Where it lives names one dependency. When two things held in one dependency would have the same <code>Item</code> or <code>Part</code>, such as two web parts of a page with the same title, each adds its id or internal name in brackets, for example <code>Content Editor (6f1c2b9e-0c4d-4b8a-9e51-2a7d3c4b5e6f)</code>. <code>DisplayName</code> keeps the name as it is.</p>
+<p>A file of another site collection than the listed pages' sits in the site collection SharePoint gives for it. A file that was not read sits in the site collection of a listed page whose URL it starts with, else <code>SiteUrl</code> holds <code>–</code>.</p>
+</article>
+          </div>
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+              </nav>
+            </div>
+          </div>        </div>
+      </div>
+      
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+            <span>Microsoft 365 Assessment Tool<br>Generated by <strong><a href='https://dotnet.github.io/docfx' alt='Doc FX Website'>DocFX</a></strong> with <strong><a href='https://ovasquez.github.io/docfx-material' alt='DocFx Material Theme'>Material UI</a></strong></span>
+            
+          </div>
+        </div>
+      </footer>    </div>
+    
+    <script type="text/javascript" src="../styles/docfx.vendor.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>  </body>
+</html>

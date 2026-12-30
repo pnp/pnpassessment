@@ -1,0 +1,607 @@
+﻿<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html lang="en">
+  
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+    <title>Page dependencies report: model sheet and tab sheet | Microsoft 365 Assessment Tool </title>
+    <meta name="viewport" content="width=device-width">
+    <meta name="title" content="Page dependencies report: model sheet and tab sheet | Microsoft 365 Assessment Tool ">
+    <meta name="generator" content="docfx 2.56.5.0">
+    <meta name="description" content="The Microsoft 365 SharePoint Assessment tool is enabling various deprecation and adoption scenarios by enabling you to assess your tenant.">
+    <link rel="shortcut icon" href="https://c.s-microsoft.com/favicon.ico?v2">
+    <link rel="stylesheet" href="../styles/docfx.vendor.css">
+    <link rel="stylesheet" href="../styles/docfx.css">
+    <link rel="stylesheet" href="../styles/main.css">
+    <link href="https://fonts.googleapis.com/css?family=Roboto" rel="stylesheet"> 
+    <meta property="docfx:navrel" content="../toc.html">
+    <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    <meta property="docfx:newtab" content="true">
+  </head>  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+        
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+              <!--
+        <a class="navbar-brand" href="../index.html">
+          <img id="logo" class="svg" src="../logo.svg" alt="" >
+        </a>
+        -->
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <label class="glyphicon glyphicon-search" for="search-query"></label>
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>      </header>
+      <div class="container body-content">
+        
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first="First" data-prev="Previous" data-next="Next" data-last="Last"></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+        
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="">
+                  <div class="contribution-panel mobile-hide pull-right">
+                      <a href="https://github.com/pnp/pnpassessment/blob/main/docs/contributing/page-dependencies-power-bi-sheet.md/#L1" title="Improve this Doc" class="improve-doc-lg"><i class="glyphicon glyphicon-pencil"></i></a>
+                  </div>
+                    <h1 id="page-dependencies-report-model-sheet-and-tab-sheet">Page dependencies report: model sheet and tab sheet</h1>
+
+<p>This sheet describes the dedicated <strong><code>PageDependenciesReport.pbit</code></strong> template for <code>PageAnalysis</code> (<code>report --mode PageAnalysis</code>): the 8 tables, column types, relationships and measures of the model (sections 1 to 4), and each visual of both tabs plus the hidden hover tooltip page (section 5). <code>ClassicAssessmentReport.pbit</code> remains untouched for standard Classic tenant scans. The CSV files are described for users in <code>docs/classic/csv-classicdependency*.md</code> and <code>docs/classic/csv-classicpagedependencies.md</code>.</p>
+<p>Both copies of the dedicated template are byte-identical: <code>src/PnP.Scanning/Reports/Classic/PageDependenciesReport.pbit</code> and <code>src/PnP.Scanning/PnP.Scanning.Core/Scanners/Classic/PageDependenciesReport.pbit</code>. <code>PbitRewriteTests</code> checks the 8 tables, 6 relationships, measures, and visuals against this sheet, and verifies <code>ClassicAssessmentReport.pbit</code> carries no Page dependencies tables.</p>
+<p>Running <code>report --mode PageAnalysis</code> without <code>--id</code> compounds all compatible finished <code>PageAnalysis</code> assessments on disk (checking <code>InputVersion</code>, <code>AnalysisVersion</code>, <code>PatternVersion</code>, and committed digest), letting the latest compatible run win per listed <code>PageKey</code> and updating the export folder atomically so Power BI Desktop <strong>Refresh</strong> pulls in newly analyzed pages.</p>
+<p>To change the template in Power BI Desktop, open <code>PageDependenciesReport.pbit</code> against the synthetic sample files in <code>src/PnP.Scanning/Reports/Classic</code> (four listed pages on one invented site collection, with dependencies in all ten groups, every &quot;applies through&quot; value and several read states), then follow <code>src/PnP.Scanning/Reports/instructions for creating and updating power bi pbit files.md</code> to save it and replace both copies.</p>
+<h2 id="1-tables">1. Tables</h2>
+<p>One table per file, named like the file without <code>.csv</code>, as the other Classic tables are. Every query reads the file from the authoring folder, <code>q:\github\pnpassessment\src\PnP.Scanning\Reports\Classic\</code>, which <code>report</code> rewrites to the export folder, together with the delimiter.</p>
+<p>Each query follows this pattern; only the file name, the number of columns and the typed columns change:</p>
+<pre><code class="lang-text">let
+    Source = Csv.Document(File.Contents(&quot;q:\github\pnpassessment\src\PnP.Scanning\Reports\Classic\classicdependencies.csv&quot;),[Delimiter=&quot;,&quot;, Columns=19, Encoding=65001, QuoteStyle=QuoteStyle.Csv]),
+    #&quot;Promoted Headers&quot; = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),
+    #&quot;Replaced Value&quot; = Table.ReplaceValue(#&quot;Promoted Headers&quot;,&quot;&quot;,null,Replacer.ReplaceValue,{&quot;Length&quot;}),
+    #&quot;Changed Type&quot; = Table.TransformColumnTypes(#&quot;Replaced Value&quot;,{{&quot;Length&quot;, Int64.Type}}, &quot;en-US&quot;)
+in
+    #&quot;Changed Type&quot;
+</code></pre>
+<ul>
+<li><code>Encoding=65001</code>. The files are UTF-8. A level of &quot;Where it lives&quot; that does not apply holds <code>–</code>, and titles and URLs can hold any character. The older Classic tables read Windows-1252; these do not.</li>
+<li><code>QuoteStyle=QuoteStyle.Csv</code>. A value can hold commas, quotes and line breaks, for example a reference as written.</li>
+<li>Columns that can be empty are replaced with null before they are typed: an empty text does not convert to a number or a date.</li>
+<li>Every column not listed below is text, keys included. The date column is converted in its query with the <code>en-US</code> culture, as the template tests require of every date column (the model's <code>sourceQueryCulture</code> is already <code>en-US</code>).</li>
+<li><code>classicdependencies</code> adds nine computed columns in its query:
+<ul>
+<li><code>WhereItLives</code>: the levels <code>SiteUrl</code>, <code>WebUrl</code>, <code>Location</code>, <code>Item</code> and <code>Part</code> that apply, joined with <code>&gt;</code>.</li>
+<li><code>TypeDisplay</code>: combines <code>DependencyType</code> and distinct non-empty <code>TypeDetail</code> as <code>&lt;DependencyType&gt; (&lt;TypeDetail&gt;)</code> (for example <code>Web part (SiteFeedWebPart)</code> or <code>File (Script)</code>), falling back to <code>DependencyType</code>.</li>
+<li><code>DependencyUrl</code> (<code>dataCategory: WebUrl</code>): displays the C#-computed <code>Url</code> column from <code>classicdependencies.csv</code> (hidden <code>Url</code> source column) directly when non-empty, or <code>–</code> when the dependency has no navigable URL.</li>
+<li><code>LocationPathDisplay</code>: server-relative SharePoint path (or full URL for <code>External</code> items, and exact site-relative-resolved <code>webPath</code> for <code>Web</code> dependencies) so distinguishing paths appear without repeating the tenant hostname.</li>
+<li><code>DependencyLocation</code> (sorted by hidden <code>DependencyLocationOrder</code> <code>1..4</code>): friendly display labels for <code>Origin</code> (<code>On a listed page</code>, <code>SharePoint site</code>, <code>External host</code>, <code>SharePoint platform</code>).</li>
+<li><code>ReadStatusDisplay</code>: friendly display labels for <code>ReadState</code> (<code>NotRequested</code> → <code>Not requested</code>, <code>TooLarge</code> → <code>Size limit exceeded</code>; others unchanged).</li>
+<li><code>FileCustomizationDisplay</code>: friendly display labels for SharePoint's <code>CustomizedPageStatus</code> enum (<code>Uncustomized</code> → <code>Built-in (unmodified)</code>, <code>Customized</code> → <code>Built-in (customized)</code>, <code>None</code> → <code>Custom file</code>, blank for non-files).</li>
+<li><code>TreeItem</code> (hidden): globally case-insensitively unique, nonblank, progressively context-qualified label used across Tab 2's <code>Name (search)</code> slicer, inventory, and hover tooltip (<code>Name (item/location)</code> when unique, adding short web leaf, parent folder/site path, short GUID hint, and reserved-set deterministic <code>[n]</code> fallback only if still colliding).</li>
+</ul>
+</li>
+<li><code>classicdependencypages</code> adds <code>PageDisplay</code> (<code>PageUrl</code>, or <code>PageUrl (host)</code> when two hosts share a server-relative path), <code>PageReadStatusDisplay</code> (<code>NotRequested</code> → <code>Not requested</code>, <code>TooLarge</code> → <code>Size limit exceeded</code>), <code>PageWebUrl</code> (<code>dataCategory: WebUrl</code>), and <code>InboundLinkPages</code> (<code>Int64</code>, count of other listed classic pages linking to this page). Page type keeps the <code>ClassicPageRules</code> constants (<code>WikiPage</code>, <code>WebPartPage</code>, <code>PublishingPage</code>, <code>ASPXPage</code>, etc.) consistent with the Pages and ASPX tabs.</li>
+<li><code>classicpagedependencies</code> adds <code>AppliesThroughOrder</code> (hidden, <code>1</code> = <code>Page</code> … <code>6</code> = <code>Site collection</code>, Sort by column on <code>AppliesThrough</code>), <code>TreeOrder</code> (<code>Int64</code>, strict DFS parent-before-children pre-order index per page), <code>NodeDepth</code> (<code>Int64</code>, hidden, exact leaf depth <code>1..13</code>), <code>NodeRole</code> (hidden, single-word role <code>Root</code> | <code>Storage</code> | <code>Reference</code> | <code>Setting</code> | <code>Markup</code> | <code>Runtime</code>), stepped hierarchy columns <strong><code>L1..L13</code></strong> (each sorted by hidden global case-insensitive 1-to-1 dense rank <strong><code>L1Sort..L13Sort</code></strong> so <code>SortByColumn</code> never hits 1-to-many collisions across pages) with corresponding hidden <strong><code>L1Role..L13Role</code></strong> columns, plus hidden <code>TreeNode</code>, <code>TreeParentKey</code>, <code>TreeParentName</code>, and <code>TreePath</code> columns computed per page directly from <code>classicpagedependencies.csv</code>, <code>classicdependencies.csv</code>, and <code>classicdependencyreferences.csv</code>.
+<ul>
+<li><strong>SPOM + ASP.NET True-Containment Page Model (unflattened, zero compound <code>·</code> labels):</strong> Organizes every page into true object-model containment under <code>SPSite</code> (<code>Site Features</code>, <code>Site UserCustomActions</code>, <code>Root SPWeb</code> → <code>Master Page Gallery</code> → <code>Master Page Files</code> / <code>Publishing Page Layout Files</code> → <code>&lt;filename&gt;</code> → <code>Ghosted</code> / <code>Unghosted</code> / <code>Uploaded</code> → internal markup) and <code>SPWeb</code> (<code>Web Settings</code> [<code>Web Template</code>, <code>Master &amp; Layout Settings</code>, <code>Branding &amp; Script URLs</code>, <code>Navigation</code>], <code>Web Features</code>, <code>Web UserCustomActions</code>, <code>Data SPList</code> → <code>&lt;List&gt;</code> → <code>Views</code> / <code>Content Types</code> / <code>List Columns</code> / <code>List Custom Actions</code>, <code>Hosting SPList</code> → <code>&lt;Holding Library&gt;</code> → <code>Views</code> / <code>Content Types</code> / <code>List Columns</code> / <code>List Custom Actions</code>, and <code>ASPX Page</code> → <code>SPFile</code> [<code>&lt;page.aspx&gt;</code> → <code>Ghosted</code> / <code>Unghosted</code> / <code>Uploaded</code> → inline controls &amp; assets], <code>SPListItem</code> [<code>Rich Content</code> &amp; <code>Page Columns</code>], and <code>ASP.NET Runtime</code> [<code>Page Handler</code>, <code>Master Page Reference</code>, <code>Page Layout Reference</code>, and <code>SPWebPartManager</code> → <code>Web Part Zones</code> / <code>Web Parts</code> → <code>&lt;Web Part Type&gt;</code> → <code>&lt;Instance&gt;</code> → <code>Inline Markup</code> / referenced files]).</li>
+<li>Maps <code>SPCustomizedPageStatus</code> directly into the tree (<code>Uncustomized</code> → <code>Ghosted</code>, <code>Customized</code> → <code>Unghosted</code>, <code>None</code> → <code>Uploaded</code>; omitted when blank/unread) and uses explicit parent → child nodes with no parenthetical sub-types.</li>
+<li>Lazily skips grouping <code>classicdependencyreferences.csv</code> into <code>refsByTo</code> whenever all <code>Depth &gt; 1</code> rows already carry <code>ParentKey</code>.</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Table</th>
+<th>Columns</th>
+<th>Typed columns (empty to null first)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>classicdependencypages</code></td>
+<td>8</td>
+<td><code>DependencyCount</code> whole number</td>
+</tr>
+<tr>
+<td><code>classicdependencies</code></td>
+<td>19</td>
+<td><code>Length</code> whole number (empty to null); <code>Url</code> hidden text source column</td>
+</tr>
+<tr>
+<td><code>classicdependencyreferences</code></td>
+<td>10</td>
+<td><code>Line</code> whole number (empty to null)</td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td>6</td>
+<td><code>Depth</code> whole number</td>
+</tr>
+<tr>
+<td><code>classicdependencygroups</code></td>
+<td>3</td>
+<td><code>SortOrder</code> whole number</td>
+</tr>
+<tr>
+<td><code>classicdependencyrun</code></td>
+<td>9</td>
+<td><code>PatternVersion</code> and <code>ListedPages</code> whole numbers; <code>CollectedAtUtc</code> date/time with <code>en-US</code> (empty to null)</td>
+</tr>
+<tr>
+<td><code>classicdependencyrules</code></td>
+<td>11</td>
+<td>none</td>
+</tr>
+<tr>
+<td><code>classicdependencyfindings</code></td>
+<td>7</td>
+<td><code>Line</code> whole number (empty to null)</td>
+</tr>
+</tbody>
+</table>
+<p>Every Classic report writes all eight files, with their headers only when the assessment did not run <code>PageAnalysis</code>, so the tables load in every Classic report and are then empty.</p>
+<h2 id="2-relationships">2. Relationships</h2>
+<table>
+<thead>
+<tr>
+<th>From (one)</th>
+<th>To (many)</th>
+<th>Cross filter</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>classicdependencypages[PageKey]</code></td>
+<td><code>classicpagedependencies[PageKey]</code></td>
+<td>Single</td>
+</tr>
+<tr>
+<td><code>classicdependencies[DependencyKey]</code></td>
+<td><code>classicpagedependencies[DependencyKey]</code></td>
+<td>Both, so the Page slicer filters the Dependencies table</td>
+</tr>
+<tr>
+<td><code>classicdependencygroups[DependencyGroup]</code></td>
+<td><code>classicdependencies[DependencyGroup]</code></td>
+<td>Single</td>
+</tr>
+<tr>
+<td><code>classicdependencies[DependencyKey]</code></td>
+<td><code>classicdependencyreferences[ToKey]</code></td>
+<td>Single</td>
+</tr>
+<tr>
+<td><code>classicdependencies[DependencyKey]</code></td>
+<td><code>classicdependencyfindings[DependencyKey]</code></td>
+<td>Single</td>
+</tr>
+<tr>
+<td><code>classicdependencyrules[RuleId]</code></td>
+<td><code>classicdependencyfindings[RuleId]</code></td>
+<td>Single</td>
+</tr>
+</tbody>
+</table>
+<p>The new tables have no relationship to the older Classic tables. <code>classicdependencyrun</code> stands alone. <code>classicdependencyrules</code> and <code>classicdependencyfindings</code> are empty in this release; their relationships are there so a later release adds rows without changing the model.</p>
+<h2 id="3-measures">3. Measures</h2>
+<p>Each measure is on the table it counts, and each is a whole number. The four measures of the cards are 0 rather than blank when nothing is counted, so the cards of a report without page analysis show 0.</p>
+<table>
+<thead>
+<tr>
+<th>Table</th>
+<th>Measure</th>
+<th>Definition</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>classicdependencypages</code></td>
+<td><code>Listed pages</code></td>
+<td><code>COUNTROWS ( classicdependencypages ) + 0</code></td>
+</tr>
+<tr>
+<td><code>classicdependencypages</code></td>
+<td><code>Selected page type</code></td>
+<td><code>COALESCE ( SELECTEDVALUE ( classicdependencypages[PageType] ), &quot;–&quot; )</code></td>
+</tr>
+<tr>
+<td><code>classicdependencypages</code></td>
+<td><code>Selected page read state</code></td>
+<td><code>COALESCE ( SELECTEDVALUE ( classicdependencypages[PageReadStatusDisplay] ), &quot;–&quot; )</code></td>
+</tr>
+<tr>
+<td><code>classicdependencypages</code></td>
+<td><code>Inbound .aspx links</code></td>
+<td><code>IF ( HASONEVALUE ( classicdependencypages[PageKey] ), FORMAT ( SELECTEDVALUE ( classicdependencypages[InboundLinkPages] ) + 0, &quot;#,0&quot; ), &quot;–&quot; )</code></td>
+</tr>
+<tr>
+<td><code>classicdependencies</code></td>
+<td><code>Dependencies</code></td>
+<td><code>COUNTROWS ( classicdependencies ) + 0</code></td>
+</tr>
+<tr>
+<td><code>classicdependencies</code></td>
+<td><code>Shared dependencies</code></td>
+<td><code>COUNTROWS ( FILTER ( classicdependencies, [Used by] &gt;= 2 ) ) + 0</code></td>
+</tr>
+<tr>
+<td><code>classicdependencies</code></td>
+<td><code>Incomplete reads</code></td>
+<td><code>COUNTROWS ( FILTER ( classicdependencies, classicdependencies[ReadState] IN { &quot;Missing&quot;, &quot;Denied&quot;, &quot;Failed&quot;, &quot;TooLarge&quot; } ) ) + 0</code></td>
+</tr>
+<tr>
+<td><code>classicdependencies</code></td>
+<td><code>Selected dependency key</code> <em>(hidden)</em></td>
+<td><code>CALCULATE ( SELECTEDVALUE ( classicdependencies[DependencyKey] ), REMOVEFILTERS ( classicdependencypages ), REMOVEFILTERS ( classicpagedependencies[PageKey], classicpagedependencies[AppliesThrough], classicpagedependencies[AppliesThroughOrder], classicpagedependencies[Depth] ), REMOVEFILTERS ( classicdependencyreferences[ReferenceKey], classicdependencyreferences[FromKey], classicdependencyreferences[FromName], classicdependencyreferences[FoundIn], classicdependencyreferences[Attribute], classicdependencyreferences[ReferenceAsWritten], classicdependencyreferences[Line] ) )</code> (single helper resolving the selected dependency while preserving <code>L1..L13</code> drill-through filters)</td>
+</tr>
+<tr>
+<td><code>classicdependencies</code></td>
+<td><code>One dependency selected</code></td>
+<td><code>NOT ISBLANK ( [Selected dependency key] )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Used by</code></td>
+<td><code>IF ( COUNTROWS ( classicdependencies ) &gt; 0, VAR depKeys = VALUES ( classicdependencies[DependencyKey] ) RETURN CALCULATE ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ), REMOVEFILTERS ( classicpagedependencies ), classicpagedependencies[DependencyKey] IN depKeys ) + 0 )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Composition node</code></td>
+<td><code>IF ( COUNTROWS ( classicpagedependencies ) &gt; 0, ... )</code> — displays <code>TreeNode</code> (<code>└─ </code> indented label) and dynamically appends <code> (via &lt;TreeParentName&gt;)</code> whenever a slicer hides the row's direct parent (<code>ALLSELECTED ()</code> visibility check)</td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Pages using selected</code></td>
+<td><code>VAR selectedDep = [Selected dependency key] RETURN IF ( NOT ISBLANK ( selectedDep ), FORMAT ( CALCULATE ( DISTINCTCOUNT ( classicpagedependencies[PageKey] ), REMOVEFILTERS ( classicpagedependencies ), classicpagedependencies[DependencyKey] = selectedDep ) + 0, &quot;#,0&quot; ), &quot;–&quot; )</code> (counts all listed pages using the selected dependency even when drilled via <code>L1..L13</code>)</td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Page items</code></td>
+<td><code>IF ( COUNTROWS ( classicpagedependencies ) &gt; 0, DISTINCTCOUNT ( classicpagedependencies[DependencyKey] ) )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Item type</code></td>
+<td><code>IF ( COUNTROWS ( classicpagedependencies ) &gt; 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[TypeDisplay] ) ) )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Item location</code></td>
+<td><code>IF ( COUNTROWS ( classicpagedependencies ) &gt; 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[DependencyLocation] ) ) )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Item customized</code></td>
+<td><code>IF ( COUNTROWS ( classicpagedependencies ) &gt; 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[CustomizedPageStatus] ) ) )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Item read state</code></td>
+<td><code>IF ( COUNTROWS ( classicpagedependencies ) &gt; 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[ReadStatusDisplay] ) ) )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Item used by</code></td>
+<td><code>IF ( COUNTROWS ( classicpagedependencies ) &gt; 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), [Used by] ) )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Item ID</code></td>
+<td><code>IF ( COUNTROWS ( classicpagedependencies ) &gt; 0, IF ( ISINSCOPE ( classicdependencies[TreeItem] ), SELECTEDVALUE ( classicdependencies[DependencyKey] ) ) )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Page applies through</code></td>
+<td><code>IF ( COUNTROWS ( classicdependencypages ) &gt; 0, VAR selectedDep = [Selected dependency key] RETURN IF ( NOT ISBLANK ( selectedDep ), VAR rowPageKeys = VALUES ( classicdependencypages[PageKey] ) RETURN CALCULATE ( IF ( NOT ISEMPTY ( classicpagedependencies ), COALESCE ( CONCATENATEX ( FILTER ( VALUES ( classicpagedependencies[AppliesThrough] ), NOT ISBLANK ( classicpagedependencies[AppliesThrough] ) &amp;&amp; classicpagedependencies[AppliesThrough] &lt;&gt; &quot;&quot; ), classicpagedependencies[AppliesThrough], &quot;, &quot;, classicpagedependencies[AppliesThrough], ASC ), &quot;–&quot; ) ), REMOVEFILTERS ( classicpagedependencies ), classicpagedependencies[PageKey] IN rowPageKeys, classicpagedependencies[DependencyKey] = selectedDep ) ) )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Page depth</code></td>
+<td><code>IF ( COUNTROWS ( classicdependencypages ) &gt; 0, VAR selectedDep = [Selected dependency key] RETURN IF ( NOT ISBLANK ( selectedDep ), VAR rowPageKeys = VALUES ( classicdependencypages[PageKey] ) RETURN CALCULATE ( MIN ( classicpagedependencies[Depth] ), REMOVEFILTERS ( classicpagedependencies ), classicpagedependencies[PageKey] IN rowPageKeys, classicpagedependencies[DependencyKey] = selectedDep ) ) )</code></td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Matrix role</code>, <code>Matrix read status</code>, <code>Matrix pages using</code>, <code>Matrix URL</code>, <code>Matrix dependency ID</code></td>
+<td>SQLBI ragged-hierarchy Matrix measures (<code>BrowseDepth = ISINSCOPE(L1) + ... + ISINSCOPE(L13)</code> guarded by <code>BrowseDepth &gt; 0 &amp;&amp; BrowseDepth &lt;= MAX(NodeDepth)</code> so shallower branches never render <code>(Blank)</code> child rows); displays exact leaf attributes at <code>NodeDepth = BrowseDepth</code> and container <code>L{k}Role</code> on structural parent rows (<code>[Matrix pages using]</code> pins <code>classicdependencies[DependencyKey] = exactKey</code> so <code>[Used by]</code> stays exact across <code>REMOVEFILTERS(classicpagedependencies)</code>; <code>[Matrix URL]</code> carries <code>dataCategory: WebUrl</code> with <code>http://</code>/<code>https://</code> guard and renders as a clickable URL icon via visual <code>urlIcon: true</code>)</td>
+</tr>
+<tr>
+<td><code>classicpagedependencies</code></td>
+<td><code>Tooltip heading</code>, <code>Tooltip badge</code>, <code>Tooltip description</code>, <code>Tooltip scope and group</code>, <code>Tooltip footer</code>, <code>Tooltip body</code></td>
+<td>Contextual Microsoft Learn–grounded hover card measures used by the hidden <strong>Composition tooltip</strong> Report Page Tooltip across every <code>L1..L13</code> Matrix level via <code>ISINSCOPE</code> (concrete dependency details at <code>NodeDepth = BrowseDepth</code> and SPOM/ASP.NET container definitions on structural branch rows, guarded by <code>BrowseDepth &lt;= MAX(NodeDepth)</code>) as well as Tab 2's flat <strong>Dependency inventory</strong> rows (<code>BrowseDepth = 0</code> fallback on <code>classicdependencies[DependencyKey]</code> / <code>TreeItem</code>)</td>
+</tr>
+<tr>
+<td><code>classicdependencyreferences</code></td>
+<td><code>References</code></td>
+<td><code>IF ( COUNTROWS ( classicdependencyreferences ) &gt; 0, COUNTROWS ( classicdependencyreferences ) )</code></td>
+</tr>
+<tr>
+<td><code>classicdependencyreferences</code></td>
+<td><code>Selected references</code></td>
+<td><code>IF ( COUNTROWS ( classicdependencyreferences ) &gt; 0, IF ( [One dependency selected], COUNTROWS ( classicdependencyreferences ) ) )</code></td>
+</tr>
+<tr>
+<td><code>classicdependencyreferences</code></td>
+<td><code>References to selected</code></td>
+<td><code>VAR selectedDep = [Selected dependency key] RETURN IF ( NOT ISBLANK ( selectedDep ), FORMAT ( CALCULATE ( COUNTROWS ( classicdependencyreferences ), REMOVEFILTERS ( classicpagedependencies ), classicdependencyreferences[ToKey] = selectedDep ) + 0, &quot;#,0&quot; ), &quot;–&quot; )</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>Used by</code> counts the listed pages that use a dependency whichever page the Page slicer selects: with one page selected, the Dependencies table lists that page's dependencies, and <code>Used by</code> still says how many of the listed pages use each. <code>Shared dependencies</code> follows it: with one page selected, it counts that page's dependencies that another listed page uses too.</p>
+<p><code>Used by</code> is blank for a dependency the slicers leave out, and 0 for a dependency that no listed page uses, such as the row of a listed page that no other listed page uses. A table lists a row while one of its measures has a value. Without the test on <code>classicdependencies</code>, <code>Used by</code> would have a value for every dependency, because it removes the filter of the Page slicer, and the Dependencies table would list every dependency of the run with one page selected. The test is on <code>classicdependencies</code> because the Page slicer reaches it through <code>classicpagedependencies</code>, the relationship that filters in both directions. A report without page analysis has no dependency, so <code>Used by</code> is blank and the table is empty.</p>
+<p><code>References</code> and <code>Selected references</code> count the references a row of the <strong>References to this dependency</strong> table stands for (<code>Selected references</code> stays blank until <code>[One dependency selected]</code> is true). The table groups its rows by what it shows, so two references written alike on one line, or by two dependencies with the same name, are one row with <code>References</code> 2.</p>
+<p><code>Dependencies</code> counts every row matching the current slicers, the listed pages included: each listed page is a row of the group <code>Page</code>, with its read state. <code>Incomplete reads</code> counts only dependencies with <code>ReadState</code> in <code>{ Missing, Denied, Failed, TooLarge }</code> (excluding intentionally <code>NotRequested</code> platform or external references).</p>
+<h2 id="4-values-the-slicers-show">4. Values the slicers show</h2>
+<table>
+<thead>
+<tr>
+<th>Column</th>
+<th>Values</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>DependencyGroup</code></td>
+<td>The ten groups of <code>classicdependencygroups</code>, ordered by <code>SortOrder</code> (set &quot;Sort by column&quot; on <code>DependencyGroup</code>)</td>
+</tr>
+<tr>
+<td><code>DependencyLocation</code></td>
+<td><code>On a listed page</code>, <code>SharePoint site</code>, <code>External host</code>, <code>SharePoint platform</code> (ordered by <code>DependencyLocationOrder</code>)</td>
+</tr>
+<tr>
+<td><code>SnapshotScope</code></td>
+<td><code>Page &amp; custom</code>, <code>Container background</code> (ordered by <code>SnapshotScopeOrder</code>); classifies <code>Feature</code> rows and uncustomized OOB <code>Content type</code> / <code>List view</code> rows (no outgoing non-<code>SharePoint</code> reference) as <code>Container background</code></td>
+</tr>
+<tr>
+<td><code>ReadStatusDisplay</code></td>
+<td><code>Complete</code>, <code>Missing</code>, <code>Denied</code>, <code>Size limit exceeded</code>, <code>Failed</code>, <code>Not requested</code></td>
+</tr>
+<tr>
+<td><code>AppliesThrough</code></td>
+<td><code>Page</code>, <code>Page layout</code>, <code>Master page</code>, <code>List or library</code>, <code>Web</code>, <code>Site collection</code> (ordered by <code>AppliesThroughOrder</code>)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="5-the-two-tabs">5. The two tabs</h2>
+<p>The feature provides two tabs following the ASPX tab, reflecting two distinct workflows: breaking down one listed page, and inspecting one shared dependency across all listed pages. Neither tab shares filters with the older Classic tabs.</p>
+<h3 id="51-tab-1-page-dependencies-preview">5.1 Tab 1: Page dependencies (preview)</h3>
+<p>Title: <strong>Page dependencies (preview)</strong> (directly after ASPX). Single-page page-first composition perspective.</p>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Visual</th>
+<th>Title</th>
+<th>Fields and settings</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Top left</td>
+<td>Text box</td>
+<td></td>
+<td><code>#118dff</code> 14pt bold heading, concise subtitle, and note explaining default exclusions (<code>Container background</code>, <code>SharePoint platform</code>)</td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>Page type</td>
+<td><code>[Selected page type]</code> (<code>WikiPage</code>, <code>WebPartPage</code>, etc.)</td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>Page read status</td>
+<td><code>[Selected page read state]</code></td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>Inbound .aspx links</td>
+<td><code>[Inbound .aspx links]</code> (count of other analyzed classic pages linking to the selected page)</td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>Dependencies shown</td>
+<td><code>[Dependencies]</code></td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>Shared (2+ pages)</td>
+<td><code>[Shared dependencies]</code></td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>Incomplete reads</td>
+<td><code>[Incomplete reads]</code> (<code>Missing</code>, <code>Denied</code>, <code>Failed</code>, <code>TooLarge</code>; excludes <code>NotRequested</code>)</td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Slicer, searchable drop-down (single select)</td>
+<td>Page URL</td>
+<td><code>classicdependencypages[PageDisplay]</code>, <code>singleSelect: true</code>, <code>strictSingleSelect: true</code></td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Table (single-cell icon link)</td>
+<td>Open</td>
+<td><code>classicdependencypages[PageWebUrl]</code> (<code>dataCategory: WebUrl</code>, <code>urlIcon: true</code>) — O(1) lookup of <code>[PageKey]</code> into <code>classicdependencies[Url]</code>; single-click jump to open the currently selected scanned page in the browser</td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Slicer, drop-down</td>
+<td>Dependency group</td>
+<td><code>classicdependencygroups[DependencyGroup]</code>, ordered by <code>SortOrder</code></td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Slicer, drop-down</td>
+<td>Dependency location</td>
+<td><code>classicdependencies[DependencyLocation]</code>, ordered by <code>DependencyLocationOrder</code>; excludes <code>SharePoint platform</code> by default</td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Slicer, drop-down</td>
+<td>Snapshot scope</td>
+<td><code>classicdependencies[SnapshotScope]</code>, ordered by <code>SnapshotScopeOrder</code>; excludes <code>Container background</code> (<code>Feature</code>, plus uncustomized OOB <code>Content type</code> and <code>List view</code> rows) by default — check <code>Container background</code> to inspect the full container snapshot</td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Slicer, drop-down</td>
+<td>Dependency read status</td>
+<td><code>classicdependencies[ReadStatusDisplay]</code></td>
+</tr>
+<tr>
+<td>Main (full width)</td>
+<td>Matrix (<code>pivotTable</code>, stepped layout with <code>+/-</code> expand/collapse icons)</td>
+<td>Page composition</td>
+<td>Rows: <code>L1..L13</code> (stepped unflattened SPOM + ASP.NET true-containment hierarchy, sorted globally 1-to-1 by <code>L1Sort..L13Sort</code>, SQLBI ragged guard <code>BrowseDepth &lt;= MAX(NodeDepth)</code> hiding <code>(Blank)</code> child rows). Values: <code>[Matrix role]</code> as &quot;Role&quot; (<code>Root</code> | <code>Storage</code> | <code>Reference</code> | <code>Setting</code> | <code>Markup</code> | <code>Runtime</code>), <code>[Matrix read status]</code> as &quot;Read status&quot;, <code>[Matrix pages using]</code> as &quot;Pages using&quot;, <code>[Matrix URL]</code> as clickable URL icon (&quot;URL&quot;, <code>dataCategory: WebUrl</code>, <code>urlIcon: true</code>), <code>[Matrix dependency ID]</code> as &quot;Dependency ID&quot;. Bound to the hidden <strong>Composition tooltip</strong> Report Page Tooltip (<code>visualTooltip.type = 'Canvas'</code>)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="52-tab-2-dependency-details-preview">5.2 Tab 2: Dependency details (preview)</h3>
+<p>Title: <strong>Dependency details (preview)</strong> (directly after Page dependencies). Native Drillthrough destination (<code>pods</code> binding on <code>classicdependencies[DependencyKey]</code> and <code>classicpagedependencies[L1..L13]</code> so right-clicking any row header or value cell in Tab 1's Matrix offers Drill through, <code>Keep all filters: Off</code>) and standalone dependency lookup.</p>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Visual</th>
+<th>Title</th>
+<th>Fields and settings</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Top left</td>
+<td>Text box</td>
+<td></td>
+<td><code>#118dff</code> 14pt bold heading, subtitle, and browse/search/drillthrough instruction</td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>Listed pages</td>
+<td><code>[Listed pages]</code></td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>Dependencies shown</td>
+<td><code>[Dependencies]</code> (cross-filtering from Dependency inventory disabled via section <code>relationships</code> <code>NoFilter</code> so selecting a row keeps the filtered inventory total)</td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>Pages using selected</td>
+<td><code>[Pages using selected]</code> (<code>–</code> until one dependency is selected, whole integer when selected)</td>
+</tr>
+<tr>
+<td>Top right</td>
+<td>Card</td>
+<td>References to selected</td>
+<td><code>[References to selected]</code> (<code>–</code> until one dependency is selected, whole integer when selected)</td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Slicer, searchable drop-down</td>
+<td>Name (search)</td>
+<td><code>classicdependencies[TreeItem]</code>, <code>selfFilterEnabled: true</code></td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Slicer, searchable drop-down</td>
+<td>Dependency ID (search or paste)</td>
+<td><code>classicdependencies[DependencyKey]</code>, <code>selfFilterEnabled: true</code></td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Slicer, drop-down</td>
+<td>Dependency group</td>
+<td><code>classicdependencygroups[DependencyGroup]</code>, ordered by <code>SortOrder</code></td>
+</tr>
+<tr>
+<td>Top</td>
+<td>Slicer, drop-down</td>
+<td>Dependency location</td>
+<td><code>classicdependencies[DependencyLocation]</code> (all locations included by default so drilled-through or pasted platform IDs are always visible)</td>
+</tr>
+<tr>
+<td>Upper (full width)</td>
+<td>Table</td>
+<td>Dependency inventory</td>
+<td><code>TreeItem</code> as &quot;Name&quot;, <code>[Used by]</code> as &quot;Pages using&quot;, <code>TypeDisplay</code> as &quot;Type&quot;, <code>DependencyLocation</code> as &quot;Dependency location&quot;, <code>ReadStatusDisplay</code> as &quot;Read status&quot;, <code>FileCustomizationDisplay</code> as &quot;File customization&quot;, <code>LocationPathDisplay</code> as &quot;Location path&quot;, <code>DependencyUrl</code> as clickable URL icon (&quot;URL&quot;, <code>urlIcon: true</code>), <code>DependencyKey</code> as &quot;Dependency ID&quot;. Sorted by <code>DependencyLocation</code> ascending (<code>On a listed page</code> → <code>SharePoint site</code> → <code>External host</code> → <code>SharePoint platform</code>), then <code>[Used by]</code> descending, then <code>TreeItem</code> ascending</td>
+</tr>
+<tr>
+<td>Bottom left</td>
+<td>Table</td>
+<td>Pages using this dependency</td>
+<td><code>classicdependencypages[PageDisplay]</code> as &quot;Page URL&quot; (<code>wordWrap: true</code>), <code>classicdependencypages[PageType]</code> as &quot;Page type&quot;, <code>[Page applies through]</code> as &quot;Applies through&quot;, <code>[Page depth]</code> as &quot;Depth&quot; (blank until one dependency is selected; resolves across all listed pages even under <code>L1..L13</code> drill-through; cross-filtering out to the cards, inventory, and references tables disabled via section <code>relationships</code> <code>NoFilter</code> so clicking a page row never blanks Tab 2 under <code>L1..L13</code> drill-through)</td>
+</tr>
+<tr>
+<td>Bottom right</td>
+<td>Table</td>
+<td>References to this dependency</td>
+<td><code>classicdependencyreferences[FromName]</code> as &quot;Source&quot;, <code>FoundIn</code> as &quot;Found in&quot;, <code>Attribute</code> as &quot;Attribute&quot;, <code>[Selected references]</code> as &quot;References&quot; (blank until one dependency is selected), <code>Line</code> as &quot;Line&quot;, <code>ReferenceAsWritten</code> as &quot;Reference text&quot; (<code>wordWrap: true</code>)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="53-hidden-report-page-tooltip-composition-tooltip">5.3 Hidden Report Page Tooltip: Composition tooltip</h3>
+<p>Title: <strong>Composition tooltip</strong> (<code>ReportSectionCompositionTooltip</code>, hidden in View mode, <code>410 × 250</code> ActualSize, <code>type: 1</code>, bound via <code>PodCompositionTooltip</code> <code>type: 2</code>). Attached via <code>vcObjects.visualTooltip</code> (<code>type: 'Canvas'</code>) to Tab 1's <strong>Page composition</strong> matrix and Tab 2's <strong>Dependency inventory</strong> table. Displays Microsoft Learn–grounded definitions on hover for every SPOM + ASP.NET structural container level on Tab 1 and all 21 individual <strong>Dependency type</strong> items across both Tab 1 and Tab 2.</p>
+<p>Both tabs and the hover tooltip state facts only. No title, column name, tooltip or value on either tab says whether a page or dependency is fit for anything.</p>
+</article>
+          </div>
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+              </nav>
+            </div>
+          </div>        </div>
+      </div>
+      
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+            <span>Microsoft 365 Assessment Tool<br>Generated by <strong><a href='https://dotnet.github.io/docfx' alt='Doc FX Website'>DocFX</a></strong> with <strong><a href='https://ovasquez.github.io/docfx-material' alt='DocFx Material Theme'>Material UI</a></strong></span>
+            
+          </div>
+        </div>
+      </footer>    </div>
+    
+    <script type="text/javascript" src="../styles/docfx.vendor.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>  </body>
+</html>

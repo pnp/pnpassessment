@@ -140,6 +140,14 @@
 <td>Include the classic page scan in a classic assessment. When <code>--classicinclude</code> is omitted all classic components are included.</td>
 </tr>
 <tr>
+<td><code>--classicinclude PageAnalysis</code></td>
+<td>Preview. Analyze the pages listed in <code>--pagesfile</code> and what they are built from, for the <strong>Page dependencies (preview)</strong> tab. It is a component of <code>--mode classic</code> only. It runs on its own: it is not included when <code>--classicinclude</code> is omitted, and it cannot be combined with other classic components, <code>--siteslist</code>, <code>--sitesfile</code>, <code>--exportwebpartproperties</code>, <code>--skipusageinformation</code>, <code>--auditlogwindowdays</code>, <code>--skipuserinformation</code>, <code>--homepageonly</code> or <code>--excludesitetemplates</code>. See <a href="page-dependencies.html">Page dependencies (preview)</a>.</td>
+</tr>
+<tr>
+<td><code>--pagesfile</code></td>
+<td>Preview. Text file with the classic pages to analyze: one absolute page URL per line. Requires <code>--classicinclude PageAnalysis</code>.</td>
+</tr>
+<tr>
 <td><code>--exportwebpartproperties</code></td>
 <td>Also export each web part's properties (as JSON) into the per-web-part inventory. Off by default to keep the export compact.</td>
 </tr>
