@@ -749,6 +749,97 @@ public sealed class PageDependenciesScaleTests
     }
 
     /// <summary>
+    /// ResolveEphemeralDbPath handles missing/root/trailing-slash paths and, on Windows, falls back to the parent
+    /// (when allowed) or system temp instead of pushing native sqlite3_open_v2 past MAX_PATH (SQLite Error 14).
+    /// </summary>
+    [Fact]
+    public void ResolveEphemeralDbPath_avoids_windows_max_path_overflow_on_deep_directories()
+    {
+        static string PadToLength(string baseDir, int targetLength)
+        {
+            string current = baseDir;
+            int index = 0;
+            while (current.Length < targetLength)
+            {
+                int remaining = targetLength - current.Length - 1;
+                if (remaining <= 0)
+                    break;
+                int segLen = Math.Min(remaining, 48);
+                current = Path.Combine(current, new string((char)('a' + (index++ % 26)), segLen));
+            }
+
+            return current;
+        }
+
+        string tempDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+        string root = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "pnp-dp-" + Guid.NewGuid().ToString("N")[..8]));
+        string missing = Path.Combine(root, "does-not-exist");
+
+        // Null, whitespace, and non-existent preferred directories fall back to system temp.
+        Assert.Equal(tempDir, Path.GetDirectoryName(SqliteWalkStore.ResolveEphemeralDbPath(null, "pw-")));
+        Assert.Equal(tempDir, Path.GetDirectoryName(SqliteWalkStore.ResolveEphemeralDbPath("   ", "pw-")));
+        Assert.Equal(tempDir, Path.GetDirectoryName(SqliteWalkStore.ResolveEphemeralDbPath(missing, "pw-")));
+
+        // Drive/filesystem root keeps short paths on the root and handles null parent cleanly when oversized on Windows.
+        string? pathRoot = Path.GetPathRoot(root);
+        Assert.False(string.IsNullOrEmpty(pathRoot));
+        Assert.Equal(pathRoot, Path.GetDirectoryName(SqliteWalkStore.ResolveEphemeralDbPath(pathRoot, ".m-", allowParentFallback: true)));
+        if (OperatingSystem.IsWindows())
+        {
+            string rootOverflow = SqliteWalkStore.ResolveEphemeralDbPath(pathRoot, new string('p', 230), allowParentFallback: true);
+            Assert.Equal(tempDir, Path.GetDirectoryName(rootOverflow));
+        }
+
+        // Size directories relative to root so Directory.CreateDirectory stays below Win32's 247-char limit even when
+        // LongPathsEnabled=0 while deterministically crossing the 240-char SQLite path budget.
+        string parentDir = PadToLength(root, 195);
+        string stagingDir = Path.Combine(parentDir, ".staging-" + new string('s', 32));
+        string deepParent = PadToLength(parentDir, 226);
+        string deepLeaf = Path.Combine(deepParent, "leaf");
+        Directory.CreateDirectory(stagingDir);
+        Directory.CreateDirectory(deepLeaf);
+        try
+        {
+            string fromStaging = SqliteWalkStore.ResolveEphemeralDbPath(stagingDir, ".m-", allowParentFallback: true);
+            string fromStagingSlash = SqliteWalkStore.ResolveEphemeralDbPath(
+                stagingDir + Path.DirectorySeparatorChar, ".m-", allowParentFallback: true);
+            string noParentFallback = SqliteWalkStore.ResolveEphemeralDbPath(stagingDir, "pw-", allowParentFallback: false);
+            string fromDeepLeaf = SqliteWalkStore.ResolveEphemeralDbPath(deepLeaf, ".m-", allowParentFallback: true);
+
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.True(fromStaging.Length <= 240, $"Expected <= 240 chars, got {fromStaging.Length}: {fromStaging}");
+                Assert.Equal(parentDir, Path.GetDirectoryName(fromStaging));
+                Assert.Equal(parentDir, Path.GetDirectoryName(fromStagingSlash));
+                Assert.Equal(tempDir, Path.GetDirectoryName(noParentFallback));
+                Assert.True(fromDeepLeaf.Length <= 240, $"Expected <= 240 chars, got {fromDeepLeaf.Length}: {fromDeepLeaf}");
+                Assert.Equal(tempDir, Path.GetDirectoryName(fromDeepLeaf));
+            }
+            else
+            {
+                Assert.Equal(stagingDir, Path.GetDirectoryName(fromStaging));
+                Assert.Equal(stagingDir, Path.GetDirectoryName(fromStagingSlash));
+                Assert.Equal(stagingDir, Path.GetDirectoryName(noParentFallback));
+                Assert.Equal(deepLeaf, Path.GetDirectoryName(fromDeepLeaf));
+            }
+
+            string walkDbPath;
+            using (SqliteWalkStore walkStore = new(ReferencePatterns.Embedded, deepLeaf))
+            {
+                walkDbPath = walkStore.DatabasePath;
+                Assert.True(File.Exists(walkDbPath));
+            }
+
+            Assert.False(File.Exists(walkDbPath));
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+            catch { }
+        }
+    }
+
+    /// <summary>
     /// ReadNextPageWave paginates cleanly with zero skips or duplicates across both single-site (> maxPages) and
     /// many-site (> maxSitePrefixes) boundaries with identical wave splits in InMemoryWalkStore and SqliteWalkStore.
     /// </summary>

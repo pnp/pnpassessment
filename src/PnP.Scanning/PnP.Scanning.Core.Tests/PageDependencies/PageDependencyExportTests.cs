@@ -118,6 +118,7 @@ public sealed class PageDependencyExportTests(ScanContextFixture fixture) : ICla
         Assert.Equal(3, summary.ListedPages);
         Assert.Equal(1, summary.SupersededPages);
         Assert.Empty(summary.Skipped);
+        Assert.Empty(Directory.GetFiles(exportDir, "*.db"));
 
         // About was analyzed in both Run 1 and Run 2 -> Run 2 wins for About, Run 1 remains for Home.
         List<string> pageLines = Read(exportDir, DependencyTables.PagesFile).Lines;
@@ -1173,8 +1174,8 @@ public sealed class PageDependencyExportTests(ScanContextFixture fixture) : ICla
         string directOut = Path.Combine(data.DirectoryPath, "direct");
         string writeAsyncOut = await ExportAsync(data, id, "write-async");
 
-        // Snapshot existing merge sqlite files in %TEMP% (should never gain any during single-run export).
-        HashSet<string> tempBefore = Directory.GetFiles(Path.GetTempPath(), "pnp-pageanalysis-merge-*.sqlite")
+        // Snapshot existing ephemeral merge db files in %TEMP% (should never gain any during single-run export).
+        HashSet<string> tempBefore = Directory.GetFiles(Path.GetTempPath(), ".m-*.db")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         ReportManager.PageAnalysisExportSummary summary = await ReportManager.ExportPageAnalysisReportAsync(
@@ -1185,9 +1186,10 @@ public sealed class PageDependencyExportTests(ScanContextFixture fixture) : ICla
             default,
             includePowerBiReport: true);
 
-        HashSet<string> tempAfter = Directory.GetFiles(Path.GetTempPath(), "pnp-pageanalysis-merge-*.sqlite")
+        HashSet<string> tempAfter = Directory.GetFiles(Path.GetTempPath(), ".m-*.db")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         Assert.Empty(tempAfter.Except(tempBefore, StringComparer.OrdinalIgnoreCase));
+        Assert.Empty(Directory.GetFiles(directOut, "*.db"));
         Assert.Empty(Directory.GetFiles(directOut, "*.sqlite"));
 
         Assert.Equal(1, summary.IncludedRuns);
@@ -1260,6 +1262,7 @@ public sealed class PageDependencyExportTests(ScanContextFixture fixture) : ICla
         List<string> parents = Values(directOut, DependencyTables.PageDependenciesFile, nameof(PageDependencyRow.ParentKey));
         Assert.NotEmpty(parents);
         Assert.Equal(pages, parents);
+        Assert.Empty(Directory.GetFiles(directOut, "*.db"));
         Assert.Empty(Directory.GetFiles(directOut, "*.sqlite"));
     }
 

@@ -91,12 +91,10 @@ internal static class PageDependencyExport
             return directResult;
         }
 
-        // Keep the ephemeral merge database on the export volume (inside the staging/output folder and deleted before
-        // returning) so --path on a large drive is never bounded by the system temp drive.
+        // Keep the ephemeral merge database on the export volume (deleted before returning) so --path on a large
+        // drive is never bounded by the system temp drive, while respecting Windows MAX_PATH limits for native SQLite.
         Directory.CreateDirectory(folder);
-        string mergeDbPath = Path.Combine(
-            folder,
-            ".pnp-pageanalysis-merge-" + Guid.NewGuid().ToString("N") + ".sqlite");
+        string mergeDbPath = SqliteWalkStore.ResolveEphemeralDbPath(folder, ".m-", allowParentFallback: true);
 
         try
         {

@@ -35,10 +35,7 @@ internal sealed class SqliteWalkStore : IWalkStore
     internal SqliteWalkStore(ReferencePatterns patterns, string? workingDirectory = null)
     {
         this.patterns = patterns;
-        string baseDir = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
-            ? workingDirectory
-            : Path.GetTempPath();
-        dbPath = Path.Combine(baseDir, "pnp-pagewalk-" + Guid.NewGuid().ToString("N") + ".sqlite");
+        dbPath = ResolveEphemeralDbPath(workingDirectory, "pw-");
         string cs = new SqliteConnectionStringBuilder
         {
             DataSource = dbPath,
@@ -1115,6 +1112,35 @@ internal sealed class SqliteWalkStore : IWalkStore
                 DeleteSqliteFile(dbPath);
             }
         }
+    }
+
+    internal static string ResolveEphemeralDbPath(string? preferredDirectory, string prefix, bool allowParentFallback = false)
+    {
+        // Keep paths comfortably under Windows MAX_PATH (260) including -journal/-wal sidecar suffixes so native
+        // sqlite3_open_v2 never fails with SQLite Error 14 on deep directories while staying on the target volume
+        // whenever possible.
+        const int maxWindowsDbPathLength = 240;
+        string fileName = prefix + Guid.NewGuid().ToString("N")[..12] + ".db";
+        if (!string.IsNullOrWhiteSpace(preferredDirectory) && Directory.Exists(preferredDirectory))
+        {
+            string fullPreferred = Path.GetFullPath(preferredDirectory);
+            string candidate = Path.Combine(fullPreferred, fileName);
+            if (!OperatingSystem.IsWindows() || candidate.Length <= maxWindowsDbPathLength)
+                return candidate;
+
+            if (allowParentFallback)
+            {
+                string? parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(fullPreferred));
+                if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent))
+                {
+                    string parentCandidate = Path.Combine(parent, fileName);
+                    if (parentCandidate.Length <= maxWindowsDbPathLength)
+                        return parentCandidate;
+                }
+            }
+        }
+
+        return Path.Combine(Path.GetTempPath(), fileName);
     }
 
     internal static void DeleteSqliteFile(string path)
