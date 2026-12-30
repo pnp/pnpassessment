@@ -1,6 +1,8 @@
 #nullable enable
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using CsvHelper;
 using CsvHelper.Configuration;
 using Microsoft.Data.Sqlite;
@@ -567,6 +569,341 @@ public sealed class PageDependenciesScaleTests
 
         Assert.NotNull(walkDbPath);
         Assert.False(File.Exists(walkDbPath));
+    }
+
+    /// <summary>
+    /// Regression for PR #198 review #1: evicting a page's scanned references from SqliteWalkStore's LRU scan cache
+    /// and reloading them from JSON must not double-count Value == AsWritten in ReferenceChars or flip a Complete
+    /// page to TooLarge.
+    /// </summary>
+    [Fact]
+    public async Task SqliteWalkStore_scan_cache_eviction_preserves_reference_char_budget_and_links()
+    {
+        const int targetLinks = 1500;
+        const int evictorPages = 49;
+        const int imagesPerEvictor = 15;
+
+        string targetUrl = "https://contoso.sharepoint.com/sites/evict/SitePages/zzz-target.aspx";
+        // Plain .aspx hrefs (~203 chars each): 1,500 * ~217 chars ~= 325 KiB (< 512 KiB once; > 512 KiB if double-counted).
+        string pad = new('a', 148);
+        StringBuilder targetHtml = new();
+        for (int i = 0; i < targetLinks; i++)
+            targetHtml.Append($"<a href=\"https://contoso.sharepoint.com/sites/evict/SitePages/{pad}{i:D4}.aspx\">L</a>\n");
+
+        EvictionBudgetFake reads = new(targetUrl, targetHtml.ToString(), evictorPages, imagesPerEvictor);
+
+        async Task<(ReadState State, HashSet<string> Links)> RunAsync(IEnumerable<string> urls)
+        {
+            MemoryReadStore store = new();
+            SnapshotSource source = new(store, reads);
+            DependencyWalk walk = new(source, storeFactory: p => new SqliteWalkStore(p));
+            DependencyGraph graph = await walk.RunAsync(urls, CancellationToken.None);
+            ListedPage target = graph.Pages.Single(p => p.PageKey == DependencyKey.File("contoso.sharepoint.com", "/sites/evict/SitePages/zzz-target.aspx"));
+            HashSet<string> links = graph.PageDependencies
+                .Where(pd => pd.PageKey == target.PageKey)
+                .Select(pd => pd.DependencyKey.Value)
+                .Where(k => k.Contains(pad, StringComparison.Ordinal))
+                .ToHashSet(StringComparer.Ordinal);
+            return (target.ReadState, links);
+        }
+
+        (ReadState aloneState, HashSet<string> aloneLinks) = await RunAsync([targetUrl]);
+        (ReadState evictedState, HashSet<string> evictedLinks) = await RunAsync(reads.EvictorUrls.Concat([targetUrl]));
+
+        Assert.Equal(ReadState.Complete, aloneState);
+        Assert.Equal(targetLinks, aloneLinks.Count);
+        Assert.Equal(aloneState, evictedState);
+        Assert.Equal(aloneLinks, evictedLinks);
+    }
+
+    /// <summary>
+    /// Regression for PR #198 review #2: TryFindSiteUrl resolves the longest matching site ancestor in O(depth)
+    /// without scanning all scopes, preserving root-site exclusions for /sites/ and /teams/ across 10,000 sites.
+    /// </summary>
+    [Fact]
+    public void TryFindSiteUrl_matches_longest_ancestor_and_preserves_root_exclusions()
+    {
+        static PageScope MakeScope(string host, string sitePath)
+        {
+            string url = sitePath == "/" ? $"https://{host}" : $"https://{host}{sitePath}";
+            return new PageScope(host, url, sitePath, Guid.NewGuid(), Guid.NewGuid(), sitePath, "/", null, null, null);
+        }
+
+        foreach (Func<IWalkStore> factory in new Func<IWalkStore>[]
+                 {
+                     () => new InMemoryWalkStore(ReferencePatterns.Embedded),
+                     () => new SqliteWalkStore(ReferencePatterns.Embedded)
+                 })
+        {
+            using IWalkStore store = factory();
+            store.BeginBatch();
+            void Register(string pagePath, string sitePath)
+            {
+                DependencyKey k = DependencyKey.File("contoso.sharepoint.com", pagePath);
+                store.AddListedPage(k, "https://contoso.sharepoint.com" + pagePath, pagePath);
+                store.UpdateListedPageRead(k, MakeScope("contoso.sharepoint.com", sitePath), SourceFacts.None, ReadState.Complete);
+            }
+
+            Register("/SitePages/Root.aspx", "/");
+            Register("/sites/a/SitePages/Home.aspx", "/sites/a");
+            Register("/sites/a/sub/SitePages/Home.aspx", "/sites/a/sub");
+            store.CommitBatch();
+
+            Assert.Equal("https://contoso.sharepoint.com", store.TryFindSiteUrl("contoso.sharepoint.com", "/SiteAssets/logo.png"));
+            Assert.Equal("https://contoso.sharepoint.com", store.TryFindSiteUrl("CONTOSO.SHAREPOINT.COM", "/"));
+            Assert.Equal("https://contoso.sharepoint.com", store.TryFindSiteUrl("contoso.sharepoint.com", "/sites"));
+            Assert.Null(store.TryFindSiteUrl("contoso.sharepoint.com", "/sites/unlisted/a.js"));
+            Assert.Null(store.TryFindSiteUrl("contoso.sharepoint.com", "/teams/unlisted/a.js"));
+            Assert.Null(store.TryFindSiteUrl("contoso.sharepoint.com", "/sites/ab/a.js"));
+            Assert.Equal("https://contoso.sharepoint.com/sites/a", store.TryFindSiteUrl("contoso.sharepoint.com", "/sites/a"));
+            Assert.Equal("https://contoso.sharepoint.com/sites/a", store.TryFindSiteUrl("contoso.sharepoint.com", "/sites/a/SiteAssets/x.js"));
+            Assert.Equal("https://contoso.sharepoint.com/sites/a/sub", store.TryFindSiteUrl("contoso.sharepoint.com", "/sites/a/sub/SiteAssets/y.js"));
+            Assert.Null(store.TryFindSiteUrl("other.sharepoint.com", "/SiteAssets/logo.png"));
+        }
+
+        // Scale sanity: 10,000 site collections on one host + 10,000 lookups must finish quickly via indexed lookup.
+        using SqliteWalkStore largeStore = new(ReferencePatterns.Embedded);
+        largeStore.BeginBatch();
+        for (int i = 0; i < 10_000; i++)
+        {
+            string sp = $"/sites/site{i:D5}";
+            string pp = sp + "/SitePages/Home.aspx";
+            DependencyKey k = DependencyKey.File("contoso.sharepoint.com", pp);
+            largeStore.AddListedPage(k, "https://contoso.sharepoint.com" + pp, pp);
+            largeStore.UpdateListedPageRead(k, MakeScope("contoso.sharepoint.com", sp), SourceFacts.None, ReadState.Complete);
+        }
+
+        largeStore.CommitBatch();
+
+        Stopwatch sw = Stopwatch.StartNew();
+        for (int i = 0; i < 10_000; i++)
+        {
+            string? resolved = largeStore.TryFindSiteUrl("contoso.sharepoint.com", $"/sites/site{i:D5}/SiteAssets/app.js");
+            Assert.Equal($"https://contoso.sharepoint.com/sites/site{i:D5}", resolved);
+        }
+
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"10,000 indexed site lookups took {sw.Elapsed}");
+    }
+
+    /// <summary>
+    /// Duplicate listed page URLs differing only in casing must yield identical ListedUrl, PageUrl/Path, and Folder
+    /// regardless of input order in both InMemoryWalkStore and SqliteWalkStore.
+    /// </summary>
+    [Fact]
+    public async Task Duplicate_listed_pages_with_different_casing_are_order_independent()
+    {
+        string upper = "https://contoso.sharepoint.com/sites/s00/SitePages/Page00.aspx";
+        string lower = "https://contoso.sharepoint.com/sites/s00/sitepages/page00.aspx";
+        MultiSiteFake reads = new(siteCount: 1, websPerSite: 1, pagesPerWeb: 1);
+
+        foreach (Func<ReferencePatterns, IWalkStore> factory in new Func<ReferencePatterns, IWalkStore>[]
+                 {
+                     p => new InMemoryWalkStore(p),
+                     p => new SqliteWalkStore(p)
+                 })
+        {
+            DependencyGraph g1 = await new DependencyWalk(new SnapshotSource(new MemoryReadStore(), reads), storeFactory: factory)
+                .RunAsync([upper, lower], CancellationToken.None);
+            DependencyGraph g2 = await new DependencyWalk(new SnapshotSource(new MemoryReadStore(), reads), storeFactory: factory)
+                .RunAsync([lower, upper], CancellationToken.None);
+
+            ListedPage p1 = Assert.Single(g1.Pages);
+            ListedPage p2 = Assert.Single(g2.Pages);
+            Assert.Equal(p1.PageUrl, p2.PageUrl);
+            Assert.Equal("/sites/s00/SitePages/Page00.aspx", p1.PageUrl);
+            Dependency d1 = g1.Dependencies.Single(d => d.Key == p1.PageKey);
+            Dependency d2 = g2.Dependencies.Single(d => d.Key == p2.PageKey);
+            Assert.Equal(d1.Name, d2.Name);
+            Assert.Equal(d1.Url, d2.Url);
+            Assert.Equal(upper, d1.Url);
+        }
+    }
+
+    /// <summary>
+    /// SqliteWalkStore keeps its ephemeral database inside the caller-supplied working directory when present and
+    /// removes it cleanly on Dispose.
+    /// </summary>
+    [Fact]
+    public void SqliteWalkStore_uses_explicit_working_directory_and_cleans_up_on_dispose()
+    {
+        string customDir = Path.Combine(Path.GetTempPath(), "pnp-walkdir-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(customDir);
+        try
+        {
+            string? dbPath;
+            using (SqliteWalkStore store = new(ReferencePatterns.Embedded, customDir))
+            {
+                dbPath = store.DatabasePath;
+                Assert.Equal(Path.GetFullPath(customDir), Path.GetFullPath(Path.GetDirectoryName(dbPath)!));
+                Assert.True(File.Exists(dbPath));
+            }
+
+            Assert.False(File.Exists(dbPath));
+        }
+        finally
+        {
+            try { if (Directory.Exists(customDir)) Directory.Delete(customDir, recursive: true); }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// ReadNextPageWave paginates cleanly with zero skips or duplicates across both single-site (> maxPages) and
+    /// many-site (> maxSitePrefixes) boundaries with identical wave splits in InMemoryWalkStore and SqliteWalkStore.
+    /// </summary>
+    [Fact]
+    public void ReadNextPageWave_paginates_without_skips_or_duplicates_across_large_and_many_sites()
+    {
+        List<(string Key, string Url, string Path, string Prefix)> inputs = [];
+        // One large site (> maxPages = 10)
+        for (int i = 0; i < 25; i++)
+        {
+            string p = $"/sites/large/SitePages/P{i:D3}.aspx";
+            inputs.Add((DependencyKey.File("contoso.sharepoint.com", p).Value, "https://contoso.sharepoint.com" + p, p, "contoso.sharepoint.com/sites/large"));
+        }
+
+        // Twelve 1-page sites (> maxSitePrefixes = 4)
+        for (int s = 0; s < 12; s++)
+        {
+            string p = $"/sites/one{s:D2}/SitePages/Home.aspx";
+            inputs.Add((DependencyKey.File("contoso.sharepoint.com", p).Value, "https://contoso.sharepoint.com" + p, p, $"contoso.sharepoint.com/sites/one{s:D2}"));
+        }
+
+        // One multi-page site straddling wave limits
+        for (int i = 0; i < 7; i++)
+        {
+            string p = $"/sites/zzz/SitePages/S{i:D2}.aspx";
+            inputs.Add((DependencyKey.File("contoso.sharepoint.com", p).Value, "https://contoso.sharepoint.com" + p, p, "contoso.sharepoint.com/sites/zzz"));
+        }
+
+        List<string[]> CollectWaves(IWalkStore store)
+        {
+            Assert.Empty(store.ReadNextPageWave(null, null, 0, 4));
+            Assert.Empty(store.ReadNextPageWave(null, null, 10, 0));
+
+            List<string[]> waves = [];
+            string? afterPrefix = null;
+            string? afterKey = null;
+            while (true)
+            {
+                List<(string SitePrefix, ListedPageEntry Entry)> wave = store.ReadNextPageWave(afterPrefix, afterKey, maxPages: 10, maxSitePrefixes: 4);
+                if (wave.Count == 0)
+                    break;
+
+                Assert.True(wave.Count <= 10);
+                Assert.True(wave.Select(x => x.SitePrefix).Distinct(StringComparer.Ordinal).Count() <= 4);
+                waves.Add(wave.Select(x => x.Entry.PageKey.Value).ToArray());
+                (afterPrefix, ListedPageEntry last) = wave[^1];
+                afterKey = last.PageKey.Value;
+            }
+
+            return waves;
+        }
+
+        List<string[]>? baseline = null;
+        foreach (Func<IWalkStore> factory in new Func<IWalkStore>[]
+                 {
+                     () => new InMemoryWalkStore(ReferencePatterns.Embedded),
+                     () => new SqliteWalkStore(ReferencePatterns.Embedded)
+                 })
+        {
+            using IWalkStore store = factory();
+            store.BeginBatch();
+            foreach (var item in inputs)
+                store.AddListedPage(new DependencyKey(item.Key), item.Url, item.Path, item.Prefix);
+            store.CommitBatch();
+
+            List<string[]> waves = CollectWaves(store);
+            string[] flat = waves.SelectMany(w => w).ToArray();
+            string[] expected = inputs
+                .OrderBy(x => x.Prefix, StringComparer.Ordinal)
+                .ThenBy(x => x.Key, StringComparer.Ordinal)
+                .Select(x => x.Key)
+                .ToArray();
+            Assert.Equal(expected, flat);
+
+            if (baseline is null)
+                baseline = waves;
+            else
+                Assert.Equal(baseline, waves);
+        }
+    }
+
+    private sealed class EvictionBudgetFake : ISharePointReads
+    {
+        private readonly string targetPath;
+        private readonly string targetMarkup;
+        private readonly Dictionary<string, string> evictorMarkup = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly List<string> EvictorUrls = [];
+        private readonly PageScope scope;
+
+        internal EvictionBudgetFake(string targetUrl, string targetMarkup, int evictorPages, int imagesPerEvictor)
+        {
+            targetPath = new Uri(targetUrl).AbsolutePath;
+            this.targetMarkup = targetMarkup;
+            scope = new PageScope(
+                "contoso.sharepoint.com",
+                "https://contoso.sharepoint.com/sites/evict",
+                "/sites/evict",
+                Guid.Parse("11111111-1111-4111-8111-111111111111"),
+                Guid.Parse("22222222-2222-4222-8222-222222222222"),
+                "/sites/evict",
+                "/",
+                Guid.Parse("33333333-3333-4333-8333-333333333333"),
+                null,
+                null);
+
+            for (int p = 0; p < evictorPages; p++)
+            {
+                string ep = $"/sites/evict/SitePages/evictor-{p:D3}.aspx";
+                EvictorUrls.Add("https://contoso.sharepoint.com" + ep);
+                StringBuilder sb = new();
+                for (int img = 0; img < imagesPerEvictor; img++)
+                    sb.Append($"<img src=\"/sites/evict/SiteAssets/img-{p:D3}-{img:D2}.png\" />\n");
+                evictorMarkup[ep] = sb.ToString();
+            }
+        }
+
+        public Task<string?> WebOfPageAsync(string host, string path, CancellationToken cancellationToken) =>
+            Task.FromResult<string?>("https://" + host + "/sites/evict");
+
+        public Task<ReadAnswer<PageRead>> ReadPageAsync(string host, string path, CancellationToken cancellationToken)
+        {
+            string markup = string.Equals(path, targetPath, StringComparison.OrdinalIgnoreCase)
+                ? targetMarkup
+                : evictorMarkup.GetValueOrDefault(path, "");
+            return Task.FromResult(ReadAnswer<PageRead>.Complete(new PageRead(
+                scope, "WikiPage", "Site Pages", markup, new Dictionary<string, string>(), [])
+            {
+                CustomizedPageStatus = "None",
+                Length = markup.Length,
+                Sha256 = "sha"
+            }));
+        }
+
+        public Task<ReadAnswer<FileRead>> ReadFileAsync(string host, string path, bool text, CancellationToken cancellationToken) =>
+            Task.FromResult(ReadAnswer<FileRead>.Complete(new FileRead(null, 64, null, "None")
+            {
+                SiteUrl = scope.SiteUrl,
+                WebUrl = scope.WebUrl,
+                Location = "Site Assets"
+            }));
+
+        public Task<ReadAnswer<WebRead>> ReadWebAsync(WebLocation web, CancellationToken cancellationToken) =>
+            Task.FromResult(ReadAnswer<WebRead>.Complete(new WebRead(
+                scope.SiteId, scope.WebId, scope.SiteUrl, scope.WebUrl, "Evict Web", "STS#0",
+                new Dictionary<string, string>(), [], [],
+                [new ListEntry(scope.LibraryId!.Value, "Site Pages", "/sites/evict/SitePages")])));
+
+        public Task<ReadAnswer<SiteCollectionRead>> ReadSiteCollectionAsync(string siteUrl, CancellationToken cancellationToken) =>
+            Task.FromResult(ReadAnswer<SiteCollectionRead>.Complete(new SiteCollectionRead(scope.SiteUrl, "Evict", [], [])));
+
+        public Task<ReadAnswer<ListSchemaRead>> ReadListSchemaAsync(WebLocation web, Guid listId, CancellationToken cancellationToken) =>
+            Task.FromResult(ReadAnswer<ListSchemaRead>.Complete(new ListSchemaRead(
+                scope.SiteUrl, scope.WebUrl, "Site Pages", "/sites/evict/SitePages", "DocumentLibrary", [], [], [], [])));
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private static async IAsyncEnumerable<string> ToAsync(IEnumerable<string> items)

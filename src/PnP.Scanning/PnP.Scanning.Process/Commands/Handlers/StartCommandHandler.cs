@@ -34,7 +34,7 @@ namespace PnP.Scanning.Process.Commands
 
             internal const string PagesFileHelp =
                 "Preview. File with the classic pages to analyze for the Page dependencies (preview) tab: one page URL " +
-                "per line, at most 100. Requires " + PageAnalysis + ".";
+                "per line. Requires " + PageAnalysis + ".";
 
             internal const string ClassicIncludeHelp =
                 "Included classic scan components. " + PageAnalysisModule.Component + " (preview) analyzes the pages in " +

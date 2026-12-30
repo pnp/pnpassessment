@@ -1144,6 +1144,172 @@ public sealed class PageDependencyExportTests(ScanContextFixture fixture) : ICla
         await Assert.ThrowsAsync<SnapshotIntegrityException>(() => ExportAsync(data, id, "changed"));
     }
 
+    /// <summary>
+    /// Regression for PR #198 review #3: a verified single-run export (report --id) streams directly into the
+    /// staging/output folder without creating a merge SQLite database, preserves URL fallback on legacy rows, and
+    /// produces byte-identical CSVs to PageDependencyExport.WriteAsync.
+    /// </summary>
+    [Fact]
+    public async Task Single_run_export_streams_directly_without_merge_database_and_preserves_url_backfill()
+    {
+        using StoreCase data = new("page-export-single-direct");
+        (Guid id, PhaseReply ticket) = await PageDependencyAnalysisTests.StartAsync(data, Site(), Home);
+        Guid analysisRunId = Guid.Parse(ticket.AnalysisRunId);
+
+        // Clear Url on one published dependency row and reseal the digest to verify URL fallback still runs.
+        using (ScanContext db = data.Store.CreateContext(id))
+        {
+            string depTable = DependencyReportRows.TableOf(DependencyTables.DependenciesFile);
+            AnalysisReportRowEntry pageDep = await db.AnalysisReportRows
+                .Where(row => row.AnalysisRunId == analysisRunId && row.Kind == depTable)
+                .OrderBy(row => row.RowKey)
+                .FirstAsync();
+            DependencyRow parsed = new VersionedJson(pageDep.PayloadJson).DeserializeValue<DependencyRow>()!;
+            pageDep.PayloadJson = VersionedJson.From(parsed with { Url = "" }).Json;
+            await db.SaveChangesAsync();
+            await PipelineStore.ResealReportsDigestForTestAsync(db, analysisRunId, default);
+        }
+
+        string directOut = Path.Combine(data.DirectoryPath, "direct");
+        string writeAsyncOut = await ExportAsync(data, id, "write-async");
+
+        // Snapshot existing merge sqlite files in %TEMP% (should never gain any during single-run export).
+        HashSet<string> tempBefore = Directory.GetFiles(Path.GetTempPath(), "pnp-pageanalysis-merge-*.sqlite")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        ReportManager.PageAnalysisExportSummary summary = await ReportManager.ExportPageAnalysisReportAsync(
+            id,
+            data.Store,
+            directOut,
+            ",",
+            default,
+            includePowerBiReport: true);
+
+        HashSet<string> tempAfter = Directory.GetFiles(Path.GetTempPath(), "pnp-pageanalysis-merge-*.sqlite")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.Empty(tempAfter.Except(tempBefore, StringComparer.OrdinalIgnoreCase));
+        Assert.Empty(Directory.GetFiles(directOut, "*.sqlite"));
+
+        Assert.Equal(1, summary.IncludedRuns);
+        Assert.Equal(1, summary.ListedPages);
+        Assert.Equal(0, summary.SupersededPages);
+        Assert.True(summary.Dependencies > 0);
+        Assert.NotNull(summary.ReportFilePath);
+        Assert.True(System.IO.File.Exists(summary.ReportFilePath));
+
+        foreach ((string file, _) in DependencyTables.Files)
+        {
+            if (file == DependencyTables.GroupsFile)
+            {
+                // WriteCompoundedAsync orders groups by SortOrder (Page first), matching Power BI SortByColumn.
+                Assert.Equal(
+                    DependencyTables.Groups.OrderBy(g => g.SortOrder).Select(g => g.DependencyGroup).ToList(),
+                    Values(directOut, file, nameof(DependencyGroupRow.DependencyGroup)));
+                continue;
+            }
+
+            Assert.Equal(
+                await System.IO.File.ReadAllBytesAsync(Path.Combine(writeAsyncOut, file)),
+                await System.IO.File.ReadAllBytesAsync(Path.Combine(directOut, file)));
+        }
+
+        // Verify the cleared Url was backfilled during single-run direct streaming.
+        Assert.Contains(
+            Values(directOut, DependencyTables.DependenciesFile, nameof(DependencyRow.Url)),
+            u => u.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// A single-run legacy v1 snapshot whose PageDependencies rows are all Depth 1 with an empty ParentKey must still
+    /// backfill ParentKey = PageKey during direct single-run export without emitting empty ParentKey values.
+    /// </summary>
+    [Fact]
+    public async Task Single_run_legacy_depth1_only_empty_parent_key_backfills_directly()
+    {
+        using StoreCase data = new("page-export-single-legacy-d1");
+        (Guid id, PhaseReply ticket) = await PageDependencyAnalysisTests.StartAsync(data, Site(), Home);
+        Guid analysisRunId = Guid.Parse(ticket.AnalysisRunId);
+
+        using (ScanContext db = data.Store.CreateContext(id))
+        {
+            string pdTable = DependencyReportRows.TableOf(DependencyTables.PageDependenciesFile);
+            List<AnalysisReportRowEntry> rows = await db.AnalysisReportRows
+                .Where(row => row.AnalysisRunId == analysisRunId && row.Kind == pdTable)
+                .ToListAsync();
+            foreach (AnalysisReportRowEntry entry in rows)
+            {
+                PageDependencyRow parsed = new VersionedJson(entry.PayloadJson).DeserializeValue<PageDependencyRow>()!;
+                if (parsed.Depth > 1)
+                {
+                    db.AnalysisReportRows.Remove(entry);
+                }
+                else
+                {
+                    entry.PayloadJson = VersionedJson.From(parsed with { ParentKey = "" }).Json;
+                }
+            }
+
+            await db.SaveChangesAsync();
+            await PipelineStore.ResealReportsDigestForTestAsync(db, analysisRunId, default);
+        }
+
+        string directOut = Path.Combine(data.DirectoryPath, "direct-d1");
+        await ReportManager.ExportPageAnalysisReportAsync(id, data.Store, directOut, ",", default);
+
+        List<string> pages = Values(directOut, DependencyTables.PageDependenciesFile, nameof(PageDependencyRow.PageKey));
+        List<string> parents = Values(directOut, DependencyTables.PageDependenciesFile, nameof(PageDependencyRow.ParentKey));
+        Assert.NotEmpty(parents);
+        Assert.Equal(pages, parents);
+        Assert.Empty(Directory.GetFiles(directOut, "*.sqlite"));
+    }
+
+    /// <summary>
+    /// CountSharedPageDependenciesAsync must extract the exact DependencyKey after the first '|' separator without
+    /// dropping its first character or breaking when DependencyKey itself contains '|'.
+    /// </summary>
+    [Fact]
+    public async Task CountSharedPageDependenciesAsync_uses_exact_dependency_key_after_separator()
+    {
+        using StoreCase data = new("page-export-shared-count-sql");
+        (Guid id, PhaseReply ticket) = await PageDependencyAnalysisTests.StartAsync(data, Site(), Home);
+        Guid analysisRunId = Guid.Parse(ticket.AnalysisRunId);
+
+        using (ScanContext db = data.Store.CreateContext(id))
+        {
+            string pdTable = DependencyReportRows.TableOf(DependencyTables.PageDependenciesFile);
+            List<AnalysisReportRowEntry> existing = await db.AnalysisReportRows
+                .Where(row => row.AnalysisRunId == analysisRunId && row.Kind == pdTable)
+                .ToListAsync();
+            db.AnalysisReportRows.RemoveRange(existing);
+
+            string payload = VersionedJson.From(new PageDependencyRow(id, "p", "d", 1, DependencyTypes.Page, "p")).Json;
+            string[] syntheticKeys =
+            [
+                "file:contoso.sharepoint.com/p1.aspx|a_same_suffix",
+                "file:contoso.sharepoint.com/p2.aspx|b_same_suffix",
+                "file:contoso.sharepoint.com/p1.aspx|file:contoso.sharepoint.com/shared.js",
+                "file:contoso.sharepoint.com/p2.aspx|file:contoso.sharepoint.com/shared.js",
+                "file:contoso.sharepoint.com/p1.aspx|external:https://fonts.contoso-cdn.example/css?f=a|b",
+                "file:contoso.sharepoint.com/p2.aspx|external:https://fonts.contoso-cdn.example/css?f=a|b",
+            ];
+            for (int i = 0; i < syntheticKeys.Length; i++)
+            {
+                db.AnalysisReportRows.Add(new AnalysisReportRowEntry
+                {
+                    AnalysisRunId = analysisRunId,
+                    Kind = pdTable,
+                    RowKey = syntheticKeys[i],
+                    Ordinal = i,
+                    PayloadJson = payload
+                });
+            }
+
+            await db.SaveChangesAsync();
+            int shared = await PipelineStore.CountSharedPageDependenciesAsync(db, analysisRunId, default);
+            Assert.Equal(2, shared);
+        }
+    }
+
     // Runs the PageAnalysis export of an assessment into a new folder of the test case.
     private static async Task<string> ExportAsync(StoreCase data, Guid id, string name)
     {

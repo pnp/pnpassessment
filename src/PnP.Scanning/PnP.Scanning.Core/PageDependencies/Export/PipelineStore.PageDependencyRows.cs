@@ -209,6 +209,20 @@ internal sealed partial class PipelineStore
         CancellationToken token) =>
         PublishedRows(context, analysisRunId, table).CountAsync(token);
 
+    /// <summary>
+    /// Counts distinct dependencies reached by two or more listed pages in SQLite so telemetry executes in O(1) RAM
+    /// regardless of page count.
+    /// </summary>
+    internal static Task<int> CountSharedPageDependenciesAsync(
+        ScanContext context,
+        Guid analysisRunId,
+        CancellationToken token) =>
+        PublishedRows(context, analysisRunId, DependencyReportRows.TableOf(DependencyTables.PageDependenciesFile))
+            .Select(row => row.RowKey.Substring(row.RowKey.IndexOf("|") + 1))
+            .GroupBy(depKey => depKey)
+            .Where(group => group.Count() >= 2)
+            .CountAsync(token);
+
     internal static async Task ResealReportsDigestForTestAsync(
         ScanContext context,
         Guid analysisRunId,

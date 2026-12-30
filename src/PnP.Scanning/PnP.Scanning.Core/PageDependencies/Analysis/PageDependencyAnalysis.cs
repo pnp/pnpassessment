@@ -16,7 +16,7 @@ namespace PnP.Scanning.Core.PageDependencies.Analysis;
 internal sealed class PageDependencyAnalysis(
     DependencyRuleSet rules,
     string toolVersion,
-    Func<ReferencePatterns, IWalkStore>? walkStoreFactory = null)
+    Func<ReferencePatterns, Guid, IWalkStore>? walkStoreFactory = null)
     : IAnalysisModule, IAnalysisSnapshotPreparation, IAnalysisFinalizer, IDisposable
 {
     private Prepared? prepared;
@@ -43,7 +43,10 @@ internal sealed class PageDependencyAnalysis(
 
         SealedReadStore store = new(snapshot);
         PageList list = await PageList.ReadHeaderAsync(store, cancellationToken);
-        WalkSession session = await new DependencyWalk(new SnapshotSource(store), storeFactory: walkStoreFactory).RunToStoreAsync(
+        Func<ReferencePatterns, IWalkStore>? factory = walkStoreFactory is null
+            ? null
+            : patterns => walkStoreFactory(patterns, info.AssessmentId);
+        WalkSession session = await new DependencyWalk(new SnapshotSource(store), storeFactory: factory).RunToStoreAsync(
             PageList.StreamPagesAsync(store, list, cancellationToken),
             cancellationToken);
         prepared = new Prepared(info, list.ReadAtUtc, session);

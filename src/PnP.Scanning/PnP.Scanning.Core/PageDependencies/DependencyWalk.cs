@@ -26,7 +26,6 @@ internal sealed class DependencyWalk
     private readonly Func<ReferencePatterns, IWalkStore> storeFactory;
     private IWalkStore? activeStore;
     private FoundReference[] lastHeldReferences = [];
-    private List<ScopeEntry> scopes = [];
     private readonly HashSet<string> dirtyKeys = new(StringComparer.Ordinal);
     private bool folderChanged;
 
@@ -129,8 +128,6 @@ internal sealed class DependencyWalk
             }
 
             store.CommitBatch();
-
-            scopes = store.LoadOrderedScopes();
 
             int walked = 0;
             void ReportPageWalked()
@@ -341,6 +338,7 @@ internal sealed class DependencyWalk
 
             int pageRefs = 0;
             long pageChars = 0;
+            int untrackedDepth1 = 0;
             HashSet<DependencyKey> pageReached = [page.PageKey];
             foreach (FoundReference found in scan.Found)
             {
@@ -355,17 +353,17 @@ internal sealed class DependencyWalk
 
                 if (found.Key is DependencyKey givenKey)
                 {
-                    if (!pageReached.Contains(givenKey) && pageReached.Count > limits.DependenciesPerPage)
+                    if (!pageReached.Contains(givenKey) && pageReached.Count + untrackedDepth1 > limits.DependenciesPerPage)
                         break;
                     pageReached.Add(givenKey);
 
                     ReadAs read = DependencyTypeTable.Get(found.Type).Read;
-                    if (ShouldPrefetch(store, givenKey, read))
+                    if (PrefetchReadFor(store, givenKey, read) is ReadAs prefetchRead)
                     {
-                        string groupKey = read == ReadAs.SiteCollection
+                        string groupKey = prefetchRead == ReadAs.SiteCollection
                             ? page.Scope.SiteUrl.TrimEnd('/')
                             : FullWebUrl(page.Scope);
-                        AddPrefetchCandidate(givenKey, read, groupKey, candidates, queued);
+                        AddPrefetchCandidate(givenKey, prefetchRead, groupKey, candidates, queued);
                     }
 
                     continue;
@@ -373,37 +371,48 @@ internal sealed class DependencyWalk
 
                 DependencyTypeEntry typeEntry = DependencyTypeTable.Get(found.Type);
                 if (typeEntry.Address != AddressForm.Path)
+                {
+                    if (pageReached.Count + untrackedDepth1 > limits.DependenciesPerPage)
+                        break;
+                    untrackedDepth1++;
                     continue;
+                }
 
                 Target? target = OnPath(found, pageNode, store, page.Scope);
                 if (target is null)
                     continue;
 
-                if (!pageReached.Contains(target.Key) && pageReached.Count > limits.DependenciesPerPage)
+                if (!pageReached.Contains(target.Key) && pageReached.Count + untrackedDepth1 > limits.DependenciesPerPage)
                     break;
                 pageReached.Add(target.Key);
 
-                if (ShouldPrefetch(store, target.Key, target.Read))
-                    AddPrefetchCandidate(target.Key, target.Read, PrefetchGroupOf(target.Key, knownWebs), candidates, queued);
+                if (PrefetchReadFor(store, target.Key, target.Read) is ReadAs targetRead)
+                    AddPrefetchCandidate(target.Key, targetRead, PrefetchGroupOf(store, target.Key, knownWebs), candidates, queued);
             }
         }
 
         await ExecutePrefetchBatchAsync(snapshotSource, candidates, prefetchThreads, cancellationToken);
     }
 
-    private static bool ShouldPrefetch(IWalkStore store, DependencyKey key, ReadAs read)
+    private static ReadAs? PrefetchReadFor(IWalkStore store, DependencyKey key, ReadAs read)
     {
         if (read == ReadAs.None)
-            return false;
+            return null;
 
         if (store.TryGetNode(key) is not WalkNode existing)
-            return true;
+            return read;
 
         // Listed pages are already read as ReadAs.Page and are never re-read as FileFacts/FileText.
         if (existing.Listed)
-            return false;
+            return null;
 
-        return existing.PendingRead || (existing.Upgradable && Strength(read) > Strength(existing.Read));
+        if (existing.PendingRead)
+        {
+            ReadAs effective = existing.Upgradable && Strength(read) > Strength(existing.Read) ? read : existing.Read;
+            return effective == ReadAs.None ? null : effective;
+        }
+
+        return existing.Upgradable && Strength(read) > Strength(existing.Read) ? read : null;
     }
 
     private static string FullWebUrl(PageScope scope)
@@ -421,11 +430,15 @@ internal sealed class DependencyWalk
         List<(DependencyKey Key, ReadAs Read, string GroupKey)> candidates,
         HashSet<(string Key, ReadAs Read)> queued)
     {
+        if (read == ReadAs.FileFacts && queued.Contains((key.Value, ReadAs.FileText)))
+            return;
+
         if (queued.Add((key.Value, read)))
             candidates.Add((key, read, groupKey));
     }
 
-    private string PrefetchGroupOf(
+    private static string PrefetchGroupOf(
+        IWalkStore store,
         DependencyKey key,
         IReadOnlyList<(string Host, string WebPath, string FullWebUrl)> knownWebs)
     {
@@ -448,7 +461,7 @@ internal sealed class DependencyWalk
                 }
             }
 
-            string site = SiteFor(file.Host, file.Path).TrimEnd('/');
+            string site = (store.TryFindSiteUrl(file.Host, file.Path) ?? "").TrimEnd('/');
             return site.Length > 0 ? site : file.Host;
         }
 
@@ -607,7 +620,7 @@ internal sealed class DependencyWalk
                     ? scope.SiteUrl.TrimEnd('/')
                     : node.Read is ReadAs.Web or ReadAs.ListSchema && scope is not null
                         ? FullWebUrl(scope)
-                        : PrefetchGroupOf(node.Key, knownWebs);
+                        : PrefetchGroupOf(store, node.Key, knownWebs);
                 AddPrefetchCandidate(node.Key, node.Read, groupKey, candidates, queued);
             }
         }
@@ -742,7 +755,7 @@ internal sealed class DependencyWalk
 
     private static int ReferenceChars(FoundReference found) =>
         found.AsWritten.Length +
-        (ReferenceEquals(found.Value, found.AsWritten) ? 0 : found.Value.Length) +
+        (string.Equals(found.Value, found.AsWritten, StringComparison.Ordinal) ? 0 : found.Value.Length) +
         found.Attribute.Length +
         found.FoundIn.Length;
 
@@ -943,7 +956,7 @@ internal sealed class DependencyWalk
 
         return new Target(
             DependencyKey.File(scope.Host, path.Path), type, Origin.Site, path.Path, PathLocator.Folder(path.Path), read,
-            new WhereItLives(SiteFor(scope.Host, path.Path), "", "", path.Path, ""))
+            new WhereItLives(store.TryFindSiteUrl(scope.Host, path.Path) ?? "", "", "", path.Path, ""))
         {
             Upgradable = true,
             PathNamed = true
@@ -1268,32 +1281,6 @@ internal sealed class DependencyWalk
             DependencyTypes.NavigationMenu => WhereItLives.Navigation,
             _ => nameof(WhereItLives.Item)
         };
-    }
-
-    // The site collection URL of a path that was not read, from the listed pages' site collections. The root site
-    // collection is not assumed for a path under /sites/ or /teams/.
-    private string SiteFor(string host, string path)
-    {
-        foreach (ScopeEntry scope in scopes)
-        {
-            if (!string.Equals(scope.Host, host, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            string site = scope.SitePath.TrimEnd('/');
-            if (site.Length == 0)
-            {
-                if (!path.StartsWith("/sites/", StringComparison.OrdinalIgnoreCase) &&
-                    !path.StartsWith("/teams/", StringComparison.OrdinalIgnoreCase))
-                    return scope.SiteUrl;
-            }
-            else if (path.Equals(site, StringComparison.OrdinalIgnoreCase) ||
-                     path.StartsWith(site + "/", StringComparison.OrdinalIgnoreCase))
-            {
-                return scope.SiteUrl;
-            }
-        }
-
-        return "";
     }
 
     private static Dependency ToDependency(

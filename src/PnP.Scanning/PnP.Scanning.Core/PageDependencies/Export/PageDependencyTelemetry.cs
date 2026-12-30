@@ -77,16 +77,15 @@ internal static class PageDependencyTelemetry
                 counts["Group" + NameOf(dependency.DependencyGroup)]++;
         }
 
-        // The number of listed pages that use each dependency: one entry per dependency of the run, which the page
-        // limit and the limit of dependencies per page bound.
-        Dictionary<string, int> usedBy = new(StringComparer.Ordinal);
-        await foreach (PageDependencyRow row in RowsAsync<PageDependencyRow>(context, runId, DependencyTables.PageDependenciesFile, token))
-        {
-            counts["PageDependencies"]++;
-            usedBy[row.DependencyKey] = usedBy.GetValueOrDefault(row.DependencyKey) + 1;
-        }
-
-        counts["SharedDependencies"] = usedBy.Values.Count(pages => pages >= 2);
+        counts["PageDependencies"] = await PipelineStore.CountPublishedRowsAsync(
+            context,
+            runId,
+            DependencyReportRows.TableOf(DependencyTables.PageDependenciesFile),
+            token);
+        counts["SharedDependencies"] = await PipelineStore.CountSharedPageDependenciesAsync(
+            context,
+            runId,
+            token);
         counts["References"] = await PipelineStore.CountPublishedRowsAsync(
             context,
             runId,

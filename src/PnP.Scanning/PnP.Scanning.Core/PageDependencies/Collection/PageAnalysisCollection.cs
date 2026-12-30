@@ -59,7 +59,9 @@ internal sealed class PageAnalysisCollection(
             await using ISharePointReads reads = await sharePoint(context, cancellationToken);
             source = new SnapshotSource(store, reads, StorageExceptionClassifier.IsAcquisitionFailure);
 
-            IWalkStore walkStore = new Export.SqliteWalkStore(ReferencePatterns.Embedded);
+            IWalkStore walkStore = new Export.SqliteWalkStore(
+                ReferencePatterns.Embedded,
+                PageAnalysisModule.ResolveWalkDirectory(context.AssessmentId));
             bool ownershipTransferred = false;
             try
             {
@@ -162,66 +164,68 @@ internal sealed class PageAnalysisCollection(
         int done = 0;
         object gate = new();
         int parallelism = Math.Max(1, threads);
+        int maxSitesPerWave = Math.Max(parallelism * 2, 16);
         report?.Invoke(new(ReadingPages, 0, totalPages, "pages"));
 
-        foreach (string sitePrefix in walkStore.StreamDistinctSitePrefixes())
+        string? afterSitePrefix = null;
+        string? afterPageKey = null;
+        while (true)
         {
-            string? afterKey = null;
-            while (true)
-            {
-                List<ListedPageEntry> wave = walkStore.ReadSiteWave(sitePrefix, afterKey, SiteWaveMaxPages);
-                if (wave.Count == 0)
-                    break;
-                afterKey = wave[^1].PageKey.Value;
+            List<(string SitePrefix, ListedPageEntry Entry)> wave =
+                walkStore.ReadNextPageWave(afterSitePrefix, afterPageKey, SiteWaveMaxPages, maxSitesPerWave);
+            if (wave.Count == 0)
+                break;
 
-                List<PageAddress> uncached = [];
-                foreach (ListedPageEntry entry in wave)
+            (afterSitePrefix, ListedPageEntry lastEntry) = wave[^1];
+            afterPageKey = lastEntry.PageKey.Value;
+
+            List<PageAddress> uncached = [];
+            foreach ((_, ListedPageEntry entry) in wave)
+            {
+                if (await store.ContainsAsync(SnapshotSource.Identity(ReadAs.Page, entry.PageKey), cancellationToken))
                 {
-                    if (await store.ContainsAsync(SnapshotSource.Identity(ReadAs.Page, entry.PageKey), cancellationToken))
+                    lock (gate)
+                        report?.Invoke(new(ReadingPages, ++done, totalPages, "pages"));
+                }
+                else if (PageAddress.Of(entry.ListedUrl) is PageAddress addr)
+                {
+                    uncached.Add(addr);
+                }
+            }
+
+            if (uncached.Count == 0)
+                continue;
+
+            // Resolve distinct folders in this wave concurrently (SharePointReader single-flights identical folders).
+            ConcurrentDictionary<string, string> folderToWeb = new(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, PageAddress> sampleByFolder = uncached
+                .GroupBy(p => p.Host + PathLocator.Folder(p.Path), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            await Parallel.ForEachAsync(
+                sampleByFolder,
+                new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken },
+                async (folder, token) =>
+                {
+                    folderToWeb[folder.Key] = await WebOfAsync(reads, folder.Value, token);
+                });
+
+            await Parallel.ForEachAsync(
+                uncached.GroupBy(
+                    page => folderToWeb.GetValueOrDefault(page.Host + PathLocator.Folder(page.Path), page.Host + PathLocator.Folder(page.Path)),
+                    StringComparer.OrdinalIgnoreCase),
+                new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken },
+                async (webGroup, token) =>
+                {
+                    foreach (PageAddress page in webGroup)
                     {
+                        await source.ReadAsync(page.Key, ReadAs.Page, token);
                         lock (gate)
                             report?.Invoke(new(ReadingPages, ++done, totalPages, "pages"));
                     }
-                    else if (PageAddress.Of(entry.ListedUrl) is PageAddress addr)
-                    {
-                        uncached.Add(addr);
-                    }
-                }
+                });
 
-                if (uncached.Count == 0)
-                    continue;
-
-                // Resolve distinct folders in this wave concurrently (SharePointReader single-flights identical folders).
-                ConcurrentDictionary<string, string> folderToWeb = new(StringComparer.OrdinalIgnoreCase);
-                Dictionary<string, PageAddress> sampleByFolder = uncached
-                    .GroupBy(p => p.Host + PathLocator.Folder(p.Path), StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-
-                await Parallel.ForEachAsync(
-                    sampleByFolder,
-                    new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken },
-                    async (folder, token) =>
-                    {
-                        folderToWeb[folder.Key] = await WebOfAsync(reads, folder.Value, token);
-                    });
-
-                await Parallel.ForEachAsync(
-                    uncached.GroupBy(
-                        page => folderToWeb.GetValueOrDefault(page.Host + PathLocator.Folder(page.Path), page.Host + PathLocator.Folder(page.Path)),
-                        StringComparer.OrdinalIgnoreCase),
-                    new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken },
-                    async (webGroup, token) =>
-                    {
-                        foreach (PageAddress page in webGroup)
-                        {
-                            await source.ReadAsync(page.Key, ReadAs.Page, token);
-                            lock (gate)
-                                report?.Invoke(new(ReadingPages, ++done, totalPages, "pages"));
-                        }
-                    });
-
-                await store.FlushAsync(cancellationToken);
-            }
+            await store.FlushAsync(cancellationToken);
         }
 
         return totalPages;

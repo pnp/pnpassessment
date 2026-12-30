@@ -17,13 +17,16 @@ internal interface IWalkStore : IDisposable
     int CountListedPages();
     int CountUsedDependencies();
 
-    IEnumerable<string> StreamDistinctSitePrefixes();
-    List<ListedPageEntry> ReadSiteWave(string sitePrefix, string? afterPageKey, int maxCount);
+    List<(string SitePrefix, ListedPageEntry Entry)> ReadNextPageWave(
+        string? afterSitePrefix,
+        string? afterPageKey,
+        int maxPages,
+        int maxSitePrefixes);
     IEnumerable<ListedPageEntry> StreamListedPages();
     ListedPageEntry? TryGetListedPage(string pageKey);
     void UpdateListedPageRead(DependencyKey key, PageScope? scope, SourceFacts facts, ReadState state);
     void SetPageStopped(DependencyKey key, bool stopped);
-    List<ScopeEntry> LoadOrderedScopes();
+    string? TryFindSiteUrl(string host, string path);
 
     WalkNode? TryGetNode(DependencyKey key);
     WalkNode? TryGetNode(string key);
@@ -68,9 +71,81 @@ internal sealed record ListedPageEntry(
     ReadState ReadState,
     bool Stopped);
 
-internal sealed record ScopeEntry(string Host, string SitePath, string SiteUrl);
-
 internal sealed record CachedScan(IReadOnlyList<FoundReference> Found, int RefCount, long RefChars, bool ScannedWithParent);
+
+internal static class WalkScopeLookup
+{
+    internal static string NormalizeSitePath(string? sitePath) =>
+        string.IsNullOrEmpty(sitePath) ? "" : sitePath.TrimEnd('/').ToLowerInvariant();
+
+    internal static int PathDepth(string normalizedSitePath)
+    {
+        if (string.IsNullOrEmpty(normalizedSitePath))
+            return 0;
+
+        int depth = 0;
+        for (int i = 0; i < normalizedSitePath.Length; i++)
+        {
+            if (normalizedSitePath[i] == '/')
+                depth++;
+        }
+
+        return depth;
+    }
+
+    // Resolves the longest matching registered site collection for (host, path) without scanning all scopes or
+    // allocating site + "/" strings. The root site collection ("") is not assumed for paths under /sites/ or /teams/.
+    internal static string? FindSiteUrl(
+        string host,
+        string path,
+        int maxScopeDepth,
+        Func<string, string, string?> lookupExact)
+    {
+        if (string.IsNullOrEmpty(host))
+            return null;
+
+        string hostLower = host.ToLowerInvariant();
+        string pathNorm = NormalizeSitePath(path);
+
+        if (pathNorm.Length > 0 && maxScopeDepth > 0)
+        {
+            int len = ClampToDepth(pathNorm, maxScopeDepth);
+            while (len > 0)
+            {
+                string candidate = len == pathNorm.Length ? pathNorm : pathNorm[..len];
+                if (lookupExact(hostLower, candidate) is { } matched)
+                    return matched;
+
+                int slash = pathNorm.LastIndexOf('/', len - 1);
+                len = slash > 0 ? slash : 0;
+            }
+        }
+
+        if (!path.StartsWith("/sites/", StringComparison.OrdinalIgnoreCase) &&
+            !path.StartsWith("/teams/", StringComparison.OrdinalIgnoreCase))
+        {
+            return lookupExact(hostLower, "");
+        }
+
+        return null;
+    }
+
+    private static int ClampToDepth(string pathNorm, int maxDepth)
+    {
+        int slashes = 0;
+        for (int i = 0; i < pathNorm.Length; i++)
+        {
+            if (pathNorm[i] == '/')
+            {
+                slashes++;
+                if (slashes > maxDepth)
+                    return i;
+            }
+        }
+
+        return pathNorm.Length;
+    }
+}
 
 internal sealed class WalkNode(
     DependencyKey key,
@@ -111,7 +186,8 @@ internal sealed class WalkNode(
 internal sealed class InMemoryWalkStore(ReferencePatterns patterns) : IWalkStore
 {
     private readonly Dictionary<string, (ListedPageEntry Entry, string SitePrefix)> listed = new(StringComparer.Ordinal);
-    private readonly Dictionary<(string HostLower, string SitePathLower), ScopeEntry> scopes = new();
+    private readonly Dictionary<(string HostLower, string SitePathLower), string> scopes = new();
+    private int maxScopeDepth;
     private readonly Dictionary<string, WalkNode> nodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CachedScan> scans = new(StringComparer.Ordinal);
     private readonly HashSet<Reference> refs = [];
@@ -130,7 +206,7 @@ internal sealed class InMemoryWalkStore(ReferencePatterns patterns) : IWalkStore
         if (listed.TryGetValue(key.Value, out var existing))
         {
             if (string.CompareOrdinal(url, existing.Entry.ListedUrl) < 0)
-                listed[key.Value] = (existing.Entry with { ListedUrl = url }, existing.SitePrefix);
+                listed[key.Value] = (existing.Entry with { ListedUrl = url, Path = path }, existing.SitePrefix);
         }
         else
         {
@@ -141,16 +217,45 @@ internal sealed class InMemoryWalkStore(ReferencePatterns patterns) : IWalkStore
     public int CountListedPages() => listed.Count;
     public int CountUsedDependencies() => usedKeys.Count;
 
-    public IEnumerable<string> StreamDistinctSitePrefixes() =>
-        listed.Values.Select(v => v.SitePrefix).Distinct(StringComparer.Ordinal).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+    public List<(string SitePrefix, ListedPageEntry Entry)> ReadNextPageWave(
+        string? afterSitePrefix,
+        string? afterPageKey,
+        int maxPages,
+        int maxSitePrefixes)
+    {
+        if (maxPages <= 0 || maxSitePrefixes <= 0)
+            return [];
 
-    public List<ListedPageEntry> ReadSiteWave(string sitePrefix, string? afterPageKey, int maxCount) =>
-        listed.Values
-            .Where(v => v.SitePrefix == sitePrefix && (afterPageKey is null || string.CompareOrdinal(v.Entry.PageKey.Value, afterPageKey) > 0))
-            .OrderBy(v => v.Entry.PageKey.Value, StringComparer.Ordinal)
-            .Take(maxCount)
-            .Select(v => v.Entry)
-            .ToList();
+        List<(string SitePrefix, ListedPageEntry Entry)> wave = [];
+        int distinctPrefixes = 0;
+        string? lastPrefix = null;
+
+        foreach (var item in listed.Values
+                     .OrderBy(v => v.SitePrefix, StringComparer.Ordinal)
+                     .ThenBy(v => v.Entry.PageKey.Value, StringComparer.Ordinal))
+        {
+            if (afterSitePrefix is not null)
+            {
+                int spCmp = string.CompareOrdinal(item.SitePrefix, afterSitePrefix);
+                if (spCmp < 0 || (spCmp == 0 && afterPageKey is not null && string.CompareOrdinal(item.Entry.PageKey.Value, afterPageKey) <= 0))
+                    continue;
+            }
+
+            bool newPrefix = lastPrefix is null || !string.Equals(item.SitePrefix, lastPrefix, StringComparison.Ordinal);
+            if (wave.Count > 0 && (wave.Count >= maxPages || (newPrefix && distinctPrefixes >= maxSitePrefixes)))
+                break;
+
+            if (newPrefix)
+            {
+                distinctPrefixes++;
+                lastPrefix = item.SitePrefix;
+            }
+
+            wave.Add((item.SitePrefix, item.Entry));
+        }
+
+        return wave;
+    }
 
     public IEnumerable<ListedPageEntry> StreamListedPages() =>
         listed.Values.OrderBy(v => v.Entry.PageKey.Value, StringComparer.Ordinal).Select(v => v.Entry).ToArray();
@@ -174,9 +279,13 @@ internal sealed class InMemoryWalkStore(ReferencePatterns patterns) : IWalkStore
 
         if (scope is not null)
         {
-            scopes.TryAdd(
-                (scope.Host.ToLowerInvariant(), scope.SitePath.ToLowerInvariant()),
-                new ScopeEntry(scope.Host, scope.SitePath, scope.SiteUrl));
+            string normalizedSitePath = WalkScopeLookup.NormalizeSitePath(scope.SitePath);
+            if (scopes.TryAdd((scope.Host.ToLowerInvariant(), normalizedSitePath), scope.SiteUrl))
+            {
+                int depth = WalkScopeLookup.PathDepth(normalizedSitePath);
+                if (depth > maxScopeDepth)
+                    maxScopeDepth = depth;
+            }
         }
     }
 
@@ -186,12 +295,13 @@ internal sealed class InMemoryWalkStore(ReferencePatterns patterns) : IWalkStore
             listed[key.Value] = (existing.Entry with { Stopped = stopped }, existing.SitePrefix);
     }
 
-    public List<ScopeEntry> LoadOrderedScopes() =>
-        scopes.Values
-            .OrderBy(s => s.Host, StringComparer.OrdinalIgnoreCase)
-            .ThenByDescending(s => s.SitePath.Length)
-            .ThenBy(s => s.SitePath, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+    public string? TryFindSiteUrl(string host, string path) =>
+        WalkScopeLookup.FindSiteUrl(
+            host,
+            path,
+            maxScopeDepth,
+            (hostLower, sitePathLower) =>
+                scopes.TryGetValue((hostLower, sitePathLower), out string? siteUrl) ? siteUrl : null);
 
     public WalkNode? TryGetNode(DependencyKey key) => TryGetNode(key.Value);
     public WalkNode? TryGetNode(string key) => nodes.TryGetValue(key, out WalkNode? node) ? node : null;

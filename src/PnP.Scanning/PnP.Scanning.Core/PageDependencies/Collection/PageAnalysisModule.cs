@@ -63,10 +63,21 @@ internal static class PageAnalysisModule
                     () => new PageDependencyAnalysis(
                         rules ?? DependencyRuleSet.None,
                         VersionManager.GetCurrentVersion(),
-                        patterns => new Export.SqliteWalkStore(patterns)),
+                        (patterns, assessmentId) => new Export.SqliteWalkStore(patterns, ResolveWalkDirectory(assessmentId))),
                     ValidateAnalysisParameters)
             ],
             new Dictionary<string, string> { [Key] = RuleVersion });
+
+    // Keeps ephemeral walk SQLite stores on the assessment's storage volume when present, falling back to system temp
+    // for isolated unit tests that do not create a scan data folder.
+    internal static string? ResolveWalkDirectory(Guid assessmentId)
+    {
+        if (assessmentId == Guid.Empty)
+            return null;
+
+        string scanFolder = Storage.StorageManager.GetScanDataFolder(assessmentId);
+        return Directory.Exists(scanFolder) ? scanFolder : null;
+    }
 
     /// <summary>
     /// Adds what a start request needs to ask for page analysis: the PageAnalysis component and the page list file.

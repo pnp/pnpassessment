@@ -5,6 +5,7 @@ using CsvHelper.Configuration;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using PnP.Scanning.Core.PageDependencies.Analysis;
+using PnP.Scanning.Core.PageDependencies.Collection;
 using PnP.Scanning.Core.Pipeline.Contracts.Module;
 using PnP.Scanning.Core.Pipeline.Contracts.Shared;
 using PnP.Scanning.Core.Storage;
@@ -81,9 +82,21 @@ internal static class PageDependencyExport
             .ThenBy(source => source.AssessmentId)
             .ToArray();
 
+        // Single-run exports (such as report --id <id>) have no cross-run deduplication or supersession. Stream
+        // verified published rows directly into the target staging folder with zero ephemeral SQLite merge DB unless
+        // a legacy pre-ParentKey v1 run requires parent backfill.
+        if (ordered.Length == 1 &&
+            await TryWriteSingleRunDirectAsync(ordered[0], folder, config, token) is { } directResult)
+        {
+            return directResult;
+        }
+
+        // Keep the ephemeral merge database on the export volume (inside the staging/output folder and deleted before
+        // returning) so --path on a large drive is never bounded by the system temp drive.
+        Directory.CreateDirectory(folder);
         string mergeDbPath = Path.Combine(
-            Path.GetTempPath(),
-            "pnp-pageanalysis-merge-" + Guid.NewGuid().ToString("N") + ".sqlite");
+            folder,
+            ".pnp-pageanalysis-merge-" + Guid.NewGuid().ToString("N") + ".sqlite");
 
         try
         {
@@ -123,13 +136,18 @@ internal static class PageDependencyExport
                     PayloadJson TEXT NOT NULL,
                     PRIMARY KEY (PageKey, DependencyKey)
                 );
-                CREATE INDEX IX_PageDeps_RunIdx ON PageDeps (RunIdx, NeedsParent);
-                CREATE INDEX IX_PageDeps_RunPage ON PageDeps (RunIdx, PageKey, NeedsParent);
+                CREATE INDEX IX_PageDeps_NeedsParent ON PageDeps (RunIdx, PageKey) WHERE NeedsParent = 1;
                 CREATE TABLE PageReach (
                     RunIdx INTEGER NOT NULL,
                     PageKey TEXT NOT NULL COLLATE BINARY,
                     DependencyKey TEXT NOT NULL COLLATE BINARY,
                     PRIMARY KEY (RunIdx, DependencyKey, PageKey)
+                );
+                CREATE TABLE DepReachCount (
+                    RunIdx INTEGER NOT NULL,
+                    DependencyKey TEXT NOT NULL COLLATE BINARY,
+                    ReachCount INTEGER NOT NULL,
+                    PRIMARY KEY (RunIdx, DependencyKey)
                 );
                 CREATE TABLE ActiveDeps (
                     DependencyKey TEXT PRIMARY KEY COLLATE BINARY,
@@ -300,7 +318,7 @@ internal static class PageDependencyExport
                         pPdRun.Value = runIdx;
                         pPdDepth.Value = link.Depth;
                         pPdThrough.Value = link.AppliesThrough ?? "";
-                        pPdNeedsParent.Value = string.IsNullOrEmpty(link.ParentKey) ? 1 : 0;
+                        pPdNeedsParent.Value = string.IsNullOrWhiteSpace(link.ParentKey) ? 1 : 0;
                         pPdJson.Value = json;
                         await insPageDep.ExecuteNonQueryAsync(token);
 
@@ -479,6 +497,12 @@ internal static class PageDependencyExport
                     )
                     INSERT OR IGNORE INTO SupersededRunDeps (RunIdx, DependencyKey)
                     SELECT RunIdx, DependencyKey FROM Superseded;
+
+                    INSERT INTO DepReachCount (RunIdx, DependencyKey, ReachCount)
+                    SELECT pr.RunIdx, pr.DependencyKey, COUNT(*)
+                    FROM PageReach pr
+                    WHERE EXISTS (SELECT 1 FROM SupersededRunDeps s WHERE s.RunIdx = pr.RunIdx)
+                    GROUP BY pr.RunIdx, pr.DependencyKey;
                 ", token, tx);
                 await tx.CommitAsync(token);
             }
@@ -539,7 +563,7 @@ internal static class PageDependencyExport
                 else
                 {
                     Guid snapshotId = ordered[runIdx].RunRow.SnapshotId;
-                    Dictionary<string, PageScope?> capturedScopes = new(StringComparer.Ordinal);
+                    BoundedCache<string, PageScope?> capturedScopes = new(2048, StringComparer.Ordinal);
 
                     await using SqliteCommand readDepMeta = merge.CreateCommand();
                     readDepMeta.Transaction = tx;
@@ -581,19 +605,26 @@ internal static class PageDependencyExport
                     SqliteParameter pSupDk = checkSuperseded.Parameters.Add("$dk", SqliteType.Text);
                     pSupRun.Value = runIdx;
 
+                    await using SqliteCommand readReachCount = merge.CreateCommand();
+                    readReachCount.Transaction = tx;
+                    readReachCount.CommandText = "SELECT ReachCount FROM DepReachCount WHERE RunIdx = $r AND DependencyKey = $dk;";
+                    readReachCount.Parameters.AddWithValue("$r", runIdx);
+                    SqliteParameter pRcDk = readReachCount.Parameters.Add("$dk", SqliteType.Text);
+
+                    // Drive the co-reachability self-join from the lower-cardinality endpoint via CROSS JOIN so shared
+                    // roots (e.g. seattle.master reached by 10k pages) never scan all pages against narrow targets.
                     await using SqliteCommand queryCoPages = merge.CreateCommand();
                     queryCoPages.Transaction = tx;
                     queryCoPages.CommandText = @"
                         SELECT p.PageKey, p.SiteUrl, p.WebUrl, COALESCE(pm.ContainerKey, '')
                         FROM PageReach a
-                        JOIN PageReach b ON b.RunIdx = a.RunIdx AND b.PageKey = a.PageKey
+                        CROSS JOIN PageReach b ON b.RunIdx = a.RunIdx AND b.PageKey = a.PageKey
                         JOIN Pages p ON p.PageKey = a.PageKey
                         LEFT JOIN RunDepMeta pm ON pm.RunIdx = a.RunIdx AND pm.DependencyKey = a.PageKey
-                        WHERE a.RunIdx = $r AND a.DependencyKey = $from AND b.DependencyKey = $to;";
-                    SqliteParameter pCpRun = queryCoPages.Parameters.Add("$r", SqliteType.Integer);
-                    SqliteParameter pCpFrom = queryCoPages.Parameters.Add("$from", SqliteType.Text);
-                    SqliteParameter pCpTo = queryCoPages.Parameters.Add("$to", SqliteType.Text);
-                    pCpRun.Value = runIdx;
+                        WHERE a.RunIdx = $r AND a.DependencyKey = $outer AND b.DependencyKey = $inner;";
+                    queryCoPages.Parameters.AddWithValue("$r", runIdx);
+                    SqliteParameter pCpOuter = queryCoPages.Parameters.Add("$outer", SqliteType.Text);
+                    SqliteParameter pCpInner = queryCoPages.Parameters.Add("$inner", SqliteType.Text);
 
                     await foreach (string json in PipelineStore.StreamPublishedRowsAsync(
                                        context, analysisRunId, DependencyReportRows.TableOf(DependencyTables.ReferencesFile), token))
@@ -602,6 +633,16 @@ internal static class PageDependencyExport
 
                         pSupDk.Value = reference.FromKey;
                         if (await checkSuperseded.ExecuteScalarAsync(token) != null)
+                            continue;
+
+                        pRcDk.Value = reference.FromKey;
+                        object? fromCntObj = await readReachCount.ExecuteScalarAsync(token);
+                        if (fromCntObj is not long fromCount || fromCount <= 0)
+                            continue;
+
+                        pRcDk.Value = reference.ToKey;
+                        object? toCntObj = await readReachCount.ExecuteScalarAsync(token);
+                        if (toCntObj is not long toCount || toCount <= 0)
                             continue;
 
                         string toType = "";
@@ -624,19 +665,29 @@ internal static class PageDependencyExport
                             : ScopeTokenKind.None;
                         bool needsScopeValidation = NeedsPageScopeValidation(toType, tokenKind);
                         bool supported = false;
-                        pCpFrom.Value = reference.FromKey;
-                        pCpTo.Value = reference.ToKey;
+                        if (fromCount <= toCount)
+                        {
+                            pCpOuter.Value = reference.FromKey;
+                            pCpInner.Value = reference.ToKey;
+                        }
+                        else
+                        {
+                            pCpOuter.Value = reference.ToKey;
+                            pCpInner.Value = reference.FromKey;
+                        }
+
                         await using (SqliteDataReader pageReader = await queryCoPages.ExecuteReaderAsync(token))
                         {
                             while (await pageReader.ReadAsync(token))
                             {
-                                if (!needsScopeValidation)
+                                string pKey = pageReader.GetString(0);
+                                // A surviving winning listed page's own emitted reference is already in pKey's scope.
+                                if (!needsScopeValidation || string.Equals(reference.FromKey, pKey, StringComparison.Ordinal))
                                 {
                                     supported = true;
                                     break;
                                 }
 
-                                string pKey = pageReader.GetString(0);
                                 PageScope? capturedScope = tokenKind != ScopeTokenKind.None
                                     ? await GetCapturedPageScopeAsync(context, snapshotId, pKey, capturedScopes, token)
                                     : null;
@@ -740,8 +791,7 @@ internal static class PageDependencyExport
         }
         finally
         {
-            try { if (File.Exists(mergeDbPath)) File.Delete(mergeDbPath); }
-            catch { }
+            SqliteWalkStore.DeleteSqliteFile(mergeDbPath);
         }
     }
 
@@ -862,7 +912,7 @@ internal static class PageDependencyExport
                 }
             }
 
-            Dictionary<string, PageScope?> pageScopeCache = new(StringComparer.Ordinal);
+            BoundedCache<string, PageScope?> pageScopeCache = new(16, StringComparer.Ordinal);
             Dictionary<string, (string Type, string CleanName, string SiteUrl, string WebUrl, string ContainerKey)> pageMetaCache =
                 new(StringComparer.Ordinal);
             Dictionary<string, (string Type, string CleanName, string ContainerKey)> depMetaForResolve =
@@ -968,10 +1018,10 @@ internal static class PageDependencyExport
         ScanContext context,
         Guid snapshotId,
         string pageKey,
-        Dictionary<string, PageScope?> cache,
+        BoundedCache<string, PageScope?> cache,
         CancellationToken token)
     {
-        if (cache.TryGetValue(pageKey, out PageScope? cached))
+        if (cache.TryGet(pageKey, out PageScope? cached))
             return cached;
 
         string identity = SnapshotSource.Identity(ReadAs.Page, new DependencyKey(pageKey));
@@ -979,7 +1029,7 @@ internal static class PageDependencyExport
             .SingleOrDefaultAsync(x => x.SnapshotId == snapshotId && x.SourceIdentity == identity, token);
         if (observation is null)
         {
-            cache[pageKey] = null;
+            cache.Set(pageKey, null);
             return null;
         }
 
@@ -989,7 +1039,7 @@ internal static class PageDependencyExport
         PageScope? scope = observation.RawBytes is { Length: > 0 } raw
             ? CollectionJson.Read<StoredRead>(raw)?.Page?.Scope
             : null;
-        cache[pageKey] = scope;
+        cache.Set(pageKey, scope);
         return scope;
     }
 
@@ -1187,6 +1237,104 @@ internal static class PageDependencyExport
         cmd.Transaction = transaction;
         cmd.CommandText = sql;
         await cmd.ExecuteNonQueryAsync(token);
+    }
+
+    private static async Task<CompoundedExportResult?> TryWriteSingleRunDirectAsync(
+        CompoundedPageAnalysisSource source,
+        string folder,
+        CsvConfiguration config,
+        CancellationToken token)
+    {
+        Directory.CreateDirectory(folder);
+        await using ScanContext context = await source.OpenContextAsync(token);
+        Guid runId = source.AnalysisRunId;
+
+        // Stream classicpagedependencies.csv first; Depth <= 1 rows with a legacy empty ParentKey resolve directly to
+        // PageKey, while any Depth > 1 row lacking ParentKey (legacy pre-ParentKey v1 snapshot) bails out cleanly so
+        // the caller runs the full merge/backfill store.
+        string pageDepsPath = Path.Join(folder, DependencyTables.PageDependenciesFile);
+        bool bailOut = false;
+        using (StreamWriter writer = new(pageDepsPath, false, new UTF8Encoding(false)))
+        using (CsvWriter csv = new(writer, config))
+        {
+            csv.WriteHeader<PageDependencyRow>();
+            await csv.NextRecordAsync();
+            await foreach (string json in PipelineStore.StreamPublishedRowsAsync(
+                               context, runId, DependencyReportRows.TableOf(DependencyTables.PageDependenciesFile), token))
+            {
+                PageDependencyRow row = Deserialize<PageDependencyRow>(json, DependencyTables.PageDependenciesFile);
+                if (string.IsNullOrWhiteSpace(row.ParentKey))
+                {
+                    if (row.Depth > 1)
+                    {
+                        bailOut = true;
+                        break;
+                    }
+
+                    row = row with { ParentKey = row.PageKey };
+                }
+
+                csv.WriteRecord(row);
+                await csv.NextRecordAsync();
+            }
+        }
+
+        if (bailOut)
+        {
+            try { if (File.Exists(pageDepsPath)) File.Delete(pageDepsPath); }
+            catch { }
+            return null;
+        }
+
+        int listedPages = await StreamPublishedTableToCsvAsync<DependencyPageRow>(
+            context, runId, DependencyTables.PagesFile, folder, config, token);
+        int depCount = await StreamPublishedTableToCsvAsync<DependencyRow>(
+            context, runId, DependencyTables.DependenciesFile, folder, config, token, BackfillDependencyRowUrl);
+        int refCount = await StreamPublishedTableToCsvAsync<DependencyReferenceRow>(
+            context, runId, DependencyTables.ReferencesFile, folder, config, token);
+        await WriteRecordsAsync(
+            Path.Join(folder, DependencyTables.GroupsFile),
+            DependencyTables.Groups.OrderBy(group => group.SortOrder),
+            config);
+        await WriteRecordsAsync(
+            Path.Join(folder, DependencyTables.RunFile),
+            [source.RunRow],
+            config);
+        await StreamPublishedTableToCsvAsync<DependencyRuleRow>(
+            context, runId, DependencyTables.RulesFile, folder, config, token);
+        await StreamPublishedTableToCsvAsync<DependencyFindingRow>(
+            context, runId, DependencyTables.FindingsFile, folder, config, token);
+
+        return new CompoundedExportResult(1, listedPages, 0, depCount, refCount);
+    }
+
+    private static async Task<int> StreamPublishedTableToCsvAsync<T>(
+        ScanContext context,
+        Guid analysisRunId,
+        string file,
+        string folder,
+        CsvConfiguration config,
+        CancellationToken token,
+        Func<T, T>? transform = null)
+        where T : class
+    {
+        int count = 0;
+        using StreamWriter writer = new(Path.Join(folder, file), false, new UTF8Encoding(false));
+        using CsvWriter csv = new(writer, config);
+        csv.WriteHeader<T>();
+        await csv.NextRecordAsync();
+        await foreach (string json in PipelineStore.StreamPublishedRowsAsync(
+                           context, analysisRunId, DependencyReportRows.TableOf(file), token))
+        {
+            T row = Deserialize<T>(json, file);
+            if (transform is not null)
+                row = transform(row);
+            csv.WriteRecord(row);
+            await csv.NextRecordAsync();
+            count++;
+        }
+
+        return count;
     }
 
     private static DependencyRow BackfillDependencyRowUrl(DependencyRow dep)

@@ -14,6 +14,7 @@ internal sealed class SqliteWalkStore : IWalkStore
 {
     private const int NodeCacheCapacity = 2048;
     private const int ScanCacheCapacity = 512;
+    private const int ScopeCacheCapacity = 4096;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -26,13 +27,18 @@ internal sealed class SqliteWalkStore : IWalkStore
     private readonly ReferencePatterns patterns;
     private readonly BoundedCache<string, WalkNode> nodeCache = new(NodeCacheCapacity, StringComparer.Ordinal);
     private readonly BoundedCache<string, CachedScan> scanCache = new(ScanCacheCapacity, StringComparer.Ordinal);
+    private readonly BoundedCache<(string HostLower, string SitePathLower), string?> scopeCache = new(ScopeCacheCapacity);
+    private int maxScopeDepth;
     private SqliteTransaction? activeTx;
     private bool disposed;
 
-    internal SqliteWalkStore(ReferencePatterns patterns)
+    internal SqliteWalkStore(ReferencePatterns patterns, string? workingDirectory = null)
     {
         this.patterns = patterns;
-        dbPath = Path.Combine(Path.GetTempPath(), "pnp-pagewalk-" + Guid.NewGuid().ToString("N") + ".sqlite");
+        string baseDir = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
+            ? workingDirectory
+            : Path.GetTempPath();
+        dbPath = Path.Combine(baseDir, "pnp-pagewalk-" + Guid.NewGuid().ToString("N") + ".sqlite");
         string cs = new SqliteConnectionStringBuilder
         {
             DataSource = dbPath,
@@ -51,9 +57,9 @@ internal sealed class SqliteWalkStore : IWalkStore
 
             CREATE TABLE ListedPages (
                 PageKey TEXT PRIMARY KEY COLLATE BINARY,
-                ListedUrl TEXT NOT NULL,
+                ListedUrl TEXT NOT NULL COLLATE BINARY,
                 Path TEXT NOT NULL,
-                SitePrefix TEXT NOT NULL DEFAULT '',
+                SitePrefix TEXT NOT NULL DEFAULT '' COLLATE BINARY,
                 ScopeJson TEXT,
                 SiteUrl TEXT NOT NULL DEFAULT '',
                 WebUrl TEXT NOT NULL DEFAULT '',
@@ -66,8 +72,6 @@ internal sealed class SqliteWalkStore : IWalkStore
             CREATE TABLE Scopes (
                 HostLower TEXT NOT NULL COLLATE BINARY,
                 SitePathLower TEXT NOT NULL COLLATE BINARY,
-                Host TEXT NOT NULL,
-                SitePath TEXT NOT NULL,
                 SiteUrl TEXT NOT NULL,
                 PRIMARY KEY (HostLower, SitePathLower)
             );
@@ -185,7 +189,9 @@ internal sealed class SqliteWalkStore : IWalkStore
             INSERT INTO ListedPages (PageKey, ListedUrl, Path, SitePrefix)
             VALUES ($k, $u, $p, $sp)
             ON CONFLICT(PageKey) DO UPDATE SET
-                ListedUrl = CASE WHEN excluded.ListedUrl < ListedPages.ListedUrl THEN excluded.ListedUrl ELSE ListedPages.ListedUrl END;");
+                ListedUrl = excluded.ListedUrl,
+                Path = excluded.Path
+            WHERE excluded.ListedUrl < ListedPages.ListedUrl;");
         cmd.Parameters.AddWithValue("$k", key.Value);
         cmd.Parameters.AddWithValue("$u", url);
         cmd.Parameters.AddWithValue("$p", path);
@@ -193,48 +199,47 @@ internal sealed class SqliteWalkStore : IWalkStore
         cmd.ExecuteNonQuery();
     }
 
-    public IEnumerable<string> StreamDistinctSitePrefixes()
+    public List<(string SitePrefix, ListedPageEntry Entry)> ReadNextPageWave(
+        string? afterSitePrefix,
+        string? afterPageKey,
+        int maxPages,
+        int maxSitePrefixes)
     {
-        string? after = null;
-        List<string> batch = new(256);
-        while (true)
+        if (maxPages <= 0 || maxSitePrefixes <= 0)
+            return [];
+
+        List<(string SitePrefix, ListedPageEntry Entry)> wave = new(Math.Min(maxPages, 256));
+        using SqliteCommand cmd = CreateCommand(afterSitePrefix is null
+            ? "SELECT SitePrefix, PageKey, ListedUrl, Path, ScopeJson, SiteUrl, WebUrl, PageType, ReadState, Stopped " +
+              "FROM ListedPages ORDER BY SitePrefix COLLATE BINARY, PageKey COLLATE BINARY LIMIT $lim;"
+            : "SELECT SitePrefix, PageKey, ListedUrl, Path, ScopeJson, SiteUrl, WebUrl, PageType, ReadState, Stopped " +
+              "FROM ListedPages WHERE (SitePrefix, PageKey) > ($sp, $pk) " +
+              "ORDER BY SitePrefix COLLATE BINARY, PageKey COLLATE BINARY LIMIT $lim;");
+        if (afterSitePrefix is not null)
         {
-            batch.Clear();
-            using (SqliteCommand cmd = CreateCommand(after is null
-                ? "SELECT DISTINCT SitePrefix FROM ListedPages ORDER BY SitePrefix COLLATE BINARY LIMIT 256;"
-                : "SELECT DISTINCT SitePrefix FROM ListedPages WHERE SitePrefix > $after ORDER BY SitePrefix COLLATE BINARY LIMIT 256;"))
+            cmd.Parameters.AddWithValue("$sp", afterSitePrefix);
+            cmd.Parameters.AddWithValue("$pk", afterPageKey ?? "");
+        }
+
+        cmd.Parameters.AddWithValue("$lim", maxPages);
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        int distinctPrefixes = 0;
+        string? lastPrefix = null;
+        while (reader.Read())
+        {
+            string prefix = reader.GetString(0);
+            bool newPrefix = lastPrefix is null || !string.Equals(prefix, lastPrefix, StringComparison.Ordinal);
+            if (wave.Count > 0 && newPrefix && distinctPrefixes >= maxSitePrefixes)
+                break;
+
+            if (newPrefix)
             {
-                if (after is not null)
-                    cmd.Parameters.AddWithValue("$after", after);
-                using SqliteDataReader reader = cmd.ExecuteReader();
-                while (reader.Read())
-                    batch.Add(reader.GetString(0));
+                distinctPrefixes++;
+                lastPrefix = prefix;
             }
 
-            if (batch.Count == 0)
-                yield break;
-
-            foreach (string prefix in batch)
-                yield return prefix;
-            after = batch[^1];
+            wave.Add((prefix, ReadListedPageAt(reader, offset: 1)));
         }
-    }
-
-    public List<ListedPageEntry> ReadSiteWave(string sitePrefix, string? afterPageKey, int maxCount)
-    {
-        List<ListedPageEntry> wave = new(Math.Min(maxCount, 256));
-        using SqliteCommand cmd = CreateCommand(afterPageKey is null
-            ? "SELECT PageKey, ListedUrl, Path, ScopeJson, SiteUrl, WebUrl, PageType, ReadState, Stopped " +
-              "FROM ListedPages WHERE SitePrefix = $sp ORDER BY PageKey COLLATE BINARY LIMIT $lim;"
-            : "SELECT PageKey, ListedUrl, Path, ScopeJson, SiteUrl, WebUrl, PageType, ReadState, Stopped " +
-              "FROM ListedPages WHERE SitePrefix = $sp AND PageKey > $after ORDER BY PageKey COLLATE BINARY LIMIT $lim;");
-        cmd.Parameters.AddWithValue("$sp", sitePrefix);
-        if (afterPageKey is not null)
-            cmd.Parameters.AddWithValue("$after", afterPageKey);
-        cmd.Parameters.AddWithValue("$lim", maxCount);
-        using SqliteDataReader reader = cmd.ExecuteReader();
-        while (reader.Read())
-            wave.Add(ReadListedPage(reader));
 
         return wave;
     }
@@ -310,15 +315,21 @@ internal sealed class SqliteWalkStore : IWalkStore
 
         if (scope is not null)
         {
+            string hostLower = scope.Host.ToLowerInvariant();
+            string sitePathLower = WalkScopeLookup.NormalizeSitePath(scope.SitePath);
             using SqliteCommand scopeCmd = CreateCommand(@"
-                INSERT OR IGNORE INTO Scopes (HostLower, SitePathLower, Host, SitePath, SiteUrl)
-                VALUES ($hl, $pl, $h, $p, $u);");
-            scopeCmd.Parameters.AddWithValue("$hl", scope.Host.ToLowerInvariant());
-            scopeCmd.Parameters.AddWithValue("$pl", scope.SitePath.ToLowerInvariant());
-            scopeCmd.Parameters.AddWithValue("$h", scope.Host);
-            scopeCmd.Parameters.AddWithValue("$p", scope.SitePath);
+                INSERT OR IGNORE INTO Scopes (HostLower, SitePathLower, SiteUrl)
+                VALUES ($hl, $pl, $u);");
+            scopeCmd.Parameters.AddWithValue("$hl", hostLower);
+            scopeCmd.Parameters.AddWithValue("$pl", sitePathLower);
             scopeCmd.Parameters.AddWithValue("$u", scope.SiteUrl);
-            scopeCmd.ExecuteNonQuery();
+            if (scopeCmd.ExecuteNonQuery() > 0)
+            {
+                scopeCache.Set((hostLower, sitePathLower), scope.SiteUrl);
+                int depth = WalkScopeLookup.PathDepth(sitePathLower);
+                if (depth > maxScopeDepth)
+                    maxScopeDepth = depth;
+            }
         }
     }
 
@@ -330,19 +341,22 @@ internal sealed class SqliteWalkStore : IWalkStore
         cmd.ExecuteNonQuery();
     }
 
-    public List<ScopeEntry> LoadOrderedScopes()
-    {
-        List<ScopeEntry> list = [];
-        using SqliteCommand cmd = CreateCommand("SELECT Host, SitePath, SiteUrl FROM Scopes;");
-        using SqliteDataReader reader = cmd.ExecuteReader();
-        while (reader.Read())
-            list.Add(new ScopeEntry(reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+    public string? TryFindSiteUrl(string host, string path) =>
+        WalkScopeLookup.FindSiteUrl(host, path, maxScopeDepth, LookupExactScope);
 
-        return list
-            .OrderBy(s => s.Host, StringComparer.OrdinalIgnoreCase)
-            .ThenByDescending(s => s.SitePath.Length)
-            .ThenBy(s => s.SitePath, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+    private string? LookupExactScope(string hostLower, string sitePathLower)
+    {
+        (string, string) key = (hostLower, sitePathLower);
+        if (scopeCache.TryGet(key, out string? cached))
+            return cached;
+
+        using SqliteCommand cmd = CreateCommand(
+            "SELECT SiteUrl FROM Scopes WHERE HostLower = $h AND SitePathLower = $p LIMIT 1;");
+        cmd.Parameters.AddWithValue("$h", hostLower);
+        cmd.Parameters.AddWithValue("$p", sitePathLower);
+        string? siteUrl = cmd.ExecuteScalar() as string;
+        scopeCache.Set(key, siteUrl);
+        return siteUrl;
     }
 
     public WalkNode? TryGetNode(DependencyKey key) => TryGetNode(key.Value);
@@ -972,17 +986,19 @@ internal sealed class SqliteWalkStore : IWalkStore
         }
     }
 
-    private static ListedPageEntry ReadListedPage(SqliteDataReader reader) =>
+    private static ListedPageEntry ReadListedPage(SqliteDataReader reader) => ReadListedPageAt(reader, 0);
+
+    private static ListedPageEntry ReadListedPageAt(SqliteDataReader reader, int offset) =>
         new(
-            new DependencyKey(reader.GetString(0)),
-            reader.GetString(1),
-            reader.GetString(2),
-            reader.IsDBNull(3) ? null : JsonSerializer.Deserialize<PageScope>(reader.GetString(3), JsonOptions),
-            reader.GetString(4),
-            reader.GetString(5),
-            reader.GetString(6),
-            (ReadState)reader.GetInt32(7),
-            reader.GetInt32(8) != 0);
+            new DependencyKey(reader.GetString(offset)),
+            reader.GetString(offset + 1),
+            reader.GetString(offset + 2),
+            reader.IsDBNull(offset + 3) ? null : JsonSerializer.Deserialize<PageScope>(reader.GetString(offset + 3), JsonOptions),
+            reader.GetString(offset + 4),
+            reader.GetString(offset + 5),
+            reader.GetString(offset + 6),
+            (ReadState)reader.GetInt32(offset + 7),
+            reader.GetInt32(offset + 8) != 0);
 
     private static Reference ReadReference(SqliteDataReader reader) =>
         new(
@@ -1095,8 +1111,23 @@ internal sealed class SqliteWalkStore : IWalkStore
             {
                 nodeCache.Clear();
                 scanCache.Clear();
-                try { if (File.Exists(dbPath)) File.Delete(dbPath); }
-                catch { }
+                scopeCache.Clear();
+                DeleteSqliteFile(dbPath);
+            }
+        }
+    }
+
+    internal static void DeleteSqliteFile(string path)
+    {
+        foreach (string candidate in new[] { path, path + "-journal", path + "-wal", path + "-shm" })
+        {
+            try
+            {
+                if (File.Exists(candidate))
+                    File.Delete(candidate);
+            }
+            catch
+            {
             }
         }
     }
