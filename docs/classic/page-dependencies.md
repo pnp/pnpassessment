@@ -7,6 +7,40 @@ Page dependencies shows what a list of classic pages is built from. You give the
 
 The tab states facts: what is there, where it lives and which pages use it. It does not say whether a page or a dependency is fit for anything.
 
+## Classic page modernization roadmap (direction)
+
+> [!NOTE]
+> This roadmap outlines our current direction and priorities to help you plan ahead. Specific capabilities and timelines may evolve based on community feedback.
+
+### 1. Why start with a clean page composition model
+
+Reliable modernization — whether automated or developer-driven — depends on knowing *everything* a classic page actually relies on (master pages, layouts, web parts, lists, views, scripts, styles, custom actions, and settings). `PageAnalysis` establishes that clean, factual, machine-readable bill of materials first so every downstream modernization path builds on the same source of truth.
+
+### 2. How modernization will work: two complementary paths
+
+Building on this classic page model, we are investing in bridging classic pages to modern SharePoint targets through two complementary approaches:
+
+1. **Programmatic bulk modernization (via PnP Core SDK and PnP PowerShell):** Recognize classic ingredients that have clear modern equivalents and transform standard pages consistently at scale.
+2. **Coding-agent–assisted fine-grained modernization (via Microsoft Learn and PnP open-source guidance):** Pair the exported composition report and classic assets with modern coding agents to selectively modernize or rewrite high-value, heavily customized pages (for example, into [SPFx](https://learn.microsoft.com/en-us/sharepoint/dev/spfx/sharepoint-framework-overview) solutions) with human review.
+
+### 3. Who this enables and where capabilities will land
+
+| Audience | Channel | How you modernize |
+| --- | --- | --- |
+| **PnP users — broad estimation & standard pages** | Stable Microsoft 365 Assessment (`Classic`) + **PnP PowerShell** (`PnP.Core`) | Inventory tenant-wide readiness and programmatically convert eligible classic pages at scale (see [Migrate to modern](migrate-minimal-permissions.md)). |
+| **PnP power users — customized pages + coding agents** | `PageAnalysis` preview + **Microsoft Learn / PnP open-source guidance** | Export page composition CSVs and Power BI report and use coding agents for fine-grained conversion or SPFx rewrites (reusing generic media/CSS and translating classic `.master`/layout/`.js` assets; visual redesign remains human-guided). |
+| **Organizations without access to open-source PnP tools** | **Built-in Microsoft first-party SharePoint experiences** | Over time, bring comparable assessment and modernization capabilities into first-party Microsoft experiences for customers who cannot run community/open-source tooling. |
+
+### 4. What to expect today
+
+Our goal is to help every customer move classic pages into modern SharePoint, while being transparent about today's gaps:
+
+- **Incomplete 1:1 composition mapping:** Classic SharePoint concepts (custom master pages, page layouts, nested scripts, and legacy server controls) do not always have a direct 1:1 equivalent in modern pages.
+- **Limited shared customization and asset reuse in modern:** Modern SharePoint does not yet match every classic capability for page-level customization or tenant-, site-, and web-level shared asset and chrome reuse.
+- **Recommended approach today:** Stay on the latest stable release for broad estimation and standard pages, and convert complex, heavily used, or high-value customized pages in **small batches** using `PageAnalysis` while platform and tooling gaps continue to close.
+
+Have modern targets you already use (or want classic pages mapped to)? Share your scenarios in [GitHub Issues](https://github.com/pnp/pnpassessment/issues).
+
 ## What is read
 
 For each listed page the tool reads, from the page and from what the page names:
@@ -152,7 +186,22 @@ After deploying the generated SPFx React web part to a modern SharePoint page an
 
 ![Contoso Connect portal running as a deployed SPFx React web part on a modern SharePoint page with live SharePoint list data](../images/page-dependencies-example-after-spfx.png)
 
-For overall tenant-wide or site-level classic page estimation, continue using the latest stable release of the Microsoft 365 Assessment tool. Meanwhile, the product team is continuing to identify modern target patterns, analyze classic-to-modern gaps, and build generic modernization solutions. If you have feedback or scenarios for target modern experiences, please share them in [GitHub Issues](https://github.com/pnp/pnpassessment/issues).
+#### How all 146 Contoso Connect ingredients mapped to modern SPFx
+
+The table below accounts for every dependency `PageAnalysis` discovered on `Contoso-Home.aspx` (`51` custom and site components shown by default on Tab 1, plus `95` background and platform items hidden by default and visible in Tab 2):
+
+| Classic ingredient (`PageAnalysis`) | Count | Disposition | Modern SPFx target (`Contoso-Home-SPFx.aspx`) |
+| --- | ---: | --- | --- |
+| **Page:** `Contoso-Home.aspx` (`PublishingPage`) | 1 | Replaced | Modern Communication Site page (`LayoutType: Home`, full-width section) |
+| **Master page & layout:** `contoso-portal.master` (+ `seattle.master`), `ContosoPortalHomeLayout.aspx` | 3 | Translated | `<ContosoHeader />`, `<ContosoFooter />`, and 4-zone CSS Grid in `ContosoConnectPortal.tsx` |
+| **CSS & images:** `contoso-portal.css`, `contoso-logo.png`, 3 hero banners (`hero-*.jpg`), 4 thumbnails (`news-*.jpg`, `spotlight-exec.jpg`) | 9 | **Reused** | CSS scoped in `ContosoConnectPortal.module.scss`; all 8 images bundled in SPFx `ClientSideAssets` (`portalAssets.ts`) |
+| **Custom scripts:** `contoso-portal.js`, `contoso-carousel.js`, `contoso-news-tabs.js`, `contoso-pulse-poll.js` | 4 | Translated | React state and effects in `<ContosoHeader />`, `<HeroCarousel />`, `<NewsHighlights />`, and `<EmployeePulsePoll />` |
+| **Web part zones:** `ContosoHero`, `ContosoLeft`, `ContosoCenter`, `ContosoRight` | 4 | Translated | Responsive hero banner + 3-column CSS Grid (`260px minmax(0, 1fr) 300px`) |
+| **Script & Content Editor web parts + HTML:** 5 `ScriptEditorWebPart`, 1 `ContentEditorWebPart`, 6 `HTML content` blocks | 12 | Translated | `<HeroCarousel />`, `<QuickTools />`, `<ExecutiveSpotlight />`, `<NewsHighlights />`, `<OperationsPulse />`, `<EmployeePulsePoll />` |
+| **List views & backing lists:** 3 `XsltListViewWebPart`, 3 data lists (`Contoso Announcements`, `Contoso Upcoming Events`, `Contoso Policy Updates`), `Pages` library, `Title` column, 4 `AllItems.aspx` links | 12 | **Connected live** | 3 modern SharePoint lists queried via `SPHttpClient` (`PortalListService.ts`) and rendered by `<SharePointListCard />` |
+| **Site, web, settings & nav:** Site, Web, `CustomMasterUrl` / `MasterUrl`, `TopNavigationMenu` / `V4QuickLaunchMenu` | 6 | Reconfigured | Modern Communication Site, native site nav, and mega-nav links in `ContosoHeader.tsx` |
+| **Container background** *(hidden by default on Tab 1)*: 64 `Features`, 10 built-in `Content types`, 4 default `List views` | 78 | **Skipped** | Replaced by modern site capabilities, modern list schemas, and SPFx `skipFeatureDeployment` |
+| **SharePoint platform** *(hidden by default on Tab 1)*: 9 `_layouts` files, 3 `Assemblies`, 2 `Page handlers`, 2 `User controls`, `viewlsts.aspx` | 17 | **Skipped** | Replaced natively by the modern SharePoint runtime and SPFx |
 
 ## Read states
 
